@@ -1,0 +1,232 @@
+mod common;
+
+use common::{
+    RELOC_BLOCK, RUNTIME_FUNCTIONS, SECTION_TABLE, TestImage, full_image, write_exceptions,
+    write_relocs,
+};
+use retax_pe::{
+    MAX_EXCEPTION_ENTRIES, MAX_RELOCATIONS, PeError, Relocation, RelocationBlock, RuntimeFunction,
+    parse,
+};
+
+/// An image whose `.rdata` section covers all `len` bytes, so a test can lay out tables of any size.
+fn image_of_len(len: u32) -> TestImage {
+    let mut image = TestImage::new();
+    image.bytes.resize(len as usize, 0);
+    let size = len - 0x1000;
+    image.put_u32(SECTION_TABLE + 8, size);
+    image.put_u32(SECTION_TABLE + 16, size);
+    image
+}
+
+/// An image whose one relocation block holds `count` kind-10 entries and no padding.
+fn image_with_relocations(count: u32) -> TestImage {
+    let size = 8 + 2 * count;
+    let mut image = image_of_len(RELOC_BLOCK + size);
+    image.put_u32(RELOC_BLOCK, 0x1000);
+    image.put_u32(RELOC_BLOCK + 4, size);
+    let entries = (RELOC_BLOCK + 8) as usize..(RELOC_BLOCK + size) as usize;
+    for pair in image.bytes[entries].chunks_exact_mut(2) {
+        pair.copy_from_slice(&0xA000u16.to_le_bytes());
+    }
+    image.set_dir(5, RELOC_BLOCK, size);
+    image
+}
+
+/// An image whose exception directory holds `count` zeroed runtime functions.
+fn image_with_exceptions(count: u32) -> TestImage {
+    let size = 12 * count;
+    let mut image = image_of_len(RUNTIME_FUNCTIONS + size);
+    image.set_dir(3, RUNTIME_FUNCTIONS, size);
+    image
+}
+
+#[test]
+fn relocation_block_keeps_fixups_and_drops_padding() {
+    let mut image = TestImage::new();
+    write_relocs(&mut image);
+    let pe = parse(&image.bytes).expect("image with relocations parses");
+    assert_eq!(
+        pe.relocations,
+        vec![RelocationBlock {
+            page_rva: 0x1000,
+            entries: vec![
+                Relocation {
+                    kind: 10,
+                    offset: 0x010,
+                },
+                Relocation {
+                    kind: 10,
+                    offset: 0x020,
+                },
+            ],
+        }]
+    );
+}
+
+#[test]
+fn exception_table_reads_runtime_functions() {
+    let mut image = TestImage::new();
+    write_exceptions(&mut image);
+    let pe = parse(&image.bytes).expect("image with exceptions parses");
+    assert_eq!(
+        pe.exceptions,
+        vec![
+            RuntimeFunction {
+                begin_rva: 0x1000,
+                end_rva: 0x1040,
+                unwind_info_rva: 0x3500,
+            },
+            RuntimeFunction {
+                begin_rva: 0x1040,
+                end_rva: 0x1080,
+                unwind_info_rva: 0x3510,
+            },
+        ]
+    );
+}
+
+#[test]
+fn full_image_fills_every_field() {
+    let pe = parse(&full_image().bytes).expect("full image parses");
+    assert_eq!(pe.imports.len(), 1);
+    assert_eq!(pe.delay_imports.len(), 1);
+    assert!(pe.exports.is_some());
+    assert!(pe.tls.is_some());
+    assert_eq!(pe.relocations.len(), 1);
+    assert_eq!(pe.exceptions.len(), 2);
+}
+
+#[test]
+fn block_size_zero_is_malformed() {
+    let mut image = TestImage::new();
+    write_relocs(&mut image);
+    image.put_u32(RELOC_BLOCK + 4, 0);
+    assert_eq!(
+        parse(&image.bytes),
+        Err(PeError::Malformed {
+            what: "base relocation block",
+        })
+    );
+}
+
+#[test]
+fn odd_block_size_is_malformed() {
+    let mut image = TestImage::new();
+    write_relocs(&mut image);
+    image.put_u32(RELOC_BLOCK + 4, 13);
+    assert_eq!(
+        parse(&image.bytes),
+        Err(PeError::Malformed {
+            what: "base relocation block",
+        })
+    );
+}
+
+#[test]
+fn block_larger_than_the_directory_is_malformed() {
+    let mut image = TestImage::new();
+    write_relocs(&mut image);
+    image.set_dir(5, RELOC_BLOCK, 12);
+    assert_eq!(
+        parse(&image.bytes),
+        Err(PeError::Malformed {
+            what: "base relocation block",
+        })
+    );
+}
+
+#[test]
+fn directory_shorter_than_a_block_header_is_malformed() {
+    let mut image = TestImage::new();
+    write_relocs(&mut image);
+    image.set_dir(5, RELOC_BLOCK, 4);
+    assert_eq!(
+        parse(&image.bytes),
+        Err(PeError::Malformed {
+            what: "base relocation block",
+        })
+    );
+}
+
+#[test]
+fn relocation_directory_size_past_the_input_is_out_of_bounds() {
+    // The size is checked against the mapped input before any block is read.
+    let mut image = TestImage::new();
+    image.set_dir(5, RELOC_BLOCK, u32::MAX);
+    assert_eq!(
+        parse(&image.bytes),
+        Err(PeError::RvaOutOfBounds {
+            what: "base relocation directory",
+            rva: RELOC_BLOCK,
+        })
+    );
+}
+
+#[test]
+fn header_only_blocks_are_kept_and_bounded_by_the_directory() {
+    // 512 blocks of 8 bytes fill the directory, which is 4096 bytes: the rest of the section.
+    let mut image = TestImage::new();
+    for index in 0..512 {
+        image.put_u32(RELOC_BLOCK + 8 * index, 0x1000 + index);
+        image.put_u32(RELOC_BLOCK + 8 * index + 4, 8);
+    }
+    image.set_dir(5, RELOC_BLOCK, 4096);
+    let pe = parse(&image.bytes).expect("image parses");
+    assert_eq!(pe.relocations.len(), 512);
+    assert!(pe.relocations.iter().all(|block| block.entries.is_empty()));
+    assert_eq!(pe.relocations[511].page_rva, 0x1000 + 511);
+}
+
+#[test]
+fn exception_directory_size_not_a_multiple_of_12_is_malformed() {
+    let mut image = TestImage::new();
+    write_exceptions(&mut image);
+    image.set_dir(3, RUNTIME_FUNCTIONS, 13);
+    assert_eq!(
+        parse(&image.bytes),
+        Err(PeError::Malformed {
+            what: "exception directory",
+        })
+    );
+}
+
+#[test]
+fn exception_count_over_the_limit_is_too_many() {
+    // The count is checked from the directory size, before the table is read.
+    let mut image = TestImage::new();
+    image.set_dir(3, RUNTIME_FUNCTIONS, 12 * (MAX_EXCEPTION_ENTRIES + 1));
+    assert_eq!(
+        parse(&image.bytes),
+        Err(PeError::TooMany {
+            what: "exception entries",
+            limit: MAX_EXCEPTION_ENTRIES,
+        })
+    );
+}
+
+#[test]
+fn exactly_max_exception_entries_is_accepted() {
+    let pe = parse(&image_with_exceptions(MAX_EXCEPTION_ENTRIES).bytes)
+        .expect("exception table at the limit parses");
+    assert_eq!(pe.exceptions.len(), MAX_EXCEPTION_ENTRIES as usize);
+}
+
+#[test]
+fn exactly_max_relocations_is_accepted() {
+    let pe = parse(&image_with_relocations(MAX_RELOCATIONS).bytes)
+        .expect("relocations at the limit parse");
+    assert_eq!(pe.relocations.len(), 1);
+    assert_eq!(pe.relocations[0].entries.len(), MAX_RELOCATIONS as usize);
+}
+
+#[test]
+fn relocations_over_the_limit_are_too_many() {
+    assert_eq!(
+        parse(&image_with_relocations(MAX_RELOCATIONS + 1).bytes),
+        Err(PeError::TooMany {
+            what: "relocations",
+            limit: MAX_RELOCATIONS,
+        })
+    );
+}

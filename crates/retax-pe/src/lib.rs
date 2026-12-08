@@ -3,16 +3,20 @@
 #![forbid(unsafe_code)]
 
 mod error;
+mod exceptions;
 mod exports;
 mod imports;
+mod relocs;
 mod tls;
 mod view;
 
 use view::{View, add, element};
 
 pub use error::PeError;
+pub use exceptions::RuntimeFunction;
 pub use exports::{Export, Exports};
 pub use imports::{ImportEntry, ImportLibrary};
+pub use relocs::{Relocation, RelocationBlock};
 pub use tls::Tls;
 
 // Limits on counts read from the file. Each one caps the work a malformed input can cause.
@@ -45,6 +49,8 @@ pub struct PeFile {
     pub delay_imports: Vec<ImportLibrary>,
     pub exports: Option<Exports>,
     pub tls: Option<Tls>,
+    pub relocations: Vec<RelocationBlock>,
+    pub exceptions: Vec<RuntimeFunction>,
     // Later steps add fields here.
 }
 
@@ -199,6 +205,8 @@ pub fn parse(bytes: &[u8]) -> Result<PeFile, PeError> {
         delay_imports: Vec::new(),
         exports: None,
         tls: None,
+        relocations: Vec::new(),
+        exceptions: Vec::new(),
     };
     let (imports, delay_imports) = imports::read_directories(&pe, &mut view)?;
     pe.imports = imports;
@@ -207,6 +215,10 @@ pub fn parse(bytes: &[u8]) -> Result<PeFile, PeError> {
     pe.exports = exports;
     let tls = tls::read_tls(&pe, &view)?;
     pe.tls = tls;
+    let relocations = relocs::read_relocations(&pe, &view)?;
+    pe.relocations = relocations;
+    let exceptions = exceptions::read_exceptions(&pe, &view)?;
+    pe.exceptions = exceptions;
     pe.sections = view.into_sections();
     Ok(pe)
 }
@@ -247,6 +259,8 @@ mod tests {
             delay_imports: Vec::new(),
             exports: None,
             tls: None,
+            relocations: Vec::new(),
+            exceptions: Vec::new(),
         }
     }
 

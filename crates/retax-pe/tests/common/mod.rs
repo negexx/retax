@@ -158,3 +158,42 @@ pub fn write_tls(image: &mut TestImage) {
     image.put_u64(TLS_CALLBACKS + 8, IMAGE_BASE + 0x1010);
     image.set_dir(9, TLS_DIRECTORY, 40);
 }
+
+/// Base relocation block of `write_relocs`, at RVA 0x3000.
+pub const RELOC_BLOCK: u32 = 0x3000;
+/// Runtime function table of `write_exceptions`, at RVA 0x3400.
+pub const RUNTIME_FUNCTIONS: u32 = 0x3400;
+
+/// Writes one relocation block at 0x3000 for page 0x1000: two kind-10 entries, then a zero padding
+/// entry. Sets directory 5 to it with size 14.
+pub fn write_relocs(image: &mut TestImage) {
+    image.put_u32(RELOC_BLOCK, 0x1000);
+    image.put_u32(RELOC_BLOCK + 4, 14);
+    image.put_u16(RELOC_BLOCK + 8, 0xA010);
+    image.put_u16(RELOC_BLOCK + 10, 0xA020);
+    image.put_u16(RELOC_BLOCK + 12, 0);
+    image.set_dir(5, RELOC_BLOCK, 14);
+}
+
+/// Writes two runtime functions at 0x3400 and sets directory 3 to them with size 24.
+pub fn write_exceptions(image: &mut TestImage) {
+    image.put_u32(RUNTIME_FUNCTIONS, 0x1000);
+    image.put_u32(RUNTIME_FUNCTIONS + 4, 0x1040);
+    image.put_u32(RUNTIME_FUNCTIONS + 8, 0x3500);
+    image.put_u32(RUNTIME_FUNCTIONS + 12, 0x1040);
+    image.put_u32(RUNTIME_FUNCTIONS + 16, 0x1080);
+    image.put_u32(RUNTIME_FUNCTIONS + 20, 0x3510);
+    image.set_dir(3, RUNTIME_FUNCTIONS, 24);
+}
+
+/// An image with every directory the parser reads: imports, delay imports, exports, TLS,
+/// relocations and exceptions.
+pub fn full_image() -> TestImage {
+    let mut image = TestImage::new();
+    write_imports(&mut image);
+    write_exports(&mut image);
+    write_tls(&mut image);
+    write_relocs(&mut image);
+    write_exceptions(&mut image);
+    image
+}
