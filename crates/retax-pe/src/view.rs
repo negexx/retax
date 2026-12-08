@@ -26,8 +26,6 @@ pub(crate) fn element(
 pub(crate) struct View<'a> {
     bytes: &'a [u8],
     sections: Vec<Section>,
-    // Read by `va_to_rva`, which step 5 (TLS) uses.
-    #[allow(dead_code)]
     image_base: u64,
     size_of_headers: u32,
     name_bytes: u32,
@@ -131,8 +129,6 @@ impl<'a> View<'a> {
     }
 
     /// RVA of virtual address `va`, which must lie at or above the image base and fit in 32 bits.
-    // Used from step 5 (TLS).
-    #[allow(dead_code)]
     pub(crate) fn va_to_rva(&self, va: u64, what: &'static str) -> Result<u32, PeError> {
         va.checked_sub(self.image_base)
             .and_then(|rva| u32::try_from(rva).ok())

@@ -5,6 +5,7 @@
 mod error;
 mod exports;
 mod imports;
+mod tls;
 mod view;
 
 use view::{View, add, element};
@@ -12,6 +13,7 @@ use view::{View, add, element};
 pub use error::PeError;
 pub use exports::{Export, Exports};
 pub use imports::{ImportEntry, ImportLibrary};
+pub use tls::Tls;
 
 // Limits on counts read from the file. Each one caps the work a malformed input can cause.
 pub const MAX_SECTIONS: u32 = 96;
@@ -42,6 +44,7 @@ pub struct PeFile {
     pub imports: Vec<ImportLibrary>,
     pub delay_imports: Vec<ImportLibrary>,
     pub exports: Option<Exports>,
+    pub tls: Option<Tls>,
     // Later steps add fields here.
 }
 
@@ -195,12 +198,15 @@ pub fn parse(bytes: &[u8]) -> Result<PeFile, PeError> {
         imports: Vec::new(),
         delay_imports: Vec::new(),
         exports: None,
+        tls: None,
     };
     let (imports, delay_imports) = imports::read_directories(&pe, &mut view)?;
     pe.imports = imports;
     pe.delay_imports = delay_imports;
     let exports = exports::read_exports(&pe, &mut view)?;
     pe.exports = exports;
+    let tls = tls::read_tls(&pe, &view)?;
+    pe.tls = tls;
     pe.sections = view.into_sections();
     Ok(pe)
 }
@@ -240,6 +246,7 @@ mod tests {
             imports: Vec::new(),
             delay_imports: Vec::new(),
             exports: None,
+            tls: None,
         }
     }
 

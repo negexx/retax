@@ -139,3 +139,22 @@ pub fn write_exports(image: &mut TestImage) {
     image.put_bytes(0x2110, b"Exported\0");
     image.set_dir(0, EXPORT_DIRECTORY, 0x800);
 }
+
+/// TLS directory of `write_tls`, at RVA 0x2800.
+pub const TLS_DIRECTORY: u32 = 0x2800;
+/// TLS callback array of `write_tls`, at RVA 0x2900.
+pub const TLS_CALLBACKS: u32 = 0x2900;
+
+/// Writes a TLS directory at 0x2800 and sets directory 9 to it with size 40. Its callback array
+/// at 0x2900 holds `IMAGE_BASE + 0x1000` and `IMAGE_BASE + 0x1010`, then the zero terminator.
+pub fn write_tls(image: &mut TestImage) {
+    image.put_u64(TLS_DIRECTORY, IMAGE_BASE + 0x3000);
+    image.put_u64(TLS_DIRECTORY + 8, IMAGE_BASE + 0x3010);
+    image.put_u64(TLS_DIRECTORY + 16, IMAGE_BASE + 0x3020);
+    image.put_u64(TLS_DIRECTORY + 24, IMAGE_BASE + u64::from(TLS_CALLBACKS));
+    image.put_u32(TLS_DIRECTORY + 32, 0x20);
+    image.put_u32(TLS_DIRECTORY + 36, 0x10);
+    image.put_u64(TLS_CALLBACKS, IMAGE_BASE + 0x1000);
+    image.put_u64(TLS_CALLBACKS + 8, IMAGE_BASE + 0x1010);
+    image.set_dir(9, TLS_DIRECTORY, 40);
+}
