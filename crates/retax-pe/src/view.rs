@@ -154,7 +154,9 @@ impl<'a> View<'a> {
             .iter()
             .position(|&byte| byte == 0)
             .ok_or_else(unterminated)?;
-        let name = window.get(..terminator).ok_or_else(unterminated)?;
+        let raw = window.get(..terminator).ok_or_else(unterminated)?;
+        // Charge the stored length: each invalid byte is stored as 3 bytes of U+FFFD.
+        let name = String::from_utf8_lossy(raw).into_owned();
         let total = u32::try_from(name.len())
             .ok()
             .and_then(|len| self.name_bytes.checked_add(len))
@@ -164,7 +166,7 @@ impl<'a> View<'a> {
                 limit: MAX_TOTAL_NAME_BYTES,
             })?;
         self.name_bytes = total;
-        Ok(String::from_utf8_lossy(name).into_owned())
+        Ok(name)
     }
 }
 
@@ -236,6 +238,25 @@ mod tests {
         let mut view = View::new(&bytes);
         view.set_layout(BASE, 0x200);
         view.name_bytes = MAX_TOTAL_NAME_BYTES;
+        assert_eq!(
+            view.name_at(0x10, "export name"),
+            Err(PeError::TooMany {
+                what: "name bytes",
+                limit: MAX_TOTAL_NAME_BYTES,
+            })
+        );
+    }
+
+    #[test]
+    fn name_at_charges_the_stored_length_not_the_raw_length() {
+        // Each 0x80 byte is stored as the 3-byte U+FFFD, so a 4-byte raw name is stored as 12 bytes.
+        let len: usize = 4;
+        let mut bytes = vec![0x80u8; 0x10 + len + 1];
+        bytes[0x10 + len] = 0;
+        let mut view = View::new(&bytes);
+        view.set_layout(BASE, bytes.len() as u32);
+        // The raw length fits in what is left of the budget, but the stored length does not.
+        view.name_bytes = MAX_TOTAL_NAME_BYTES - len as u32;
         assert_eq!(
             view.name_at(0x10, "export name"),
             Err(PeError::TooMany {

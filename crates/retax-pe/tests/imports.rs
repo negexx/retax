@@ -179,7 +179,12 @@ fn delay_descriptor_without_rva_flag_is_unsupported() {
 
 #[test]
 fn thunk_with_bits_31_to_62_set_is_malformed() {
-    for thunk in [0x8000_1140u64, 0x1_0000_1140, 0x4000_0000_0000_1140] {
+    for thunk in [
+        0x8000_0000u64,
+        0x8000_1140,
+        0x1_0000_1140,
+        0x4000_0000_0000_1140,
+    ] {
         let mut image = TestImage::new();
         write_imports(&mut image);
         image.put_u64(A_INT, thunk);

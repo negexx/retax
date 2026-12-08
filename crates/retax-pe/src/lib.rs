@@ -174,7 +174,8 @@ pub fn parse(bytes: &[u8]) -> Result<PeFile, PeError> {
         });
     }
 
-    // The import reader needs the sections while `view` still holds them, so they are set last.
+    // The sections are set last because `view.into_sections()` consumes `view`, so it can only run
+    // after the import reader has used `view`.
     let mut pe = PeFile {
         machine,
         characteristics,
