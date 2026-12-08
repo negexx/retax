@@ -108,18 +108,16 @@ impl<'a> View<'a> {
         if rva < headers {
             return Some((rva, headers.checked_sub(rva)?));
         }
-        self.sections.iter().find_map(|section| {
+        // The first section whose span holds `rva` decides, even if it has no raw data there.
+        let section = self.sections.iter().find(|section| {
             let start = u64::from(section.virtual_address);
             let span = u64::from(section.virtual_size.max(section.raw_size));
-            let end = start.checked_add(span)?;
-            if rva < start || rva >= end {
-                return None;
-            }
-            let delta = rva.checked_sub(start)?;
-            let offset = u64::from(section.raw_offset).checked_add(delta)?;
-            let mapped = u64::from(section.raw_size).checked_sub(delta)?;
-            Some((offset, mapped))
-        })
+            (start..start + span).contains(&rva)
+        })?;
+        let delta = rva.checked_sub(u64::from(section.virtual_address))?;
+        let offset = u64::from(section.raw_offset).checked_add(delta)?;
+        let mapped = u64::from(section.raw_size).checked_sub(delta)?;
+        Some((offset, mapped))
     }
 
     /// File offset of `len` bytes at `rva`. Errors if the range is not mapped, or if it lies past the input.
@@ -253,6 +251,195 @@ mod tests {
             Err(PeError::TooMany {
                 what: "name bytes",
                 limit: MAX_TOTAL_NAME_BYTES,
+            })
+        );
+    }
+
+    fn section(virtual_address: u32, virtual_size: u32, raw_offset: u32, raw_size: u32) -> Section {
+        Section {
+            name: ".text".to_string(),
+            virtual_address,
+            virtual_size,
+            raw_offset,
+            raw_size,
+            characteristics: 0,
+        }
+    }
+
+    fn view_with<'a>(bytes: &'a [u8], size_of_headers: u32, sections: &[Section]) -> View<'a> {
+        let mut view = View::new(bytes);
+        view.set_layout(BASE, size_of_headers);
+        for section in sections {
+            view.push_section(section.clone());
+        }
+        view
+    }
+
+    #[test]
+    fn rva_past_first_sections_raw_data_is_not_mapped_by_a_later_section() {
+        // Both sections hold RVAs 0x1000..0x2000. The first has raw data only up to 0x1200.
+        let bytes = vec![0u8; 0x1800];
+        let view = view_with(
+            &bytes,
+            0x200,
+            &[
+                section(0x1000, 0x1000, 0x400, 0x200),
+                section(0x1000, 0x1000, 0x800, 0x1000),
+            ],
+        );
+        assert_eq!(view.map_rva(0x1100), Some((0x500, 0x100)));
+        assert_eq!(view.map_rva(0x1300), None);
+        assert_eq!(
+            view.rva_to_offset(0x1300, 1, "import"),
+            Err(PeError::RvaOutOfBounds {
+                what: "import",
+                rva: 0x1300,
+            })
+        );
+    }
+
+    #[test]
+    fn rva_at_last_header_byte_maps_into_the_headers() {
+        let bytes = vec![0u8; 0x400];
+        let view = view_with(&bytes, 0x200, &[section(0x200, 0x200, 0x200, 0x200)]);
+        assert_eq!(view.map_rva(0x1ff), Some((0x1ff, 1)));
+        assert_eq!(view.rva_to_offset(0x1ff, 1, "import"), Ok(0x1ff));
+    }
+
+    #[test]
+    fn rva_at_size_of_headers_maps_through_the_section_that_starts_there() {
+        let bytes = vec![0u8; 0x400];
+        let view = view_with(&bytes, 0x200, &[section(0x200, 0x200, 0x200, 0x200)]);
+        assert_eq!(view.map_rva(0x200), Some((0x200, 0x200)));
+        assert_eq!(view.rva_to_offset(0x200, 1, "import"), Ok(0x200));
+    }
+
+    #[test]
+    fn range_crossing_size_of_headers_is_out_of_bounds() {
+        let bytes = vec![0u8; 0x400];
+        let view = view_with(&bytes, 0x200, &[section(0x200, 0x200, 0x200, 0x200)]);
+        assert_eq!(view.rva_to_offset(0x1fc, 4, "import"), Ok(0x1fc));
+        assert_eq!(
+            view.rva_to_offset(0x1fc, 8, "import"),
+            Err(PeError::RvaOutOfBounds {
+                what: "import",
+                rva: 0x1fc,
+            })
+        );
+    }
+
+    #[test]
+    fn range_ending_exactly_at_raw_size_is_mapped() {
+        let bytes = vec![0u8; 0x400];
+        let view = view_with(&bytes, 0x200, &[section(0x200, 0x200, 0x200, 0x200)]);
+        assert_eq!(view.rva_to_offset(0x200, 0x200, "import"), Ok(0x200));
+        assert_eq!(view.rva_to_offset(0x300, 0x100, "import"), Ok(0x300));
+    }
+
+    #[test]
+    fn range_one_byte_past_raw_size_is_out_of_bounds() {
+        let bytes = vec![0u8; 0x400];
+        let view = view_with(&bytes, 0x200, &[section(0x200, 0x200, 0x200, 0x200)]);
+        assert_eq!(
+            view.rva_to_offset(0x200, 0x201, "import"),
+            Err(PeError::RvaOutOfBounds {
+                what: "import",
+                rva: 0x200,
+            })
+        );
+        assert_eq!(
+            view.rva_to_offset(0x300, 0x101, "import"),
+            Err(PeError::RvaOutOfBounds {
+                what: "import",
+                rva: 0x300,
+            })
+        );
+    }
+
+    #[test]
+    fn rva_in_virtual_only_tail_is_out_of_bounds() {
+        // Raw data covers RVAs 0x200..0x400. The virtual size extends the section to 0x600.
+        let bytes = vec![0u8; 0x400];
+        let view = view_with(&bytes, 0x200, &[section(0x200, 0x400, 0x200, 0x200)]);
+        assert_eq!(
+            view.rva_to_offset(0x400, 1, "import"),
+            Err(PeError::RvaOutOfBounds {
+                what: "import",
+                rva: 0x400,
+            })
+        );
+        assert_eq!(view.map_rva(0x500), None);
+        assert_eq!(
+            view.rva_to_offset(0x500, 1, "import"),
+            Err(PeError::RvaOutOfBounds {
+                what: "import",
+                rva: 0x500,
+            })
+        );
+    }
+
+    #[test]
+    fn rva_past_the_last_section_is_out_of_bounds() {
+        let bytes = vec![0u8; 0x400];
+        let view = view_with(&bytes, 0x200, &[section(0x200, 0x200, 0x200, 0x200)]);
+        assert_eq!(view.map_rva(0x400), None);
+        assert_eq!(view.map_rva(u32::MAX), None);
+        assert_eq!(
+            view.rva_to_offset(0x400, 1, "import"),
+            Err(PeError::RvaOutOfBounds {
+                what: "import",
+                rva: 0x400,
+            })
+        );
+    }
+
+    #[test]
+    fn mapped_range_past_end_of_input_is_truncated() {
+        // The raw data runs from 0x300 to 0x500, but the input ends at 0x400.
+        let bytes = vec![0u8; 0x400];
+        let view = view_with(&bytes, 0x200, &[section(0x200, 0x200, 0x300, 0x200)]);
+        assert_eq!(view.rva_to_offset(0x200, 0x100, "import"), Ok(0x300));
+        assert_eq!(
+            view.rva_to_offset(0x200, 0x200, "import"),
+            Err(PeError::Truncated {
+                what: "import",
+                offset: 0x300,
+            })
+        );
+        assert_eq!(
+            view.rva_to_offset(0x300, 0x100, "import"),
+            Err(PeError::Truncated {
+                what: "import",
+                offset: 0x400,
+            })
+        );
+    }
+
+    #[test]
+    fn va_to_rva_maps_image_base_to_zero_and_rejects_below_it() {
+        let view = view_with(&[], 0x200, &[]);
+        assert_eq!(view.va_to_rva(BASE, "TLS callback"), Ok(0));
+        assert_eq!(
+            view.va_to_rva(BASE - 1, "TLS callback"),
+            Err(PeError::VaOutOfBounds {
+                what: "TLS callback",
+                va: BASE - 1,
+            })
+        );
+    }
+
+    #[test]
+    fn va_to_rva_accepts_32_bit_rvas_and_rejects_larger() {
+        let view = view_with(&[], 0x200, &[]);
+        assert_eq!(
+            view.va_to_rva(BASE + 0xFFFF_FFFF, "TLS callback"),
+            Ok(0xFFFF_FFFF)
+        );
+        assert_eq!(
+            view.va_to_rva(BASE + 0x1_0000_0000, "TLS callback"),
+            Err(PeError::VaOutOfBounds {
+                what: "TLS callback",
+                va: BASE + 0x1_0000_0000,
             })
         );
     }
