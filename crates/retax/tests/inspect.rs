@@ -225,6 +225,26 @@ fn dangling_symlink_out_creates_nothing_in_the_folder() {
 }
 
 #[test]
+fn symlink_out_inside_the_folder_to_a_file_outside_is_refused() {
+    let root = fresh_dir("symlink_out_into_folder");
+    let folder = root.join("title");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("a.dll"), b"x").unwrap();
+    let outside = root.join("outside.json");
+    fs::write(&outside, b"original").unwrap();
+    let out = folder.join("link.json");
+    std::os::windows::fs::symlink_file(&outside, &out).unwrap();
+
+    let output = inspect(&root, &[path_str(&folder), "--out", path_str(&out)]);
+
+    assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+    assert!(stderr(&output).contains("--out must be outside the inspected folder"));
+    assert!(fs::symlink_metadata(&out).unwrap().file_type().is_symlink());
+    assert_eq!(fs::read(&outside).unwrap(), b"original");
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 2);
+}
+
+#[test]
 fn existing_report_at_out_is_replaced_and_no_temporary_file_is_left() {
     let root = fresh_dir("replace_report");
     let folder = root.join("title");

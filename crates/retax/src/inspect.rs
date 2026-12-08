@@ -49,30 +49,31 @@ fn temp_path(out: &Path) -> PathBuf {
     out.with_file_name(format!(".{name}.{}.tmp", process::id()))
 }
 
-/// Refuses an `out` path inside `folder`, or equal to it, and a `folder` and `out` on different
-/// network shares or one network and one local. `out` may not exist yet; then its parent must.
+/// Refuses an `out` that is inside `folder` or equal to it, and an `out` on a different network
+/// share from `folder`, or on one network and one local. Two places are checked: the entry the
+/// report is written to (the canonical parent of `out` joined with its file name, so a symlink at
+/// `out` is not followed), and the file `out` resolves to, when it exists. `out` must have a file
+/// name. It may not exist yet; then its parent must.
 pub fn check_out_path(folder: &Path, out: &Path) -> Result<(), String> {
     let folder = fs::canonicalize(folder).map_err(|_| "folder not found".to_string())?;
-    let out = match fs::canonicalize(out) {
-        Ok(path) => path,
-        Err(_) => {
-            let parent = match out.parent() {
-                Some(parent) if !parent.as_os_str().is_empty() => parent,
-                _ => Path::new("."),
-            };
-            let name = out.file_name().ok_or("output path has no file name")?;
-            fs::canonicalize(parent)
-                .map_err(|_| "output folder does not exist".to_string())?
-                .join(name)
-        }
+    let name = out.file_name().ok_or("output path has no file name")?;
+    let parent = match out.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
     };
-    if !same_share_or_local(&folder, &out) {
-        return Err(
-            "--out and the folder must be on the same network share, or both local".to_string(),
-        );
-    }
-    if out.starts_with(&folder) {
-        return Err("--out must be outside the inspected folder".to_string());
+    let entry = fs::canonicalize(parent)
+        .map_err(|_| "output folder does not exist".to_string())?
+        .join(name);
+    let target = fs::canonicalize(out).ok();
+    for path in std::iter::once(&entry).chain(&target) {
+        if !same_share_or_local(&folder, path) {
+            return Err(
+                "--out and the folder must be on the same network share, or both local".to_string(),
+            );
+        }
+        if path.starts_with(&folder) {
+            return Err("--out must be outside the inspected folder".to_string());
+        }
     }
     Ok(())
 }
