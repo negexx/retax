@@ -117,9 +117,11 @@ pub const EXPORT_NAMES: u32 = 0x2050;
 /// AddressOfNameOrdinals table of `write_exports`.
 pub const EXPORT_NAME_ORDINALS: u32 = 0x2060;
 
-/// Fills 0x2000-0x27FF with an export directory for `e.dll`, sets directory 0 to it. Function 0 is
-/// at RVA 0x2200 and function 2 at RVA 0x2300. Function 1 has RVA 0, so it is not exported. The one
-/// name, `Exported`, selects function 2, so it is ordinal 7 (Base 5 plus index 2).
+/// Writes an export directory for `e.dll` at 0x2000 and sets directory 0 to it with size 0x800, but
+/// only the bytes listed here are written. The tables are at 0x2040 (functions), 0x2050 (names) and
+/// 0x2060 (name ordinals), and the strings at 0x2100 (`e.dll`) and 0x2110 (`Exported`). Function 0
+/// is at RVA 0x2200 and function 2 at RVA 0x2300. Function 1 has RVA 0, so it is not exported. The
+/// one name, `Exported`, selects function 2, so it is ordinal 7 (Base 5 plus index 2).
 pub fn write_exports(image: &mut TestImage) {
     image.put_u32(EXPORT_DIRECTORY + 12, 0x2100);
     image.put_u32(EXPORT_DIRECTORY + 16, 5);

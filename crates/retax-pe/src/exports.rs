@@ -126,6 +126,11 @@ fn read_names(
         }
         let name_at = entry_offset(view, names_rva, index, NAME_RVA_SIZE, "export name")?;
         let name_rva = view.u32_at(name_at, "export name")?;
+        if name_rva == 0 {
+            return Err(PeError::Malformed {
+                what: "export name",
+            });
+        }
         let name = view.name_at(name_rva, "export name")?;
         names.entry(function_index).or_insert(name);
     }

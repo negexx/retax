@@ -1,6 +1,6 @@
 mod common;
 
-use common::{EXPORT_DIRECTORY, EXPORT_NAME_ORDINALS, TestImage, write_exports};
+use common::{EXPORT_DIRECTORY, EXPORT_NAME_ORDINALS, EXPORT_NAMES, TestImage, write_exports};
 use retax_pe::{Export, Exports, MAX_EXPORTS, PeError, parse};
 
 fn exports() -> Exports {
@@ -122,7 +122,47 @@ fn directory_name_at_rva_zero_is_malformed() {
 }
 
 #[test]
-fn name_ordinal_table_is_read_from_its_own_address() {
+fn name_rva_zero_in_name_table_is_malformed() {
+    let mut image = TestImage::new();
+    write_exports(&mut image);
+    // RVA 0 maps to the DOS header, which would read as the name "MZ".
+    image.put_u32(EXPORT_NAMES, 0);
+    assert_eq!(
+        parse(&image.bytes),
+        Err(PeError::Malformed {
+            what: "export name"
+        })
+    );
+}
+
+#[test]
+fn name_table_at_rva_zero_with_names_is_malformed() {
+    let mut image = TestImage::new();
+    write_exports(&mut image);
+    image.put_u32(EXPORT_DIRECTORY + 32, 0);
+    assert_eq!(
+        parse(&image.bytes),
+        Err(PeError::Malformed {
+            what: "export name"
+        })
+    );
+}
+
+#[test]
+fn name_ordinal_table_at_rva_zero_with_names_is_malformed() {
+    let mut image = TestImage::new();
+    write_exports(&mut image);
+    image.put_u32(EXPORT_DIRECTORY + 36, 0);
+    assert_eq!(
+        parse(&image.bytes),
+        Err(PeError::Malformed {
+            what: "export name ordinal"
+        })
+    );
+}
+
+#[test]
+fn name_ordinals_are_not_biased_by_ordinal_base() {
     let mut image = TestImage::new();
     write_exports(&mut image);
     // Name ordinals are not biased by Base: index 0 is ordinal 5, not 5 - 5.
