@@ -1,3 +1,250 @@
 //! PE32+ image parser for retax.
 
 #![forbid(unsafe_code)]
+
+mod error;
+mod view;
+
+use view::{View, add, element};
+
+pub use error::PeError;
+
+// Limits on counts read from the file. Each one caps the work a malformed input can cause.
+pub const MAX_SECTIONS: u32 = 96;
+pub const MAX_IMPORT_LIBRARIES: u32 = 4096;
+pub const MAX_IMPORTS_PER_LIBRARY: u32 = 65_536;
+pub const MAX_TOTAL_IMPORTS: u32 = 1_048_576;
+pub const MAX_EXPORTS: u32 = 65_536;
+pub const MAX_TLS_CALLBACKS: u32 = 1024;
+pub const MAX_RELOCATIONS: u32 = 16_777_216;
+pub const MAX_EXCEPTION_ENTRIES: u32 = 4_194_304;
+pub const MAX_NAME_LEN: u32 = 4096;
+pub const MAX_TOTAL_NAME_BYTES: u32 = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeFile {
+    pub machine: u16,
+    pub characteristics: u16,
+    pub image_base: u64,
+    pub entry_point_rva: u32,
+    pub section_alignment: u32,
+    pub file_alignment: u32,
+    pub size_of_image: u32,
+    pub size_of_headers: u32,
+    pub subsystem: u16,
+    pub dll_characteristics: u16,
+    pub data_directories: Vec<DataDirectory>,
+    pub sections: Vec<Section>,
+    // Later steps add fields here.
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataDirectory {
+    pub rva: u32,
+    pub size: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Section {
+    pub name: String,
+    pub virtual_address: u32,
+    pub virtual_size: u32,
+    pub raw_offset: u32,
+    pub raw_size: u32,
+    pub characteristics: u32,
+}
+
+const DOS_SIGNATURE: u16 = 0x5A4D; // "MZ"
+const DOS_LFANEW_OFFSET: u64 = 0x3C;
+const NT_SIGNATURE: u32 = 0x0000_4550; // "PE\0\0"
+const MACHINE_AMD64: u16 = 0x8664;
+const MAGIC_PE32_PLUS: u16 = 0x020B;
+const OPTIONAL_HEADER_MIN_SIZE: u32 = 112;
+// Offset of the first data directory from the start of the optional header.
+const DIRECTORIES_OFFSET: u64 = 112;
+const DIRECTORY_SIZE: u64 = 8;
+const MAX_DATA_DIRECTORIES: u32 = 16;
+const SECTION_HEADER_SIZE: u64 = 40;
+
+/// Parses a PE32+ image. Every read is bounds-checked, and no allocation is sized from a value in the file.
+pub fn parse(bytes: &[u8]) -> Result<PeFile, PeError> {
+    let mut view = View::new(bytes);
+
+    if view.u16_at(0, "DOS header")? != DOS_SIGNATURE {
+        return Err(PeError::BadSignature { what: "DOS" });
+    }
+    let nt = u64::from(view.u32_at(DOS_LFANEW_OFFSET, "DOS header")?);
+    if view.u32_at(nt, "NT headers")? != NT_SIGNATURE {
+        return Err(PeError::BadSignature { what: "NT" });
+    }
+
+    let coff = add(nt, 4, "COFF header")?;
+    let coff_at = |delta: u64| add(coff, delta, "COFF header");
+    let machine = view.u16_at(coff, "COFF header")?;
+    if machine != MACHINE_AMD64 {
+        return Err(PeError::UnsupportedMachine(machine));
+    }
+    let section_count = u32::from(view.u16_at(coff_at(2)?, "COFF header")?);
+    let optional_size = u32::from(view.u16_at(coff_at(16)?, "COFF header")?);
+    let characteristics = view.u16_at(coff_at(18)?, "COFF header")?;
+
+    let optional = add(coff, 20, "optional header")?;
+    let optional_at = |delta: u64| add(optional, delta, "optional header");
+    let magic = view.u16_at(optional, "optional header")?;
+    if magic != MAGIC_PE32_PLUS {
+        return Err(PeError::NotPe32Plus(magic));
+    }
+    if optional_size < OPTIONAL_HEADER_MIN_SIZE {
+        return Err(PeError::Malformed {
+            what: "optional header",
+        });
+    }
+
+    let entry_point_rva = view.u32_at(optional_at(16)?, "optional header")?;
+    let image_base = view.u64_at(optional_at(24)?, "optional header")?;
+    let section_alignment = view.u32_at(optional_at(32)?, "optional header")?;
+    let file_alignment = view.u32_at(optional_at(36)?, "optional header")?;
+    let size_of_image = view.u32_at(optional_at(56)?, "optional header")?;
+    let size_of_headers = view.u32_at(optional_at(60)?, "optional header")?;
+    let subsystem = view.u16_at(optional_at(68)?, "optional header")?;
+    let dll_characteristics = view.u16_at(optional_at(70)?, "optional header")?;
+    let declared_directories = view.u32_at(optional_at(108)?, "optional header")?;
+
+    let directory_count = declared_directories.min(MAX_DATA_DIRECTORIES);
+    let directories_end = u64::from(directory_count)
+        .checked_mul(DIRECTORY_SIZE)
+        .and_then(|size| size.checked_add(DIRECTORIES_OFFSET));
+    if directories_end.is_none_or(|end| end > u64::from(optional_size)) {
+        return Err(PeError::Malformed {
+            what: "data directories",
+        });
+    }
+    view.set_layout(image_base, size_of_headers);
+
+    let directories = optional_at(DIRECTORIES_OFFSET)?;
+    let mut data_directories = Vec::new();
+    for index in 0..directory_count {
+        let at = element(
+            directories,
+            u64::from(index),
+            DIRECTORY_SIZE,
+            "data directory",
+        )?;
+        data_directories.push(DataDirectory {
+            rva: view.u32_at(at, "data directory")?,
+            size: view.u32_at(add(at, 4, "data directory")?, "data directory")?,
+        });
+    }
+
+    if section_count > MAX_SECTIONS {
+        return Err(PeError::TooMany {
+            what: "sections",
+            limit: MAX_SECTIONS,
+        });
+    }
+    let section_table = add(optional, u64::from(optional_size), "section table")?;
+    for index in 0..section_count {
+        let at = element(
+            section_table,
+            u64::from(index),
+            SECTION_HEADER_SIZE,
+            "section header",
+        )?;
+        let name = section_name(view.array::<8>(at, "section header")?);
+        let virtual_size = view.u32_at(add(at, 8, "section header")?, "section header")?;
+        let virtual_address = view.u32_at(add(at, 12, "section header")?, "section header")?;
+        let raw_size = view.u32_at(add(at, 16, "section header")?, "section header")?;
+        let raw_offset = view.u32_at(add(at, 20, "section header")?, "section header")?;
+        let section_characteristics =
+            view.u32_at(add(at, 36, "section header")?, "section header")?;
+        if raw_size > 0 {
+            view.bytes_at(u64::from(raw_offset), u64::from(raw_size), "section data")?;
+        }
+        view.push_section(Section {
+            name,
+            virtual_address,
+            virtual_size,
+            raw_offset,
+            raw_size,
+            characteristics: section_characteristics,
+        });
+    }
+
+    Ok(PeFile {
+        machine,
+        characteristics,
+        image_base,
+        entry_point_rva,
+        section_alignment,
+        file_alignment,
+        size_of_image,
+        size_of_headers,
+        subsystem,
+        dll_characteristics,
+        data_directories,
+        sections: view.into_sections(),
+    })
+}
+
+/// The section name: the eight-byte field up to its first NUL.
+fn section_name(raw: [u8; 8]) -> String {
+    let end = raw.iter().position(|&byte| byte == 0).unwrap_or(raw.len());
+    String::from_utf8_lossy(raw.get(..end).unwrap_or_default()).into_owned()
+}
+
+impl PeFile {
+    /// Data directory `index`, or `None` if it is out of range or empty (RVA or size is 0).
+    // Used from step 3 (imports) for directories 1 and 13.
+    #[allow(dead_code)]
+    fn dir(&self, index: usize) -> Option<DataDirectory> {
+        let directory = self.data_directories.get(index)?;
+        (directory.rva != 0 && directory.size != 0).then(|| directory.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with_directories(data_directories: Vec<DataDirectory>) -> PeFile {
+        PeFile {
+            machine: 0x8664,
+            characteristics: 0,
+            image_base: 0,
+            entry_point_rva: 0,
+            section_alignment: 0,
+            file_alignment: 0,
+            size_of_image: 0,
+            size_of_headers: 0,
+            subsystem: 0,
+            dll_characteristics: 0,
+            data_directories,
+            sections: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn dir_is_none_when_out_of_range_or_empty() {
+        let pe = with_directories(vec![
+            DataDirectory { rva: 0, size: 0x10 },
+            DataDirectory {
+                rva: 0x1000,
+                size: 0,
+            },
+            DataDirectory {
+                rva: 0x2000,
+                size: 0x40,
+            },
+        ]);
+        assert_eq!(pe.dir(0), None);
+        assert_eq!(pe.dir(1), None);
+        assert_eq!(
+            pe.dir(2),
+            Some(DataDirectory {
+                rva: 0x2000,
+                size: 0x40
+            })
+        );
+        assert_eq!(pe.dir(3), None);
+    }
+}
