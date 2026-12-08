@@ -189,3 +189,80 @@ fn missing_folder_is_a_run_error_and_the_message_has_no_path() {
     assert!(!err.contains(path_str(&folder)));
     assert!(!out.exists());
 }
+
+#[test]
+fn hard_link_out_leaves_the_inspected_file_unchanged() {
+    let root = fresh_dir("hard_link_out");
+    let folder = root.join("title");
+    fs::create_dir_all(&folder).unwrap();
+    let inside = folder.join("a.dll");
+    fs::write(&inside, b"original").unwrap();
+    let out = root.join("report.json");
+    fs::hard_link(&inside, &out).unwrap();
+
+    let output = inspect(&root, &[path_str(&folder), "--out", path_str(&out)]);
+
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(fs::read(&inside).unwrap(), b"original");
+    assert_eq!(read_report(&out)["files"][0]["path"], "a.dll");
+}
+
+#[test]
+fn dangling_symlink_out_creates_nothing_in_the_folder() {
+    let root = fresh_dir("dangling_symlink_out");
+    let folder = root.join("title");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("a.dll"), b"x").unwrap();
+    let out = root.join("report.json");
+    std::os::windows::fs::symlink_file(folder.join("created.json"), &out).unwrap();
+
+    let output = inspect(&root, &[path_str(&folder), "--out", path_str(&out)]);
+
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert!(!folder.join("created.json").exists());
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+    assert_eq!(read_report(&out)["files"][0]["path"], "a.dll");
+}
+
+#[test]
+fn existing_report_at_out_is_replaced_and_no_temporary_file_is_left() {
+    let root = fresh_dir("replace_report");
+    let folder = root.join("title");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("a.dll"), b"x").unwrap();
+    let out = root.join("report.json");
+    fs::write(&out, b"old report").unwrap();
+
+    let output = inspect(&root, &[path_str(&folder), "--out", path_str(&out)]);
+
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(read_report(&out)["files"][0]["path"], "a.dll");
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+}
+
+#[test]
+fn failed_rename_exits_1_and_leaves_no_temporary_file() {
+    let root = fresh_dir("rename_fails");
+    let folder = root.join("title");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("a.dll"), b"x").unwrap();
+    let out = root.join("reports");
+    fs::create_dir(&out).unwrap();
+
+    let output = inspect(&root, &[path_str(&folder), "--out", path_str(&out)]);
+
+    assert_eq!(output.status.code(), Some(1));
+    let err = stderr(&output);
+    assert!(
+        err.contains("error: cannot write report: "),
+        "stderr: {err}"
+    );
+    assert!(!err.contains(path_str(&out)));
+    let mut names: Vec<String> = fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["reports", "title"]);
+    assert!(out.is_dir());
+}
