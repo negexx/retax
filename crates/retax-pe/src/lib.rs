@@ -3,12 +3,14 @@
 #![forbid(unsafe_code)]
 
 mod error;
+mod exports;
 mod imports;
 mod view;
 
 use view::{View, add, element};
 
 pub use error::PeError;
+pub use exports::{Export, Exports};
 pub use imports::{ImportEntry, ImportLibrary};
 
 // Limits on counts read from the file. Each one caps the work a malformed input can cause.
@@ -39,6 +41,7 @@ pub struct PeFile {
     pub sections: Vec<Section>,
     pub imports: Vec<ImportLibrary>,
     pub delay_imports: Vec<ImportLibrary>,
+    pub exports: Option<Exports>,
     // Later steps add fields here.
 }
 
@@ -191,10 +194,13 @@ pub fn parse(bytes: &[u8]) -> Result<PeFile, PeError> {
         sections: Vec::new(),
         imports: Vec::new(),
         delay_imports: Vec::new(),
+        exports: None,
     };
     let (imports, delay_imports) = imports::read_directories(&pe, &mut view)?;
     pe.imports = imports;
     pe.delay_imports = delay_imports;
+    let exports = exports::read_exports(&pe, &mut view)?;
+    pe.exports = exports;
     pe.sections = view.into_sections();
     Ok(pe)
 }
@@ -233,6 +239,7 @@ mod tests {
             sections: Vec::new(),
             imports: Vec::new(),
             delay_imports: Vec::new(),
+            exports: None,
         }
     }
 

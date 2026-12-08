@@ -107,3 +107,33 @@ pub fn write_imports(image: &mut TestImage) {
     image.set_dir(1, IMPORT_DESCRIPTOR, 40);
     image.set_dir(13, DELAY_DESCRIPTOR, 64);
 }
+
+/// Export directory of `write_exports`. Its Base is 5 and it has 3 functions and 1 name.
+pub const EXPORT_DIRECTORY: u32 = 0x2000;
+/// AddressOfFunctions table of `write_exports`.
+pub const EXPORT_FUNCTIONS: u32 = 0x2040;
+/// AddressOfNames table of `write_exports`.
+pub const EXPORT_NAMES: u32 = 0x2050;
+/// AddressOfNameOrdinals table of `write_exports`.
+pub const EXPORT_NAME_ORDINALS: u32 = 0x2060;
+
+/// Fills 0x2000-0x27FF with an export directory for `e.dll`, sets directory 0 to it. Function 0 is
+/// at RVA 0x2200 and function 2 at RVA 0x2300. Function 1 has RVA 0, so it is not exported. The one
+/// name, `Exported`, selects function 2, so it is ordinal 7 (Base 5 plus index 2).
+pub fn write_exports(image: &mut TestImage) {
+    image.put_u32(EXPORT_DIRECTORY + 12, 0x2100);
+    image.put_u32(EXPORT_DIRECTORY + 16, 5);
+    image.put_u32(EXPORT_DIRECTORY + 20, 3);
+    image.put_u32(EXPORT_DIRECTORY + 24, 1);
+    image.put_u32(EXPORT_DIRECTORY + 28, EXPORT_FUNCTIONS);
+    image.put_u32(EXPORT_DIRECTORY + 32, EXPORT_NAMES);
+    image.put_u32(EXPORT_DIRECTORY + 36, EXPORT_NAME_ORDINALS);
+    image.put_u32(EXPORT_FUNCTIONS, 0x2200);
+    image.put_u32(EXPORT_FUNCTIONS + 4, 0);
+    image.put_u32(EXPORT_FUNCTIONS + 8, 0x2300);
+    image.put_u32(EXPORT_NAMES, 0x2110);
+    image.put_u16(EXPORT_NAME_ORDINALS, 2);
+    image.put_bytes(0x2100, b"e.dll\0");
+    image.put_bytes(0x2110, b"Exported\0");
+    image.set_dir(0, EXPORT_DIRECTORY, 0x800);
+}
