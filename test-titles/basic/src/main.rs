@@ -3,7 +3,8 @@
 
 use core::panic::PanicInfo;
 
-// Public documentation for the names below:
+// Public documentation for the names below. The first page is cited because it names
+// the DLL, xgameruntime.dll, not because this program imports XGameRuntimeInitializeWithOptions.
 // https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/system/xgameruntimeinit/functions/xgameruntimeinitializewithoptions
 // https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/system/xgameruntimeinit/functions/xgameruntimeinitialize
 // https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/system/xsystem/functions/xsystemgetdevicetype

@@ -8,6 +8,8 @@ publish = false
 [workspace]
 
 [profile.dev]
+# Optimised even in dev: unoptimised code calls memcpy, memset and memcmp, which this no-CRT link does not provide.
+opt-level = 3
 panic = "abort"
 
 [profile.release]
