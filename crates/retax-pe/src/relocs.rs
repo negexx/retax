@@ -73,7 +73,10 @@ pub(crate) fn read_relocations(
                 offset: entry & 0x0FFF,
             });
         }
-        blocks.push(RelocationBlock { page_rva, entries });
+        // A block with no fixups (only padding, or none at all) is not kept.
+        if !entries.is_empty() {
+            blocks.push(RelocationBlock { page_rva, entries });
+        }
         remaining = remaining
             .checked_sub(u64::from(block_size))
             .ok_or(PeError::Malformed { what })?;

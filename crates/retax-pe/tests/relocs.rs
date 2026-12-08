@@ -115,6 +115,8 @@ fn odd_block_size_is_malformed() {
     let mut image = TestImage::new();
     write_relocs(&mut image);
     image.put_u32(RELOC_BLOCK + 4, 13);
+    // The directory is 13 bytes too, so no byte is left over for another check to reject.
+    image.set_dir(5, RELOC_BLOCK, 13);
     assert_eq!(
         parse(&image.bytes),
         Err(PeError::Malformed {
@@ -164,7 +166,7 @@ fn relocation_directory_size_past_the_input_is_out_of_bounds() {
 }
 
 #[test]
-fn header_only_blocks_are_kept_and_bounded_by_the_directory() {
+fn header_only_blocks_are_dropped_and_bounded_by_the_directory() {
     // 512 blocks of 8 bytes fill the directory, which is 4096 bytes: the rest of the section.
     let mut image = TestImage::new();
     for index in 0..512 {
@@ -173,9 +175,31 @@ fn header_only_blocks_are_kept_and_bounded_by_the_directory() {
     }
     image.set_dir(5, RELOC_BLOCK, 4096);
     let pe = parse(&image.bytes).expect("image parses");
-    assert_eq!(pe.relocations.len(), 512);
-    assert!(pe.relocations.iter().all(|block| block.entries.is_empty()));
-    assert_eq!(pe.relocations[511].page_rva, 0x1000 + 511);
+    assert!(pe.relocations.is_empty());
+}
+
+#[test]
+fn all_padding_block_is_dropped_next_to_a_real_one() {
+    let mut image = TestImage::new();
+    // Block 0: page 0x1000 with two padding entries (zero) and no fixups. The loop must step past it.
+    image.put_u32(RELOC_BLOCK, 0x1000);
+    image.put_u32(RELOC_BLOCK + 4, 12);
+    // Block 1: page 0x2000 with one kind-10 fixup at offset 0x010, then a padding entry.
+    image.put_u32(RELOC_BLOCK + 12, 0x2000);
+    image.put_u32(RELOC_BLOCK + 16, 12);
+    image.put_u16(RELOC_BLOCK + 20, 0xA010);
+    image.set_dir(5, RELOC_BLOCK, 24);
+    let pe = parse(&image.bytes).expect("image parses");
+    assert_eq!(
+        pe.relocations,
+        vec![RelocationBlock {
+            page_rva: 0x2000,
+            entries: vec![Relocation {
+                kind: 10,
+                offset: 0x010,
+            }],
+        }]
+    );
 }
 
 #[test]
