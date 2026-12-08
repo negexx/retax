@@ -1,8 +1,10 @@
 //! End-to-end tests for `retax inspect`. Each test builds its folders under the target temp directory.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::OnceLock;
 
 /// A new, empty folder for one test. Leftovers from an earlier run are removed first.
 fn fresh_dir(name: &str) -> PathBuf {
@@ -285,4 +287,158 @@ fn failed_rename_exits_1_and_leaves_no_temporary_file() {
     names.sort();
     assert_eq!(names, ["reports", "title"]);
     assert!(out.is_dir());
+}
+
+/// The test program, built once per test run. Returns the path of its `basic.exe`.
+fn test_program() -> &'static Path {
+    static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
+    PROGRAM
+        .get_or_init(|| {
+            let manifest =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-titles/basic/Cargo.toml");
+            let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("test-title-build");
+            let output = Command::new(env!("CARGO"))
+                .args(["build", "--release", "--locked", "--manifest-path"])
+                .arg(&manifest)
+                .arg("--target-dir")
+                .arg(&target)
+                .output()
+                .expect("run cargo to build the test program");
+            assert!(
+                output.status.success(),
+                "building the test program failed: {}",
+                stderr(&output)
+            );
+            target.join("release").join("basic.exe")
+        })
+        .as_path()
+}
+
+/// Every file under `folder` with its length, keyed by its path relative to `folder`, with `/`.
+fn file_lengths(folder: &Path) -> BTreeMap<String, u64> {
+    let mut lengths = BTreeMap::new();
+    let mut pending = vec![(folder.to_path_buf(), String::new())];
+    while let Some((dir, relative)) = pending.pop() {
+        for entry in fs::read_dir(&dir).expect("read folder") {
+            let entry = entry.expect("read folder entry");
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let relative = if relative.is_empty() {
+                name
+            } else {
+                format!("{relative}/{name}")
+            };
+            if entry.file_type().expect("file type").is_dir() {
+                pending.push((entry.path(), relative));
+            } else {
+                let length = fs::metadata(entry.path()).expect("file length").len();
+                lengths.insert(relative, length);
+            }
+        }
+    }
+    lengths
+}
+
+/// The entries of the import library `library` in one file's summary.
+fn import_entries<'a>(pe: &'a serde_json::Value, library: &str) -> &'a [serde_json::Value] {
+    pe["imports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|imported| imported["library"] == library)
+        .unwrap_or_else(|| panic!("no import library {library}"))["entries"]
+        .as_array()
+        .unwrap()
+}
+
+/// Whether some entry in `entries` imports the function `name`.
+fn imports_name(entries: &[serde_json::Value], name: &str) -> bool {
+    entries.iter().any(|entry| entry["name"] == name)
+}
+
+/// Whether some entry in `entries` imports by `ordinal`.
+fn imports_ordinal(entries: &[serde_json::Value], ordinal: u64) -> bool {
+    entries.iter().any(|entry| entry["ordinal"] == ordinal)
+}
+
+#[test]
+fn inspect_reports_the_test_program_and_the_invalid_file() {
+    let root = fresh_dir("end_to_end");
+    let title = root.join("title");
+    fs::create_dir_all(title.join("sub")).unwrap();
+    fs::copy(test_program(), title.join("basic.exe")).unwrap();
+    fs::write(title.join("sub").join("broken.dll"), b"not a pe").unwrap();
+    let before = file_lengths(&title);
+    let out = root.join("report.json");
+
+    let output = inspect(&root, &[path_str(&title), "--out", path_str(&out)]);
+
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "inspected 2 files\n"
+    );
+    assert_eq!(file_lengths(&title), before, "the inspected folder changed");
+
+    let text = fs::read_to_string(&out).expect("report was written");
+    let report: serde_json::Value = serde_json::from_str(&text).expect("report is JSON");
+    let files = report["files"].as_array().unwrap();
+    let paths: Vec<&str> = files
+        .iter()
+        .map(|file| file["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, ["basic.exe", "sub/broken.dll"]);
+
+    let program = &files[0]["pe"];
+    assert!(program.is_object(), "basic.exe has no pe: {}", files[0]);
+    assert_eq!(program["machine"], 34404);
+
+    let xgameruntime = import_entries(program, "xgameruntime.dll");
+    assert!(
+        imports_name(xgameruntime, "XGameRuntimeInitialize"),
+        "{xgameruntime:?}"
+    );
+    assert!(
+        imports_name(xgameruntime, "XSystemGetDeviceType"),
+        "{xgameruntime:?}"
+    );
+    let synthetic = import_entries(program, "retax_synthetic_ordinals.dll");
+    assert!(imports_ordinal(synthetic, 1), "{synthetic:?}");
+    assert!(imports_ordinal(synthetic, 7), "{synthetic:?}");
+
+    let relocations = program["relocation_count"].as_u64().unwrap();
+    assert!(relocations >= 3, "relocation_count is {relocations}");
+    let exceptions = program["exception_entry_count"].as_u64().unwrap();
+    assert!(exceptions >= 1, "exception_entry_count is {exceptions}");
+    assert_eq!(program["delay_imports"], serde_json::json!([]));
+    assert_eq!(program["export_count"], 0);
+    assert_eq!(program["tls_callback_count"], 0);
+    assert!(
+        program["sections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|section| section["name"] == ".text"),
+        "no .text section"
+    );
+
+    let broken = &files[1];
+    assert!(broken["error"].is_string());
+    assert!(broken.get("pe").is_none());
+
+    let lowered = text.to_lowercase();
+    assert!(
+        !lowered.contains("not a pe"),
+        "the report has file contents"
+    );
+    let folder = path_str(&root).to_lowercase();
+    for form in [
+        folder.replace('\\', "/"),
+        folder.replace('\\', "\\\\"),
+        folder.clone(),
+    ] {
+        assert!(
+            !lowered.contains(form.as_str()),
+            "the report has an absolute path"
+        );
+    }
 }
