@@ -3,11 +3,13 @@
 #![forbid(unsafe_code)]
 
 mod error;
+mod imports;
 mod view;
 
 use view::{View, add, element};
 
 pub use error::PeError;
+pub use imports::{ImportEntry, ImportLibrary};
 
 // Limits on counts read from the file. Each one caps the work a malformed input can cause.
 pub const MAX_SECTIONS: u32 = 96;
@@ -35,6 +37,8 @@ pub struct PeFile {
     pub dll_characteristics: u16,
     pub data_directories: Vec<DataDirectory>,
     pub sections: Vec<Section>,
+    pub imports: Vec<ImportLibrary>,
+    pub delay_imports: Vec<ImportLibrary>,
     // Later steps add fields here.
 }
 
@@ -170,7 +174,8 @@ pub fn parse(bytes: &[u8]) -> Result<PeFile, PeError> {
         });
     }
 
-    Ok(PeFile {
+    // The import reader needs the sections while `view` still holds them, so they are set last.
+    let mut pe = PeFile {
         machine,
         characteristics,
         image_base,
@@ -182,8 +187,15 @@ pub fn parse(bytes: &[u8]) -> Result<PeFile, PeError> {
         subsystem,
         dll_characteristics,
         data_directories,
-        sections: view.into_sections(),
-    })
+        sections: Vec::new(),
+        imports: Vec::new(),
+        delay_imports: Vec::new(),
+    };
+    let (imports, delay_imports) = imports::read_directories(&pe, &mut view)?;
+    pe.imports = imports;
+    pe.delay_imports = delay_imports;
+    pe.sections = view.into_sections();
+    Ok(pe)
 }
 
 /// The section name: the eight-byte field up to its first NUL.
@@ -194,8 +206,6 @@ fn section_name(raw: [u8; 8]) -> String {
 
 impl PeFile {
     /// Data directory `index`, or `None` if it is out of range or empty (RVA or size is 0).
-    // Used from step 3 (imports) for directories 1 and 13.
-    #[allow(dead_code)]
     fn dir(&self, index: usize) -> Option<DataDirectory> {
         let directory = self.data_directories.get(index)?;
         (directory.rva != 0 && directory.size != 0).then(|| directory.clone())
@@ -220,6 +230,8 @@ mod tests {
             dll_characteristics: 0,
             data_directories,
             sections: Vec::new(),
+            imports: Vec::new(),
+            delay_imports: Vec::new(),
         }
     }
 

@@ -29,11 +29,7 @@ pub(crate) struct View<'a> {
     // Read by `va_to_rva`, which step 5 (TLS) uses.
     #[allow(dead_code)]
     image_base: u64,
-    // Read by `map_rva`, which step 3 (imports) uses.
-    #[allow(dead_code)]
     size_of_headers: u32,
-    // Read by `name_at`, which step 3 (imports) uses.
-    #[allow(dead_code)]
     name_bytes: u32,
 }
 
@@ -100,8 +96,6 @@ impl<'a> View<'a> {
     }
 
     /// File offset of `rva`, and how many bytes are mapped from there.
-    // Used from step 3 (imports) through `rva_to_offset` and `name_at`.
-    #[allow(dead_code)]
     fn map_rva(&self, rva: u32) -> Option<(u64, u64)> {
         let rva = u64::from(rva);
         let headers = u64::from(self.size_of_headers);
@@ -121,8 +115,6 @@ impl<'a> View<'a> {
     }
 
     /// File offset of `len` bytes at `rva`. Errors if the range is not mapped, or if it lies past the input.
-    // Used from step 3 (imports).
-    #[allow(dead_code)]
     pub(crate) fn rva_to_offset(
         &self,
         rva: u32,
@@ -148,8 +140,6 @@ impl<'a> View<'a> {
     }
 
     /// The NUL-terminated name at `rva`: at most `MAX_NAME_LEN` bytes, all inside the mapped range.
-    // Used from step 3 (imports).
-    #[allow(dead_code)]
     pub(crate) fn name_at(&mut self, rva: u32, what: &'static str) -> Result<String, PeError> {
         let unterminated = || PeError::UnterminatedName { what, rva };
         let (offset, mapped) = self.map_rva(rva).ok_or_else(unterminated)?;
