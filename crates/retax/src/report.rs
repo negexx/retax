@@ -146,12 +146,12 @@ mod tests {
                     Export {
                         ordinal: 1,
                         rva: 0x1000,
-                        name: None,
+                        names: Vec::new(),
                     },
                     Export {
                         ordinal: 2,
                         rva: 0x1010,
-                        name: Some("Named".into()),
+                        names: vec!["Named".into()],
                     },
                 ],
             }),

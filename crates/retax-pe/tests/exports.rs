@@ -11,12 +11,12 @@ fn exports() -> Exports {
             Export {
                 ordinal: 5,
                 rva: 0x2200,
-                name: None,
+                names: Vec::new(),
             },
             Export {
                 ordinal: 7,
                 rva: 0x2300,
-                name: Some("Exported".to_string()),
+                names: vec!["Exported".to_string()],
             },
         ],
     }
@@ -169,7 +169,48 @@ fn name_ordinals_are_not_biased_by_ordinal_base() {
     image.put_u16(EXPORT_NAME_ORDINALS, 0);
     let pe = parse(&image.bytes).expect("image parses");
     let functions = pe.exports.expect("exports present").functions;
-    assert_eq!(functions[0].name.as_deref(), Some("Exported"));
+    assert_eq!(functions[0].names, vec!["Exported".to_string()]);
     assert_eq!(functions[0].ordinal, 5);
-    assert_eq!(functions[1].name, None);
+    assert!(functions[1].names.is_empty());
+}
+
+#[test]
+fn two_names_selecting_one_function_are_both_kept_in_table_order() {
+    let mut image = TestImage::new();
+    write_exports(&mut image);
+    // A second name-table entry, after `Exported`, also selects function 2.
+    image.put_u32(EXPORT_DIRECTORY + 24, 2);
+    image.put_u32(EXPORT_NAMES + 4, 0x2120);
+    image.put_u16(EXPORT_NAME_ORDINALS + 2, 2);
+    image.put_bytes(0x2120, b"Second\0");
+    let pe = parse(&image.bytes).expect("image parses");
+    let functions = pe.exports.expect("exports present").functions;
+    assert_eq!(functions.len(), 2);
+    assert_eq!(
+        functions[1].names,
+        vec!["Exported".to_string(), "Second".to_string()]
+    );
+}
+
+#[test]
+fn export_directory_under_40_bytes_is_malformed() {
+    let mut image = TestImage::new();
+    write_exports(&mut image);
+    // The directory is 40 bytes. A declared size of 39 cannot hold it.
+    image.set_dir(0, EXPORT_DIRECTORY, 39);
+    assert_eq!(
+        parse(&image.bytes),
+        Err(PeError::Malformed {
+            what: "export directory"
+        })
+    );
+}
+
+#[test]
+fn export_directory_of_exactly_40_bytes_is_accepted() {
+    let mut image = TestImage::new();
+    write_exports(&mut image);
+    image.set_dir(0, EXPORT_DIRECTORY, 40);
+    let pe = parse(&image.bytes).expect("a 40-byte export directory parses");
+    assert_eq!(pe.exports, Some(exports()));
 }

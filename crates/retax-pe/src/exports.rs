@@ -1,4 +1,4 @@
-//! The export directory: the DLL's name, and its functions by ordinal, with a name where one selects them.
+//! The export directory: the DLL's name, and its functions by ordinal, with the names that select them.
 
 use std::collections::BTreeMap;
 
@@ -21,12 +21,13 @@ pub struct Exports {
     pub functions: Vec<Export>,
 }
 
-/// One exported function. `name` is `None` when only its ordinal exports it.
+/// One exported function. `names` lists every name that selects it, in name-table order. It is empty
+/// when only its ordinal exports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Export {
     pub ordinal: u32,
     pub rva: u32,
-    pub name: Option<String>,
+    pub names: Vec<String>,
 }
 
 /// Reads the export directory, if the image has one.
@@ -34,6 +35,11 @@ pub(crate) fn read_exports(pe: &PeFile, view: &mut View<'_>) -> Result<Option<Ex
     let Some(dir) = pe.dir(EXPORT_DIRECTORY) else {
         return Ok(None);
     };
+    if dir.size < EXPORT_DIRECTORY_SIZE {
+        return Err(PeError::Malformed {
+            what: "export directory",
+        });
+    }
     let at = view.rva_to_offset(dir.rva, EXPORT_DIRECTORY_SIZE, "export directory")?;
     let name_rva = field(view, at, 12)?;
     let ordinal_base = field(view, at, 16)?;
@@ -89,7 +95,7 @@ pub(crate) fn read_exports(pe: &PeFile, view: &mut View<'_>) -> Result<Option<Ex
         functions.push(Export {
             ordinal,
             rva,
-            name: names.remove(&index),
+            names: names.remove(&index).unwrap_or_default(),
         });
     }
     Ok(Some(Exports {
@@ -100,15 +106,15 @@ pub(crate) fn read_exports(pe: &PeFile, view: &mut View<'_>) -> Result<Option<Ex
 }
 
 /// The names keyed by the function index their name ordinal selects. Each name table entry is read
-/// once. If two entries select the same function, the first one is kept.
+/// once, and every name is kept, in name-table order.
 fn read_names(
     view: &mut View<'_>,
     count: u32,
     names_rva: u32,
     name_ordinals_rva: u32,
     function_count: u32,
-) -> Result<BTreeMap<u32, String>, PeError> {
-    let mut names = BTreeMap::new();
+) -> Result<BTreeMap<u32, Vec<String>>, PeError> {
+    let mut names: BTreeMap<u32, Vec<String>> = BTreeMap::new();
     for index in 0..count {
         let ordinal_at = entry_offset(
             view,
@@ -132,7 +138,7 @@ fn read_names(
             });
         }
         let name = view.name_at(name_rva, "export name")?;
-        names.entry(function_index).or_insert(name);
+        names.entry(function_index).or_default().push(name);
     }
     Ok(names)
 }

@@ -1,6 +1,6 @@
 mod common;
 
-use common::{IMAGE_BASE, TLS_DIRECTORY, TestImage, write_tls};
+use common::{IMAGE_BASE, SECTION_TABLE, TLS_DIRECTORY, TestImage, write_tls};
 use retax_pe::{MAX_TLS_CALLBACKS, PeError, Tls, parse};
 
 fn written_tls() -> Tls {
@@ -15,8 +15,9 @@ fn written_tls() -> Tls {
     }
 }
 
-/// An image whose TLS callbacks start at 0x1000 and are all `IMAGE_BASE + 0x1000`, `count` of them
-/// with no terminator. The directory is at 0x3E00, past the callbacks.
+/// An image whose TLS callbacks start at 0x1000 and are all `IMAGE_BASE + 0x1000`: `count` of them,
+/// then a zero terminator. `TestImage::new` zero-fills the image, so the word after the last callback
+/// is that terminator. The directory is at 0x3E00, past the callbacks.
 fn image_with_callbacks(count: u32) -> TestImage {
     let mut image = TestImage::new();
     for index in 0..count {
@@ -56,6 +57,20 @@ fn callbacks_va_below_image_base_is_out_of_bounds() {
 }
 
 #[test]
+fn tls_directory_under_40_bytes_is_malformed() {
+    let mut image = TestImage::new();
+    write_tls(&mut image);
+    // The directory is 40 bytes. A declared size of 39 cannot hold it.
+    image.set_dir(9, TLS_DIRECTORY, 39);
+    assert_eq!(
+        parse(&image.bytes),
+        Err(PeError::Malformed {
+            what: "TLS directory",
+        })
+    );
+}
+
+#[test]
 fn zero_callbacks_va_gives_an_empty_callback_list() {
     let mut image = TestImage::new();
     write_tls(&mut image);
@@ -83,6 +98,27 @@ fn callback_array_without_terminator_is_out_of_bounds() {
         Err(PeError::RvaOutOfBounds {
             what: "TLS callback",
             rva: 0x4000,
+        })
+    );
+}
+
+#[test]
+fn callback_rva_past_32_bits_is_out_of_bounds() {
+    // One section at RVA 0xFFFF_F000 whose 0x1000 raw bytes are file 0x1000 to 0x1FFF. The directory
+    // is at its start. The one callback is its last 8 bytes, at RVA 0xFFFF_FFF8, so the next callback
+    // would be at RVA 0x1_0000_0000.
+    let mut image = TestImage::new();
+    image.put_u32(SECTION_TABLE + 8, 0x1000);
+    image.put_u32(SECTION_TABLE + 12, 0xFFFF_F000);
+    image.put_u32(SECTION_TABLE + 16, 0x1000);
+    image.put_u64(0x1000 + 24, IMAGE_BASE + 0xFFFF_FFF8);
+    image.put_u64(0x1FF8, IMAGE_BASE + 0x1000);
+    image.set_dir(9, 0xFFFF_F000, 40);
+    assert_eq!(
+        parse(&image.bytes),
+        Err(PeError::RvaOutOfBounds {
+            what: "TLS callback",
+            rva: 0xFFFF_FFF8,
         })
     );
 }

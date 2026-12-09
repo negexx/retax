@@ -26,6 +26,11 @@ pub(crate) fn read_tls(pe: &PeFile, view: &View<'_>) -> Result<Option<Tls>, PeEr
     let Some(dir) = pe.dir(TLS_DIRECTORY) else {
         return Ok(None);
     };
+    if dir.size < TLS_DIRECTORY_SIZE {
+        return Err(PeError::Malformed {
+            what: "TLS directory",
+        });
+    }
     let at = view.rva_to_offset(dir.rva, TLS_DIRECTORY_SIZE, "TLS directory")?;
     let field = |delta: u64| add(at, delta, "TLS directory");
     let raw_data_start_va = view.u64_at(field(0)?, "TLS directory")?;
