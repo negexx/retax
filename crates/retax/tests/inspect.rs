@@ -103,6 +103,39 @@ fn exe_and_dll_match_in_any_letter_case_and_subfolders_are_read() {
 }
 
 #[test]
+fn names_with_trailing_dots_or_spaces_are_read() {
+    let root = fresh_dir("trailing_dots_and_spaces");
+    let folder = root.join("title");
+    fs::create_dir_all(&folder).unwrap();
+    // Windows strips trailing dots and spaces from ordinary paths, so these files are created
+    // through the verbatim form of the folder.
+    let verbatim = fs::canonicalize(&folder).unwrap();
+    for name in ["a.dll.", "b.exe ", ".dll"] {
+        fs::write(verbatim.join(name), b"not a pe").unwrap();
+    }
+    let out = root.join("report.json");
+
+    let output = inspect(&root, &[path_str(&folder), "--out", path_str(&out)]);
+
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "inspected 3 files\n"
+    );
+    let report = read_report(&out);
+    let files = report["files"].as_array().unwrap();
+    let paths: Vec<&str> = files
+        .iter()
+        .map(|file| file["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, [".dll", "a.dll.", "b.exe "]);
+    for file in files {
+        let error = file["error"].as_str().expect("file has an error");
+        assert!(!error.starts_with("read failed"), "{error}");
+    }
+}
+
+#[test]
 fn out_inside_the_folder_is_refused_and_nothing_is_written() {
     let root = fresh_dir("out_inside");
     let folder = root.join("title");

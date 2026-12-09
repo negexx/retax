@@ -109,8 +109,10 @@ fn is_network(prefix: Option<Prefix<'_>>) -> bool {
 
 /// Reads every `.exe` and `.dll` under `folder`, sorted by relative path. Symlinks are skipped.
 pub fn collect(folder: &Path) -> io::Result<Report> {
+    // The verbatim form keeps the trailing dots and spaces that Windows strips from ordinary paths.
+    let folder = fs::canonicalize(folder)?;
     let mut files = Vec::new();
-    let mut pending = vec![(folder.to_path_buf(), String::new())];
+    let mut pending = vec![(folder, String::new())];
     while let Some((dir, relative)) = pending.pop() {
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
@@ -139,10 +141,15 @@ pub fn collect(folder: &Path) -> io::Result<Report> {
     })
 }
 
+/// Whether the file name ends in `.exe` or `.dll`, in any letter case. Trailing dots and spaces
+/// are ignored, so `a.dll.` counts: Windows can store such a name in the verbatim form of a path.
 fn is_pe_file(path: &Path) -> bool {
-    path.extension()
-        .and_then(OsStr::to_str)
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("dll"))
+    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+        return false;
+    };
+    let lower = name.to_lowercase();
+    let trimmed = lower.trim_end_matches(['.', ' ']);
+    trimmed.ends_with(".exe") || trimmed.ends_with(".dll")
 }
 
 fn inspect_file(path: &Path, relative_path: String, max_len: u64) -> FileReport {
@@ -207,6 +214,31 @@ mod tests {
                 .error
                 .is_some_and(|error| error != "file is larger than 1 GiB")
         );
+    }
+
+    #[test]
+    fn names_ending_in_exe_or_dll_are_selected_in_any_case() {
+        for name in [
+            ".dll", ".exe", "a.dll", "GAME.EXE", "a.dll.", "a.exe ", "A.DLL. .",
+        ] {
+            assert!(is_pe_file(Path::new(name)), "{name} is not selected");
+        }
+    }
+
+    #[test]
+    fn other_names_are_not_selected() {
+        for name in [
+            "a.txt",
+            "dll",
+            "exe",
+            "a.dll.txt",
+            "a.dl",
+            "a.dllx",
+            ".",
+            "..",
+        ] {
+            assert!(!is_pe_file(Path::new(name)), "{name} is selected");
+        }
     }
 
     /// An empty directory in the temp directory, unique to this test run.
