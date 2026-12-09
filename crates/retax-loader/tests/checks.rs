@@ -1,15 +1,25 @@
-//! The refusal checks and the entry point check, run on the fixture from `common::pe()`.
+//! The refusal checks and the entry point check, run on the fixture from `common::pe()`, and the test of the DLL builder
+//! in `common::library`, whose DLLs the library checks accept.
+
+#![allow(
+    clippy::arithmetic_side_effects,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "the helpers that read the built DLL are not test functions, so clippy.toml's test allowances miss them; a bad offset is a bug in the builder"
+)]
 
 mod common;
 
+use common::library::{EntrySpec, ExportSpec, ImportSpec, LibrarySpec, library, offsets};
 use common::pe;
+use common::program::put;
 use retax_loader::{
     LoadError, MAX_IMAGE_SIZE, check_library, check_supported, entry_rva, helper_dll,
     library_entry_rva,
 };
 use retax_pe::{
-    DataDirectory, Export, Exports, ImportLibrary, PeError, PeFile, Relocation, RelocationBlock,
-    parse,
+    DataDirectory, Export, Exports, ImportEntry, ImportLibrary, PeError, PeFile, Relocation,
+    RelocationBlock, parse,
 };
 
 /// Changes one thing in a `PeFile`.
@@ -472,5 +482,363 @@ fn the_library_entry_point_is_optional_and_must_be_inside_the_image() {
     assert_eq!(
         library_entry_rva(&library),
         Err(LoadError::OutOfBounds("entry point"))
+    );
+}
+
+/// The `N` bytes at file offset `at`.
+fn read<const N: usize>(bytes: &[u8], at: usize) -> [u8; N] {
+    bytes[at..at + N]
+        .try_into()
+        .expect("the field lies inside the file")
+}
+
+/// The file offset of `rva`, which must lie inside a section's span. The builder pads each section's raw data to the file
+/// alignment, so the raw data covers the whole span.
+fn file_offset(pe: &PeFile, rva: u32) -> usize {
+    let section = pe
+        .sections
+        .iter()
+        .find(|section| {
+            rva >= section.virtual_address && rva - section.virtual_address < section.virtual_size
+        })
+        .expect("the RVA lies in a section");
+    usize::try_from(section.raw_offset + (rva - section.virtual_address))
+        .expect("a u32 fits in usize")
+}
+
+/// The text at file offset `at`, up to its NUL byte.
+fn text_at(bytes: &[u8], at: usize) -> String {
+    let len = bytes[at..]
+        .iter()
+        .position(|&byte| byte == 0)
+        .expect("the text ends with a NUL byte");
+    String::from_utf8(bytes[at..at + len].to_vec()).expect("the text is UTF-8")
+}
+
+/// The RVA of the slot that the stub at `rva` jumps through. The stub must be `jmp [rip+disp32]`, and the displacement
+/// counts from the end of its six bytes.
+fn jump_slot(bytes: &[u8], pe: &PeFile, rva: u32) -> u32 {
+    let at = file_offset(pe, rva);
+    assert_eq!(
+        bytes[at..at + 2],
+        [0xFF, 0x25],
+        "the stub at {rva:#x} is a jump through memory"
+    );
+    let displacement = i32::from_le_bytes(read(bytes, at + 2));
+    u32::try_from(i64::from(rva) + 6 + i64::from(displacement)).expect("the slot is in the image")
+}
+
+/// The `N` bytes of the export with `ordinal`, from its first byte on.
+fn export_code<const N: usize>(bytes: &[u8], pe: &PeFile, ordinal: u32) -> [u8; N] {
+    let exports = pe.exports.as_ref().expect("the DLL has exports");
+    let export = exports
+        .functions
+        .iter()
+        .find(|export| export.ordinal == ordinal)
+        .expect("the export exists");
+    read(bytes, file_offset(pe, export.rva))
+}
+
+/// A DLL spec with every kind of export and import. Its exports are in neither ordinal nor name order, ordinal 3 has no
+/// export, and ordinal 4 has no name. Its four imports are two by name from `one.dll` and two by ordinal from `two.dll`,
+/// so the import with flat index 2 is the first one of the second library.
+fn mixed_spec() -> LibrarySpec {
+    let named = |name: &str| ImportSpec::Name(name.to_string());
+    LibrarySpec {
+        exports: vec![
+            ExportSpec::CallsImport {
+                name: "Calls".to_string(),
+                ordinal: 7,
+                import: 2,
+            },
+            ExportSpec::Forwarder {
+                name: "Mid".to_string(),
+                ordinal: 5,
+                target: "other.Target".to_string(),
+            },
+            ExportSpec::Returns {
+                name: None,
+                ordinal: 4,
+                value: 9,
+            },
+            ExportSpec::Returns {
+                name: Some("Zulu".to_string()),
+                ordinal: 1,
+                value: 0x1234_5678,
+            },
+            ExportSpec::Faults {
+                name: "Alpha".to_string(),
+                ordinal: 2,
+            },
+        ],
+        imports: vec![
+            ("one.dll".to_string(), vec![named("First"), named("Second")]),
+            (
+                "two.dll".to_string(),
+                vec![ImportSpec::Ordinal(3), ImportSpec::Ordinal(9)],
+            ),
+        ],
+        entry: EntrySpec::JumpsToImport(0),
+    }
+}
+
+#[test]
+fn a_built_dll_has_the_exports_and_imports_of_its_spec_and_is_accepted() {
+    let bytes = library(&mixed_spec());
+    let pe = parse(&bytes).expect("the built DLL parses");
+    assert_eq!(pe.machine, 0x8664);
+    assert_eq!(pe.characteristics, 0x2022);
+
+    // Each name selects its own ordinal, in spite of the order of the spec, and the gap at ordinal 3 lists nothing.
+    let exports = pe
+        .exports
+        .as_ref()
+        .expect("the DLL has an export directory");
+    assert_eq!(exports.ordinal_base, 1);
+    let listed: Vec<(u32, Vec<&str>)> = exports
+        .functions
+        .iter()
+        .map(|export| {
+            (
+                export.ordinal,
+                export.names.iter().map(String::as_str).collect(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            (1, vec!["Zulu"]),
+            (2, vec!["Alpha"]),
+            (4, vec![]),
+            (5, vec!["Mid"]),
+            (7, vec!["Calls"])
+        ]
+    );
+
+    // Code is in `.text`. The forwarder lies in the export directory, and its text there is the target.
+    let text = pe
+        .sections
+        .iter()
+        .find(|section| section.name == ".text")
+        .expect("the DLL has a .text section");
+    let in_text =
+        |rva: u32| (text.virtual_address..text.virtual_address + text.virtual_size).contains(&rva);
+    let directory = pe.data_directories[0];
+    let in_directory = |rva: u32| (directory.rva..directory.rva + directory.size).contains(&rva);
+    for export in &exports.functions {
+        assert!(
+            export.rva < pe.size_of_image,
+            "ordinal {} is in the image",
+            export.ordinal
+        );
+        if export.ordinal == 5 {
+            assert!(
+                in_directory(export.rva),
+                "the forwarder is in the directory"
+            );
+            assert_eq!(
+                text_at(&bytes, file_offset(&pe, export.rva)),
+                "other.Target"
+            );
+        } else {
+            assert!(in_text(export.rva), "ordinal {} is code", export.ordinal);
+            assert!(
+                !in_directory(export.rva),
+                "ordinal {} is code",
+                export.ordinal
+            );
+        }
+    }
+
+    // The imports, library by library and entry by entry, in the order of the spec.
+    let hinted = |name: &str| ImportEntry::Name {
+        hint: 0,
+        name: name.to_string(),
+    };
+    assert_eq!(pe.imports.len(), 2);
+    assert_eq!(pe.imports[0].name, "one.dll");
+    assert_eq!(pe.imports[0].entries, [hinted("First"), hinted("Second")]);
+    assert_eq!(pe.imports[1].name, "two.dll");
+    assert_eq!(
+        pe.imports[1].entries,
+        [ImportEntry::Ordinal(3), ImportEntry::Ordinal(9)]
+    );
+
+    // One DIR64 fixup, on a stored pointer that holds the preferred address of code in the image.
+    assert_eq!(pe.relocations.len(), 1);
+    let block = &pe.relocations[0];
+    assert_eq!(block.entries.len(), 1);
+    assert_eq!(block.entries[0].kind, 10);
+    let pointer_rva = block.page_rva + u32::from(block.entries[0].offset);
+    let stored = u64::from_le_bytes(read(&bytes, file_offset(&pe, pointer_rva)));
+    assert!(stored >= pe.image_base, "the pointer is a virtual address");
+    assert!(in_text(
+        u32::try_from(stored - pe.image_base).expect("the pointer is in the image")
+    ));
+
+    assert_ne!(pe.entry_point_rva, 0);
+    assert_eq!(library_entry_rva(&pe), Ok(Some(pe.entry_point_rva)));
+    assert_eq!(check_library(&pe), Ok(()));
+}
+
+#[test]
+fn a_dll_with_no_entry_point_and_nothing_else_is_accepted() {
+    let spec = LibrarySpec {
+        exports: Vec::new(),
+        imports: Vec::new(),
+        entry: EntrySpec::None,
+    };
+    let pe = parse(&library(&spec)).expect("the built DLL parses");
+    assert_eq!(pe.entry_point_rva, 0);
+    assert_eq!(library_entry_rva(&pe), Ok(None));
+    assert!(pe.imports.is_empty(), "the DLL imports nothing");
+    let exports = pe
+        .exports
+        .as_ref()
+        .expect("the DLL has an export directory");
+    assert!(exports.functions.is_empty(), "the DLL exports nothing");
+    assert_eq!(check_library(&pe), Ok(()));
+}
+
+#[test]
+fn each_stub_is_the_instruction_that_its_spec_names() {
+    let bytes = library(&mixed_spec());
+    let pe = parse(&bytes).expect("the built DLL parses");
+    // `mov eax, 0x12345678; ret`, `ud2` and `mov eax, 9; ret`.
+    assert_eq!(
+        export_code::<6>(&bytes, &pe, 1),
+        [0xB8, 0x78, 0x56, 0x34, 0x12, 0xC3]
+    );
+    assert_eq!(export_code::<2>(&bytes, &pe, 2), [0x0F, 0x0B]);
+    assert_eq!(export_code::<6>(&bytes, &pe, 4), [0xB8, 9, 0, 0, 0, 0xC3]);
+
+    // `xor eax, eax; ret`
+    let spec = LibrarySpec {
+        exports: Vec::new(),
+        imports: Vec::new(),
+        entry: EntrySpec::ReturnsZero,
+    };
+    let bytes = library(&spec);
+    let pe = parse(&bytes).expect("the built DLL parses");
+    let at = file_offset(&pe, pe.entry_point_rva);
+    assert_eq!(read::<3>(&bytes, at), [0x31, 0xC0, 0xC3]);
+}
+
+#[test]
+fn a_jump_goes_through_the_slot_of_the_import_with_that_flat_index() {
+    // One export for each import, and the entry on the last one.
+    let mut spec = mixed_spec();
+    spec.exports = (1..=4_u16)
+        .zip(0_usize..)
+        .map(|(ordinal, import)| ExportSpec::CallsImport {
+            name: format!("Calls{ordinal}"),
+            ordinal,
+            import,
+        })
+        .collect();
+    spec.entry = EntrySpec::JumpsToImport(3);
+    let bytes = library(&spec);
+    let pe = parse(&bytes).expect("the built DLL parses");
+
+    // The slots in spec order: eight bytes apart in one library's address table, and the next library's table after it.
+    let slots: Vec<u32> = pe
+        .imports
+        .iter()
+        .flat_map(|library| {
+            (0..u32::try_from(library.entries.len()).expect("a small count"))
+                .map(|index| library.address_table_rva + 8 * index)
+        })
+        .collect();
+    assert_eq!(slots.len(), 4);
+    for (index, slot) in slots.iter().enumerate() {
+        assert_eq!(slots.iter().filter(|other| *other == slot).count(), 1);
+        let ordinal = u32::try_from(index + 1).expect("a small ordinal");
+        let exports = pe.exports.as_ref().expect("the DLL has exports");
+        let rva = exports.functions[index].rva;
+        assert_eq!(exports.functions[index].ordinal, ordinal);
+        assert_eq!(jump_slot(&bytes, &pe, rva), *slot, "export {ordinal}");
+    }
+    assert_eq!(jump_slot(&bytes, &pe, pe.entry_point_rva), slots[3]);
+}
+
+#[test]
+fn each_offset_reaches_the_field_that_a_test_patches() {
+    let spec = mixed_spec();
+    let bytes = library(&spec);
+    let offsets = offsets(&spec);
+    let pe = parse(&bytes).expect("the built DLL parses");
+    let patched = |at: usize, value: &[u8]| {
+        let mut copy = bytes.clone();
+        put(&mut copy, at, value);
+        copy
+    };
+
+    assert_eq!(
+        parse(&patched(offsets.machine, &0x014Cu16.to_le_bytes())),
+        Err(PeError::UnsupportedMachine(0x014C))
+    );
+
+    let not_a_dll = patched(offsets.characteristics, &0x0022u16.to_le_bytes());
+    assert_eq!(
+        check_library(&parse(&not_a_dll).expect("the patched DLL parses")),
+        refused("the file is not a DLL")
+    );
+
+    // The first fixup is a DIR64 fixup, and becomes type 3.
+    let fixup = u16::from_le_bytes(read(&bytes, offsets.relocation_entry));
+    assert_eq!(fixup >> 12, 10);
+    let type_3 = patched(
+        offsets.relocation_entry,
+        &((3 << 12) | (fixup & 0x0FFF)).to_le_bytes(),
+    );
+    assert_eq!(
+        check_library(&parse(&type_3).expect("the patched DLL parses")),
+        refused("unsupported relocation type 3")
+    );
+
+    // Directory 13 is the delay-import table. RVA 0x1E0 is in the zero padding of the headers, so its first descriptor is
+    // zero and the table parses as empty.
+    let mut delayed = patched(offsets.directory_13_rva, &0x1E0u32.to_le_bytes());
+    put(
+        &mut delayed,
+        offsets.directory_13_size,
+        &32u32.to_le_bytes(),
+    );
+    let delayed = parse(&delayed).expect("the patched DLL parses");
+    assert_eq!(
+        delayed.data_directories[13],
+        DataDirectory {
+            rva: 0x1E0,
+            size: 32
+        }
+    );
+    assert_eq!(
+        check_library(&delayed),
+        refused("the program has delay-loaded imports")
+    );
+
+    let no_entry = patched(offsets.entry_point, &0u32.to_le_bytes());
+    assert_eq!(
+        library_entry_rva(&parse(&no_entry).expect("the patched DLL parses")),
+        Ok(None)
+    );
+    let far_entry = patched(offsets.entry_point, &pe.size_of_image.to_le_bytes());
+    assert_eq!(
+        library_entry_rva(&parse(&far_entry).expect("the patched DLL parses")),
+        Err(LoadError::OutOfBounds("entry point"))
+    );
+
+    let moved = patched(offsets.image_base, &0x2_0000_0000u64.to_le_bytes());
+    assert_eq!(
+        parse(&moved).expect("the patched DLL parses").image_base,
+        0x2_0000_0000
+    );
+
+    // A smaller image leaves the exports in `.text` outside it.
+    let small = patched(offsets.size_of_image, &0x1000u32.to_le_bytes());
+    assert_eq!(
+        check_library(&parse(&small).expect("the patched DLL parses")),
+        Err(LoadError::OutOfBounds("export"))
     );
 }

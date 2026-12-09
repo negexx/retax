@@ -21,7 +21,7 @@ pub fn put_directory(file: &mut [u8], index: usize, rva: u32, size: u32) {
 
 /// Writes a section header at `at`: the name, then `VirtualSize`, `VirtualAddress`, `SizeOfRawData` and
 /// `PointerToRawData` from `fields`, then `Characteristics`.
-fn put_section(file: &mut [u8], at: usize, name: &str, fields: [u32; 4], characteristics: u32) {
+pub fn put_section(file: &mut [u8], at: usize, name: &str, fields: [u32; 4], characteristics: u32) {
     let [virtual_size, virtual_address, raw_size, raw_offset] = fields;
     put(file, at, name.as_bytes());
     put(file, at + 8, &virtual_size.to_le_bytes());

@@ -17,6 +17,13 @@ use std::process::Output;
 #[path = "../../../retax-loader/tests/common/titles.rs"]
 pub mod titles;
 
+// The loader's tests build hand-made DLLs with these two files. `library` reaches `program` as `super::program`, so they
+// stay siblings here, as they are in the loader's tests.
+#[path = "../../../retax-loader/tests/common/library.rs"]
+pub mod library;
+#[path = "../../../retax-loader/tests/common/program.rs"]
+pub mod program;
+
 /// A new, empty folder for one test, under `suite` in the target temp directory. Leftovers from an earlier run are
 /// removed first.
 pub fn fresh_dir(suite: &str, name: &str) -> PathBuf {

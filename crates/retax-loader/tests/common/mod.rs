@@ -2,6 +2,7 @@
 
 #![allow(dead_code, reason = "each test file uses only some of these helpers")]
 
+pub mod library;
 pub mod program;
 pub mod titles;
 
