@@ -34,8 +34,8 @@ const UNWIND_INFO_HEADER_LEN: u64 = 4;
 /// The bytes of the exception handler address or termination handler address that follows the unwind codes.
 const HANDLER_ADDRESS_LEN: u64 = 4;
 /// The `Flags` bits of an unwind info, which are the high five bits of its first byte. `UNW_FLAG_EHANDLER` and
-/// `UNW_FLAG_UHANDLER` put a handler address after the codes, and `UNW_FLAG_CHAININFO` puts a `RUNTIME_FUNCTION`
-/// there instead.
+/// `UNW_FLAG_UHANDLER` put a handler address after the codes. `UNW_FLAG_CHAININFO` puts a `RUNTIME_FUNCTION` after the
+/// codes. A header that sets the chain flag with a handler flag is refused, since both need the same bytes.
 const UNW_FLAG_EHANDLER: u8 = 0x1;
 const UNW_FLAG_UHANDLER: u8 = 0x2;
 const UNW_FLAG_CHAININFO: u8 = 0x4;
@@ -174,28 +174,44 @@ pub fn protection_plan(pe: &PeFile) -> Result<Vec<Protection>, LoadError> {
 }
 
 /// Finds the program's exception table, which Windows searches to unwind a frame. The table is read from `image`,
-/// because Windows reads it from the laid-out image and not from the file. `image` must be the output of `layout`
-/// and `relocate` for `pe`. Returns the table's RVA and its entry count, the two values that `RtlAddFunctionTable`
-/// takes, or `None` if the program has no table.
+/// because Windows reads it from the laid-out image and not from the file. `image` must be the output of `layout` and
+/// `relocate` for `pe`, plus the import slots and the TLS index that `load` writes after them. It must run after the
+/// last write to the image and before page protections are applied, so that it checks the bytes Windows reads.
+/// Returns the table's RVA and its entry count, the two values that `RtlAddFunctionTable` takes, or `None` if the
+/// program has no table.
 ///
-/// Each entry is checked, and so is its unwind info: the four-byte header, the codes that the header counts, and
-/// the handler address or chained entry that the header's flags announce. The handler's own exception data is not
-/// checked, and a chained entry is not followed.
+/// Each entry is checked, and so is its unwind info: the four-byte header, the codes that the header counts, and the
+/// handler address or chained entry that the header's flags announce. A handler address must be below `SizeOfImage`,
+/// but the handler's own exception data after that address is not checked. A chained entry is followed once: its code
+/// range and its unwind info are checked the same way, and the unwind info it reaches must not chain again.
 ///
 /// # Errors
 ///
-/// Returns `Refused` if the directory's size is not a multiple of 12, if the table's RVA is not a multiple of 4,
-/// or if the entries are not sorted by begin address or two of them overlap. Returns `OutOfBounds("exception
-/// table")` if the table, an entry's code range or an entry's unwind info does not lie inside `image`, if an
-/// entry's begin is not below its end, or if an unwind info's RVA is not a multiple of 4. Windows binary-searches
-/// the table, so it refuses both kinds of disorder.
+/// Returns `OutOfBounds("image")` if `image` is not `SizeOfImage` bytes long. Returns `OutOfBounds("exception table")`
+/// if the directory has an RVA of 0 with a size, or if the table, an entry's code range, an entry's unwind info, a
+/// handler address or a chained entry does not lie inside `image`. The same error is returned for a code range that is
+/// empty, reversed or past the end of the image, and for a handler address that is not below `SizeOfImage`. Returns
+/// `Refused` if the directory's size is not a multiple of 12, if the table's RVA is not a multiple of 4, if an unwind
+/// info's RVA is not a multiple of 4, if an unwind info has both a handler and a chained entry, if the unwind info that
+/// a chained entry reaches chains again, or if the entries are not sorted by begin address or two of them overlap. The
+/// loader refuses disorder because a lookup over the table would miss entries.
 pub fn exception_table(pe: &PeFile, image: &[u8]) -> Result<Option<(u32, u32)>, LoadError> {
+    // The bounds are measured against the image's length, which must be `SizeOfImage`. A length that does not fit in
+    // `u64` is refused too.
+    let size = u64::try_from(image.len()).map_err(|_| LoadError::OutOfBounds("image"))?;
+    if size != u64::from(pe.size_of_image) {
+        return Err(LoadError::OutOfBounds("image"));
+    }
     let Some(directory) = pe.data_directories.get(EXCEPTION_DIRECTORY).copied() else {
         return Ok(None);
     };
     // A directory with neither an RVA nor a size is absent.
     if directory.rva == 0 && directory.size == 0 {
         return Ok(None);
+    }
+    // The table cannot start at the DOS header, so a size with an RVA of 0 is outside the image.
+    if directory.rva == 0 {
+        return Err(LoadError::OutOfBounds("exception table"));
     }
     if !directory.size.is_multiple_of(RUNTIME_FUNCTION_LEN) {
         return Err(LoadError::Refused(
@@ -214,20 +230,16 @@ pub fn exception_table(pe: &PeFile, image: &[u8]) -> Result<Option<(u32, u32)>, 
     let outside = || LoadError::OutOfBounds("exception table");
     let table =
         bytes_at(image, u64::from(directory.rva), u64::from(directory.size)).ok_or_else(outside)?;
-    let size = u64::try_from(image.len()).unwrap_or(u64::MAX);
     let entry_len = usize::try_from(RUNTIME_FUNCTION_LEN).map_err(|_| outside())?;
     let mut previous_end: Option<u32> = None;
     for bytes in table.chunks_exact(entry_len) {
         let function = runtime_function(bytes).ok_or_else(outside)?;
-        if function.begin_rva >= function.end_rva || u64::from(function.end_rva) > size {
-            return Err(outside());
-        }
-        if !function.unwind_info_rva.is_multiple_of(4) {
-            return Err(outside());
-        }
-        let unwind_end = unwind_info_end(image, function.unwind_info_rva).ok_or_else(outside)?;
-        if unwind_end > size {
-            return Err(outside());
+        check_code_range(&function, size)?;
+        if let Some(chained) = check_unwind_info(image, size, function.unwind_info_rva, true)? {
+            // The chained entry is followed once: its code range is checked, and its unwind info is checked the same
+            // way, but that unwind info may not chain again.
+            check_code_range(&chained, size)?;
+            check_unwind_info(image, size, chained.unwind_info_rva, false)?;
         }
         // An entry that begins before the previous entry ends either overlaps it or is out of order, because
         // each entry's begin is below its end.
@@ -256,24 +268,71 @@ fn le_u32(bytes: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(raw))
 }
 
-/// The RVA just past the unwind info at `rva`: its header, the codes that the header counts, and the handler
-/// address or chained entry that its flags announce. `None` if the header does not lie inside `image`. The
-/// handler's own exception data is not included, and a chained entry is not read.
-fn unwind_info_end(image: &[u8], rva: u32) -> Option<u64> {
-    let header = bytes_at(image, u64::from(rva), UNWIND_INFO_HEADER_LEN)?;
+/// Checks that a `RUNTIME_FUNCTION`'s code range is not empty and ends inside an image of `size` bytes.
+fn check_code_range(function: &RuntimeFunction, size: u64) -> Result<(), LoadError> {
+    if function.begin_rva >= function.end_rva || u64::from(function.end_rva) > size {
+        return Err(LoadError::OutOfBounds("exception table"));
+    }
+    Ok(())
+}
+
+/// Checks the unwind info at `rva` in an image of `size` bytes: its header, the codes that the header counts, and the
+/// handler address or chained entry that its flags announce. A handler address must be below `size`, but the
+/// handler's own exception data is not checked. Returns the chained entry if the flags set `UNW_FLAG_CHAININFO`, so
+/// that the caller can check it, and `None` otherwise. When `may_chain` is false, the chain flag is refused at once.
+fn check_unwind_info(
+    image: &[u8],
+    size: u64,
+    rva: u32,
+    may_chain: bool,
+) -> Result<Option<RuntimeFunction>, LoadError> {
+    if !rva.is_multiple_of(4) {
+        return Err(LoadError::Refused(
+            "the unwind info is not aligned".to_string(),
+        ));
+    }
+    let outside = || LoadError::OutOfBounds("exception table");
+    let header = bytes_at(image, u64::from(rva), UNWIND_INFO_HEADER_LEN).ok_or_else(outside)?;
+    let [first, _, codes, _] = <[u8; 4]>::try_from(header).map_err(|_| outside())?;
     // The version is in the low three bits of the first byte, and the flags are in the high five.
-    let flags = *header.first()? >> 3;
-    // Each code is two bytes, and the codes are padded to an even count.
-    let codes = u64::from(*header.get(2)?);
-    let code_slots = codes.checked_add(1)? & !1;
-    let mut extent = UNWIND_INFO_HEADER_LEN.checked_add(code_slots.checked_mul(2)?)?;
-    if flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER) != 0 {
-        extent = extent.checked_add(HANDLER_ADDRESS_LEN)?;
+    let flags = first >> 3;
+    let has_handler = flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER) != 0;
+    let has_chain = flags & UNW_FLAG_CHAININFO != 0;
+    if has_handler && has_chain {
+        return Err(LoadError::Refused(
+            "the unwind info has both a handler and a chained entry".to_string(),
+        ));
     }
-    if flags & UNW_FLAG_CHAININFO != 0 {
-        extent = extent.checked_add(u64::from(RUNTIME_FUNCTION_LEN))?;
+    if has_chain && !may_chain {
+        return Err(LoadError::Refused(
+            "the exception table chains more than once".to_string(),
+        ));
     }
-    u64::from(rva).checked_add(extent)
+    // Each code is two bytes, and the codes are padded to an even count. The handler address or chained entry
+    // starts right after them.
+    let code_bytes = u64::from(codes)
+        .checked_next_multiple_of(2)
+        .and_then(|slots| slots.checked_mul(2))
+        .ok_or_else(outside)?;
+    let tail = u64::from(rva)
+        .checked_add(UNWIND_INFO_HEADER_LEN)
+        .and_then(|at| at.checked_add(code_bytes))
+        .ok_or_else(outside)?;
+    // The codes end at `tail`, so they must lie inside the image even when nothing follows them.
+    if tail > size {
+        return Err(outside());
+    }
+    if has_chain {
+        let bytes = bytes_at(image, tail, u64::from(RUNTIME_FUNCTION_LEN)).ok_or_else(outside)?;
+        return Ok(Some(runtime_function(bytes).ok_or_else(outside)?));
+    }
+    if has_handler {
+        let bytes = bytes_at(image, tail, HANDLER_ADDRESS_LEN).ok_or_else(outside)?;
+        if u64::from(le_u32(bytes, 0).ok_or_else(outside)?) >= size {
+            return Err(outside());
+        }
+    }
+    Ok(None)
 }
 
 /// The `len` bytes from `start`, or `None` if they do not all lie inside `image`.

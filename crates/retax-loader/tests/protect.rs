@@ -103,6 +103,34 @@ fn table(rva: u32, entries: &[(u32, u32, u32)]) -> (PeFile, Vec<u8>) {
     (with_directory(rva, size), image_of_size(0x3000, &parts))
 }
 
+/// `pe()` with its exception directory at 0x2100 for one entry of code at 0x1000..0x1100, whose unwind info is at
+/// 0x2200 and is `unwind`, and the image that holds them.
+fn single(unwind: Vec<u8>) -> (PeFile, Vec<u8>) {
+    let parts = [
+        (0x2100, table_bytes(&[(0x1000, 0x1100, 0x2200)])),
+        (0x2200, unwind),
+    ];
+    (with_directory(0x2100, 12), image_of_size(0x3000, &parts))
+}
+
+/// The bytes of an unwind info with the chain flag and no codes, followed by the chained entry `chained`.
+fn chain_info(chained: (u32, u32, u32)) -> Vec<u8> {
+    let mut bytes = unwind_header(0x4, 0);
+    bytes.extend(table_bytes(&[chained]));
+    bytes
+}
+
+/// `pe()` with its exception directory at 0x2100 for one entry of code at 0x1000..0x1100, whose unwind info at 0x2200
+/// is `chain_info(chained)`, and the image that holds them, with `others` written on top.
+fn chained_table(chained: (u32, u32, u32), others: &[(u32, Vec<u8>)]) -> (PeFile, Vec<u8>) {
+    let mut parts = vec![
+        (0x2100, table_bytes(&[(0x1000, 0x1100, 0x2200)])),
+        (0x2200, chain_info(chained)),
+    ];
+    parts.extend_from_slice(others);
+    (with_directory(0x2100, 12), image_of_size(0x3000, &parts))
+}
+
 /// The refusal for entries that are out of order or overlap.
 fn not_sorted() -> LoadError {
     LoadError::Refused("the exception table is not sorted or its entries overlap".to_string())
@@ -347,12 +375,15 @@ fn an_entry_whose_code_range_is_empty_or_reversed_is_refused() {
 }
 
 #[test]
-fn unwind_info_that_runs_past_the_image_is_refused() {
-    // The unwind info's four-byte header would end at 0x3002.
+fn an_unaligned_unwind_info_near_the_end_is_refused() {
+    // 0x2FFE is not a multiple of 4, so it is refused as unaligned before its header is read. The header would end at
+    // 0x3002, past the image. A header that starts at an aligned RVA and runs past the image is a separate test.
     let (pe, image) = table(0x2100, &[(0x1000, 0x1100, 0x2FFE)]);
     assert_eq!(
         exception_table(&pe, &image),
-        Err(LoadError::OutOfBounds("exception table"))
+        Err(LoadError::Refused(
+            "the unwind info is not aligned".to_string()
+        ))
     );
 }
 
@@ -362,7 +393,9 @@ fn an_unwind_info_rva_that_is_not_a_multiple_of_4_is_refused() {
         let (pe, image) = table(0x2100, &[(0x1000, 0x1100, unwind)]);
         assert_eq!(
             exception_table(&pe, &image),
-            Err(LoadError::OutOfBounds("exception table")),
+            Err(LoadError::Refused(
+                "the unwind info is not aligned".to_string()
+            )),
             "unwind info at {unwind:#x}"
         );
     }
@@ -466,11 +499,18 @@ fn a_handler_or_chained_entry_adds_its_bytes_to_the_extent() {
             size_of_image: size,
             ..with_directory(0x2100, 12)
         };
+        // A chained entry follows the codes. The chain rows have no codes, so it starts 4 bytes after the unwind RVA,
+        // and it reaches a plain unwind info at 0x2200, so that only the extent decides these rows.
+        let mut info = unwind_header(flags, codes);
+        if flags & 0x4 != 0 {
+            info.extend(table_bytes(&[(0x1000, 0x1100, 0x2200)]));
+        }
         let image = image_of_size(
             size,
             &[
                 (0x2100, table_bytes(&[(0x1000, 0x1100, unwind)])),
-                (unwind, unwind_header(flags, codes)),
+                (unwind, info),
+                (0x2200, unwind_header(0, 0)),
             ],
         );
         let expected = if accepted {
@@ -484,4 +524,170 @@ fn a_handler_or_chained_entry_adds_its_bytes_to_the_extent() {
             "image of {size:#x} bytes, unwind info at {unwind:#x} with flags {flags:#x} and {codes} codes"
         );
     }
+}
+
+#[test]
+fn an_unwind_header_that_runs_past_the_image_is_refused() {
+    // The header starts at 0x2FFC, which is aligned and inside a 0x2FFE-byte image, but its four bytes end at 0x3000.
+    let pe = PeFile {
+        size_of_image: 0x2FFE,
+        ..with_directory(0x2100, 12)
+    };
+    let image = image_of_size(
+        0x2FFE,
+        &[
+            (0x2100, table_bytes(&[(0x1000, 0x1100, 0x2FFC)])),
+            (0x2FFC, unwind_header(0, 0)),
+        ],
+    );
+    assert_eq!(
+        exception_table(&pe, &image),
+        Err(LoadError::OutOfBounds("exception table"))
+    );
+}
+
+#[test]
+fn a_handler_address_must_be_below_the_end_of_the_image() {
+    // The header at 0x2FF0 has a handler flag and no codes, so its handler address is the four bytes at 0x2FF4. Only
+    // that value is checked. The handler's own exception data after it is not read.
+    for (handler, accepted) in [(0x2FFF_u32, true), (0x3000_u32, false)] {
+        let mut unwind = unwind_header(0x1, 0);
+        unwind.extend(handler.to_le_bytes());
+        let parts = [
+            (0x2100, table_bytes(&[(0x1000, 0x1100, 0x2FF0)])),
+            (0x2FF0, unwind),
+        ];
+        let image = image_of_size(0x3000, &parts);
+        let expected = if accepted {
+            Ok(Some((0x2100, 1)))
+        } else {
+            Err(LoadError::OutOfBounds("exception table"))
+        };
+        assert_eq!(
+            exception_table(&with_directory(0x2100, 12), &image),
+            expected,
+            "handler address {handler:#x}"
+        );
+    }
+}
+
+#[test]
+fn a_handler_and_a_chained_entry_together_are_refused() {
+    // Flags 0x5, 0x6 and 0x7 set a handler flag and the chain flag together. The header is refused before its extent
+    // is read, whatever the image holds after it.
+    for flags in [0x5, 0x6, 0x7] {
+        let (pe, image) = single(unwind_header(flags, 0));
+        assert_eq!(
+            exception_table(&pe, &image),
+            Err(LoadError::Refused(
+                "the unwind info has both a handler and a chained entry".to_string()
+            )),
+            "flags {flags:#x}"
+        );
+    }
+}
+
+#[test]
+fn a_chained_entry_outside_the_image_is_refused() {
+    // The chained code range ends one byte past the image, or the chained unwind info starts at the image's end.
+    for chained in [(0x1000, 0x3001, 0x2300), (0x1000, 0x1100, 0x3000)] {
+        let (pe, image) = chained_table(chained, &[(0x2300, unwind_header(0, 0))]);
+        assert_eq!(
+            exception_table(&pe, &image),
+            Err(LoadError::OutOfBounds("exception table")),
+            "chained entry {chained:x?}"
+        );
+    }
+}
+
+#[test]
+fn a_chained_entry_with_an_empty_or_reversed_code_range_is_refused() {
+    for (begin, end) in [(0x1100, 0x1100), (0x1200, 0x1100)] {
+        let (pe, image) = chained_table((begin, end, 0x2300), &[(0x2300, unwind_header(0, 0))]);
+        assert_eq!(
+            exception_table(&pe, &image),
+            Err(LoadError::OutOfBounds("exception table")),
+            "chained code range {begin:#x}..{end:#x}"
+        );
+    }
+}
+
+#[test]
+fn a_chained_entry_whose_unwind_info_is_not_aligned_is_refused() {
+    let (pe, image) = chained_table((0x1000, 0x1100, 0x2302), &[]);
+    assert_eq!(
+        exception_table(&pe, &image),
+        Err(LoadError::Refused(
+            "the unwind info is not aligned".to_string()
+        ))
+    );
+}
+
+#[test]
+fn a_chained_entry_that_chains_again_is_refused() {
+    // The chained unwind info has the chain flag as well, so it is refused for that alone. The second case has no room
+    // for its own chained entry, and is refused all the same.
+    let cases = [
+        (0x2300, chain_info((0x1000, 0x1100, 0x2200))),
+        (0x2FF8, unwind_header(0x4, 0)),
+    ];
+    for (unwind, bytes) in cases {
+        let (pe, image) = chained_table((0x1000, 0x1100, unwind), &[(unwind, bytes)]);
+        assert_eq!(
+            exception_table(&pe, &image),
+            Err(LoadError::Refused(
+                "the exception table chains more than once".to_string()
+            )),
+            "chained unwind info at {unwind:#x}"
+        );
+    }
+}
+
+#[test]
+fn a_valid_chain_is_accepted() {
+    let (pe, image) = chained_table((0x1000, 0x1100, 0x2300), &[(0x2300, unwind_header(0, 0))]);
+    assert_eq!(exception_table(&pe, &image), Ok(Some((0x2100, 1))));
+}
+
+#[test]
+fn a_directory_at_rva_0_is_out_of_bounds_unless_it_is_empty() {
+    // The table would start at the DOS header, so a size with RVA 0 is refused. The bytes at 0 hold a valid entry
+    // here, to show that the refusal does not depend on them.
+    let parts = [
+        (0, table_bytes(&[(0x1000, 0x1100, 0x2200)])),
+        (0x2200, unwind_header(0, 0)),
+    ];
+    let image = image_of_size(0x3000, &parts);
+    assert_eq!(exception_table(&with_directory(0, 0), &image), Ok(None));
+    for size in [4, 12] {
+        assert_eq!(
+            exception_table(&with_directory(0, size), &image),
+            Err(LoadError::OutOfBounds("exception table")),
+            "size {size}"
+        );
+    }
+}
+
+#[test]
+fn an_image_that_is_not_size_of_image_bytes_is_refused_first() {
+    // The table is valid in a 0x3000-byte image, but this image is one byte shorter or longer than `SizeOfImage`.
+    let directory = with_directory(0x2100, 12);
+    for len in [0x2FFF, 0x3001] {
+        let parts = [
+            (0x2100, table_bytes(&[(0x1000, 0x1100, 0x2200)])),
+            (0x2200, unwind_header(0, 0)),
+        ];
+        let image = image_of_size(len, &parts);
+        assert_eq!(
+            exception_table(&directory, &image),
+            Err(LoadError::OutOfBounds("image")),
+            "image of {len:#x} bytes"
+        );
+    }
+    // A program with no table is refused too, because the length is checked before the directory is read.
+    let image = image_of_size(0x2FFF, &[]);
+    assert_eq!(
+        exception_table(&pe(), &image),
+        Err(LoadError::OutOfBounds("image"))
+    );
 }
