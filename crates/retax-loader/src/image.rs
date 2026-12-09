@@ -39,15 +39,18 @@ const HANDLER_ADDRESS_LEN: u64 = 4;
 const UNW_FLAG_EHANDLER: u8 = 0x1;
 const UNW_FLAG_UHANDLER: u8 = 0x2;
 const UNW_FLAG_CHAININFO: u8 = 0x4;
-/// The unwind opcodes that the loader walks, from Microsoft's x64 unwind codes. `UWOP_EPILOG` (6) and
-/// `UWOP_SPARE_CODE` (7) are not walked, so a code with either opcode is refused with the opcodes that are not defined.
-/// `unwind_code_slots` gives each opcode its slots.
+/// The most chained entries that one exception table entry may follow. A longer chain, or one that loops, is refused.
+const MAX_CHAIN_LINKS: usize = 32;
+/// The unwind opcodes that the loader walks, from Microsoft's x64 unwind codes. `UWOP_EPILOG` (6) is walked in
+/// version 2 only, where it takes one slot, and `UWOP_SPARE_CODE` (7) is not walked, so a code with it is refused as an
+/// opcode that is not defined. `unwind_code_slots` gives each opcode its slots.
 const UWOP_PUSH_NONVOL: u8 = 0;
 const UWOP_ALLOC_LARGE: u8 = 1;
 const UWOP_ALLOC_SMALL: u8 = 2;
 const UWOP_SET_FPREG: u8 = 3;
 const UWOP_SAVE_NONVOL: u8 = 4;
 const UWOP_SAVE_NONVOL_FAR: u8 = 5;
+const UWOP_EPILOG: u8 = 6;
 const UWOP_SAVE_XMM128: u8 = 8;
 const UWOP_SAVE_XMM128_FAR: u8 = 9;
 const UWOP_PUSH_MACHFRAME: u8 = 10;
@@ -195,8 +198,8 @@ pub fn protection_plan(pe: &PeFile) -> Result<Vec<Protection>, LoadError> {
 /// Each entry is checked, and so is its unwind info: the four-byte header and its version, the codes that the header
 /// counts, and the handler address or chained entry that the header's flags announce. Each code is walked by the slots
 /// that its opcode takes, which must add up to the count exactly. A handler address must be below `SizeOfImage`,
-/// but the handler's own exception data after that address is not checked. A chained entry is followed once: its code
-/// range and its unwind info are checked the same way, and the unwind info it reaches must not chain again.
+/// but the handler's own exception data after that address is not checked. A chain of chained entries is followed, up
+/// to 32 of them: each chained entry's code range and its unwind info are checked the same way as the entry's own.
 ///
 /// # Errors
 ///
@@ -206,10 +209,11 @@ pub fn protection_plan(pe: &PeFile) -> Result<Vec<Protection>, LoadError> {
 /// empty, reversed or past the end of the image, for a handler address that is not below `SizeOfImage`, and for a code
 /// whose slots run past the count that its unwind info declares. Returns `Refused` if the directory's size is not a
 /// multiple of 12, if the table's RVA is not a multiple of 4, if an unwind info's RVA is not a multiple of 4, if an
-/// unwind info's version is not 1 or 2, if a code has an opcode that the loader does not know or an operation info that
-/// its opcode does not allow, if an unwind info has both a handler and a chained entry, if the unwind info that
-/// a chained entry reaches chains again, or if the entries are not sorted by begin address or two of them overlap. The
-/// loader refuses disorder because a lookup over the table would miss entries.
+/// unwind info's version is not 1 or 2, if a code has an opcode that the loader does not know for its version or an
+/// operation info that its opcode does not allow, if an unwind info has both a handler and a chained entry, if a chain
+/// has more than 32 chained entries or comes back to an unwind info it already reached, or if the entries are not
+/// sorted by begin address or two of them overlap. The loader refuses disorder because a lookup over the table would
+/// miss entries.
 pub fn exception_table(pe: &PeFile, image: &[u8]) -> Result<Option<(u32, u32)>, LoadError> {
     // The bounds are measured against the image's length, which must be `SizeOfImage`. A length that does not fit in
     // `u64` is refused too.
@@ -250,12 +254,7 @@ pub fn exception_table(pe: &PeFile, image: &[u8]) -> Result<Option<(u32, u32)>, 
     for bytes in table.chunks_exact(entry_len) {
         let function = runtime_function(bytes).ok_or_else(outside)?;
         check_code_range(&function, size)?;
-        if let Some(chained) = check_unwind_info(image, size, function.unwind_info_rva, true)? {
-            // The chained entry is followed once: its code range is checked, and its unwind info is checked the same
-            // way, but that unwind info may not chain again.
-            check_code_range(&chained, size)?;
-            check_unwind_info(image, size, chained.unwind_info_rva, false)?;
-        }
+        check_chain(image, size, &function)?;
         // An entry that begins before the previous entry ends either overlaps it or is out of order, because
         // each entry's begin is below its end.
         if previous_end.is_some_and(|end| function.begin_rva < end) {
@@ -291,16 +290,45 @@ fn check_code_range(function: &RuntimeFunction, size: u64) -> Result<(), LoadErr
     Ok(())
 }
 
+/// Checks the chain that `function` starts: its unwind info, and each chained entry's code range and unwind info, in
+/// turn, up to `MAX_CHAIN_LINKS` chained entries. The unwind info of `function` is the first one checked. A chain that
+/// is longer, or that reaches the entry's own unwind info or one it already reached, is refused, so the walk ends.
+///
+/// # Errors
+///
+/// Returns the errors of `check_unwind_info` and `check_code_range` for each link. Returns `Refused` with
+/// `the unwind info chain is too long or loops` if a link would be past `MAX_CHAIN_LINKS` or would reach an unwind info
+/// the chain has already reached.
+fn check_chain(image: &[u8], size: u64, function: &RuntimeFunction) -> Result<(), LoadError> {
+    // The unwind infos that the chain has reached so far. The entry's own is `function.unwind_info_rva`, which is not
+    // listed, so a chain that reaches it is caught by its own test. `Vec::new` does not allocate, so an entry without a
+    // chain costs nothing here.
+    let mut reached: Vec<u32> = Vec::new();
+    let mut rva = function.unwind_info_rva;
+    while let Some(chained) = check_unwind_info(image, size, rva)? {
+        check_code_range(&chained, size)?;
+        if reached.len() >= MAX_CHAIN_LINKS
+            || chained.unwind_info_rva == function.unwind_info_rva
+            || reached.contains(&chained.unwind_info_rva)
+        {
+            return Err(LoadError::Refused(
+                "the unwind info chain is too long or loops".to_string(),
+            ));
+        }
+        reached.push(chained.unwind_info_rva);
+        rva = chained.unwind_info_rva;
+    }
+    Ok(())
+}
+
 /// Checks the unwind info at `rva` in an image of `size` bytes: its header and version, the codes that the header
 /// counts, and the handler address or chained entry that its flags announce. A handler address must be below `size`,
 /// but the handler's own exception data is not checked. Returns the chained entry if the flags set
-/// `UNW_FLAG_CHAININFO`, so that the caller can check it, and `None` otherwise. When `may_chain` is false, the chain
-/// flag is refused at once.
+/// `UNW_FLAG_CHAININFO`, so that `check_chain` can follow it, and `None` otherwise.
 fn check_unwind_info(
     image: &[u8],
     size: u64,
     rva: u32,
-    may_chain: bool,
 ) -> Result<Option<RuntimeFunction>, LoadError> {
     if !rva.is_multiple_of(4) {
         return Err(LoadError::Refused(
@@ -311,7 +339,8 @@ fn check_unwind_info(
     let header = bytes_at(image, u64::from(rva), UNWIND_INFO_HEADER_LEN).ok_or_else(outside)?;
     let [first, _, codes, _] = <[u8; 4]>::try_from(header).map_err(|_| outside())?;
     // The version is in the low three bits of the first byte, and the flags are in the high five.
-    if !matches!(first & 0x07, 1 | 2) {
+    let version = first & 0x07;
+    if !matches!(version, 1 | 2) {
         return Err(LoadError::Refused(
             "an unwind info has an unsupported version".to_string(),
         ));
@@ -322,11 +351,6 @@ fn check_unwind_info(
     if has_handler && has_chain {
         return Err(LoadError::Refused(
             "the unwind info has both a handler and a chained entry".to_string(),
-        ));
-    }
-    if has_chain && !may_chain {
-        return Err(LoadError::Refused(
-            "the exception table chains more than once".to_string(),
         ));
     }
     // Each code is two bytes, and the codes are padded to an even count. The handler address or chained entry
@@ -349,7 +373,7 @@ fn check_unwind_info(
         .ok_or_else(outside)?;
     let code_len = u64::from(codes).checked_mul(2).ok_or_else(outside)?;
     let unwind_codes = bytes_at(image, code_start, code_len).ok_or_else(outside)?;
-    check_unwind_codes(unwind_codes, codes)?;
+    check_unwind_codes(unwind_codes, codes, version)?;
     if has_chain {
         let bytes = bytes_at(image, tail, u64::from(RUNTIME_FUNCTION_LEN)).ok_or_else(outside)?;
         return Ok(Some(runtime_function(bytes).ok_or_else(outside)?));
@@ -363,15 +387,15 @@ fn check_unwind_info(
     Ok(None)
 }
 
-/// Walks the unwind codes that an unwind info's header counts. `codes` holds `count` slots, two bytes each. Each code
-/// takes the slots that its opcode gives it, and the walk must end when the count is used up exactly. A code whose
-/// slots run past the count is out of bounds.
+/// Walks the unwind codes that an unwind info's header counts. `codes` holds `count` slots, two bytes each, of an
+/// unwind info of `version`. Each code takes the slots that its opcode gives it, and the walk must end when the count
+/// is used up exactly. A code whose slots run past the count is out of bounds.
 ///
 /// # Errors
 ///
-/// Returns `Refused` for an opcode or an operation info that `unwind_code_slots` does not accept. Returns
+/// Returns `Refused` for an opcode or an operation info that `unwind_code_slots` does not accept for `version`. Returns
 /// `OutOfBounds("exception table")` if a code's slots run past the count.
-fn check_unwind_codes(codes: &[u8], count: u8) -> Result<(), LoadError> {
+fn check_unwind_codes(codes: &[u8], count: u8, version: u8) -> Result<(), LoadError> {
     let outside = || LoadError::OutOfBounds("exception table");
     let declared = usize::from(count);
     let mut walked = 0;
@@ -379,7 +403,7 @@ fn check_unwind_codes(codes: &[u8], count: u8) -> Result<(), LoadError> {
     while walked < declared {
         // The first two bytes of what is left are the code: its offset in the prolog, then its opcode and info.
         let [_, op] = *rest.first_chunk::<2>().ok_or_else(outside)?;
-        let slots = usize::from(unwind_code_slots(op)?);
+        let slots = usize::from(unwind_code_slots(op, version)?);
         let next = walked.checked_add(slots).ok_or_else(outside)?;
         if next > declared {
             return Err(outside());
@@ -393,16 +417,18 @@ fn check_unwind_codes(codes: &[u8], count: u8) -> Result<(), LoadError> {
 }
 
 /// The number of two-byte slots that an unwind code takes: the code itself, and the operand slots after it. The low
-/// nibble of `op` is the opcode and the high nibble is the operation info.
+/// nibble of `op` is the opcode and the high nibble is the operation info. `UWOP_EPILOG` takes one slot in version 2.
 ///
 /// # Errors
 ///
-/// Returns `Refused` if the opcode is not one the loader knows, which is 6, 7 and 11 to 15. Returns `Refused` if the
-/// opcode is `UWOP_ALLOC_LARGE` and its operation info is neither 0, for a 16-bit size, nor 1, for a 32-bit size.
-fn unwind_code_slots(op: u8) -> Result<u8, LoadError> {
+/// Returns `Refused` if the opcode is not one the loader knows for `version`: 7 and 11 to 15 in both versions, and 6 in
+/// version 2 only. Returns `Refused` if the opcode is `UWOP_ALLOC_LARGE` and its operation info is neither 0, for a
+/// 16-bit size, nor 1, for a 32-bit size.
+fn unwind_code_slots(op: u8, version: u8) -> Result<u8, LoadError> {
     let info = op >> 4;
     match op & 0x0F {
         UWOP_PUSH_NONVOL | UWOP_ALLOC_SMALL | UWOP_SET_FPREG | UWOP_PUSH_MACHFRAME => Ok(1),
+        UWOP_EPILOG if version == 2 => Ok(1),
         UWOP_SAVE_NONVOL | UWOP_SAVE_XMM128 => Ok(2),
         UWOP_SAVE_NONVOL_FAR | UWOP_SAVE_XMM128_FAR => Ok(3),
         UWOP_ALLOC_LARGE => match info {

@@ -131,9 +131,27 @@ fn chained_table(chained: (u32, u32, u32), others: &[(u32, Vec<u8>)]) -> (PeFile
     (with_directory(0x2100, 12), image_of_size(0x3000, &parts))
 }
 
+/// `pe()` with its exception directory at 0x2100 for one entry of code at 0x1000..0x1100, and the image of a chain with
+/// `links` chained entries. The entry's unwind info is at 0x2200. Each unwind info in the chain is 16 bytes: its header
+/// and the chained entry after it, which reaches the next unwind info, 16 bytes on. The last one is a plain header.
+fn chain_of(links: u32) -> (PeFile, Vec<u8>) {
+    let mut parts = vec![(0x2100, table_bytes(&[(0x1000, 0x1100, 0x2200)]))];
+    for link in 0..links {
+        let unwind = 0x2200 + 16 * link;
+        parts.push((unwind, chain_info((0x1000, 0x1100, unwind + 16))));
+    }
+    parts.push((0x2200 + 16 * links, unwind_header(0, 0)));
+    (with_directory(0x2100, 12), image_of_size(0x3000, &parts))
+}
+
 /// The refusal for entries that are out of order or overlap.
 fn not_sorted() -> LoadError {
     LoadError::Refused("the exception table is not sorted or its entries overlap".to_string())
+}
+
+/// The refusal for a chain that has more than 32 chained entries, or that comes back to an unwind info it reached.
+fn too_long_or_loops() -> LoadError {
+    LoadError::Refused("the unwind info chain is too long or loops".to_string())
 }
 
 #[test]
@@ -624,23 +642,52 @@ fn a_chained_entry_whose_unwind_info_is_not_aligned_is_refused() {
 }
 
 #[test]
-fn a_chained_entry_that_chains_again_is_refused() {
-    // The chained unwind info has the chain flag as well, so it is refused for that alone. The second case has no room
-    // for its own chained entry, and is refused all the same.
-    let cases = [
-        (0x2300, chain_info((0x1000, 0x1100, 0x2200))),
-        (0x2FF8, unwind_header(0x4, 0)),
-    ];
-    for (unwind, bytes) in cases {
-        let (pe, image) = chained_table((0x1000, 0x1100, unwind), &[(unwind, bytes)]);
-        assert_eq!(
-            exception_table(&pe, &image),
-            Err(LoadError::Refused(
-                "the exception table chains more than once".to_string()
-            )),
-            "chained unwind info at {unwind:#x}"
-        );
-    }
+fn a_chain_of_three_is_accepted() {
+    let (pe, image) = chain_of(3);
+    assert_eq!(exception_table(&pe, &image), Ok(Some((0x2100, 1))));
+}
+
+#[test]
+fn a_chain_of_32_is_accepted() {
+    let (pe, image) = chain_of(32);
+    assert_eq!(exception_table(&pe, &image), Ok(Some((0x2100, 1))));
+}
+
+#[test]
+fn a_chain_of_33_is_refused() {
+    let (pe, image) = chain_of(33);
+    assert_eq!(exception_table(&pe, &image), Err(too_long_or_loops()));
+}
+
+#[test]
+fn a_chain_that_comes_back_to_an_unwind_info_it_reached_is_refused() {
+    // The entry's unwind info is A at 0x2200 and B is at 0x2300. A chains to B, which chains back to A. The second case
+    // chains A to itself.
+    let (pe, image) = chained_table(
+        (0x1000, 0x1100, 0x2300),
+        &[(0x2300, chain_info((0x1000, 0x1100, 0x2200)))],
+    );
+    assert_eq!(
+        exception_table(&pe, &image),
+        Err(too_long_or_loops()),
+        "A chains to B, which chains to A"
+    );
+    let (pe, image) = chained_table((0x1000, 0x1100, 0x2200), &[]);
+    assert_eq!(
+        exception_table(&pe, &image),
+        Err(too_long_or_loops()),
+        "A chains to itself"
+    );
+}
+
+#[test]
+fn a_chained_entry_that_runs_past_the_image_is_refused() {
+    // The chained unwind info at 0x2FF8 chains, but the chained entry after its header would end at 0x3008.
+    let (pe, image) = chained_table((0x1000, 0x1100, 0x2FF8), &[(0x2FF8, unwind_header(0x4, 0))]);
+    assert_eq!(
+        exception_table(&pe, &image),
+        Err(LoadError::OutOfBounds("exception table"))
+    );
 }
 
 #[test]
@@ -773,9 +820,9 @@ fn an_alloc_large_that_is_the_last_code_must_fit_under_the_count() {
 
 #[test]
 fn an_unwind_code_with_an_opcode_that_is_not_defined_is_refused() {
-    // Opcodes 6 and 7, which are UWOP_EPILOG and UWOP_SPARE_CODE, and 11 to 15 are refused, in both versions.
+    // Opcode 7, which is UWOP_SPARE_CODE, and 11 to 15 are refused in both versions.
     for version in [1, 2] {
-        for opcode in [6, 7, 11, 12, 13, 14, 15] {
+        for opcode in [7, 11, 12, 13, 14, 15] {
             let (pe, image) = single(unwind_with(version, 1, &[0x08, opcode]));
             assert_eq!(
                 exception_table(&pe, &image),
@@ -784,6 +831,30 @@ fn an_unwind_code_with_an_opcode_that_is_not_defined_is_refused() {
             );
         }
     }
+    // Opcode 6, which is UWOP_EPILOG, is not defined in version 1.
+    let (pe, image) = single(unwind_with(1, 1, &[0x08, 0x06]));
+    assert_eq!(
+        exception_table(&pe, &image),
+        Err(unknown_opcode()),
+        "opcode 6 in version 1"
+    );
+}
+
+#[test]
+fn an_epilog_code_takes_one_slot_in_version_2() {
+    // UWOP_EPILOG is one slot in version 2. An epilog record's padding is also slots, each with opcode 6.
+    let (pe, image) = single(unwind_with(2, 1, &[0x08, 0x06]));
+    assert_eq!(
+        exception_table(&pe, &image),
+        Ok(Some((0x2100, 1))),
+        "one epilog slot"
+    );
+    let (pe, image) = single(unwind_with(2, 2, &[0x08, 0x06, 0x08, 0x06]));
+    assert_eq!(
+        exception_table(&pe, &image),
+        Ok(Some((0x2100, 1))),
+        "an epilog slot and one padding slot"
+    );
 }
 
 #[test]
