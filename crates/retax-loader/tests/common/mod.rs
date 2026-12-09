@@ -3,6 +3,7 @@
 #![allow(dead_code, reason = "each test file uses only some of these helpers")]
 
 pub mod program;
+pub mod titles;
 
 use retax_pe::{DataDirectory, PeFile, Relocation, RelocationBlock, Section};
 
