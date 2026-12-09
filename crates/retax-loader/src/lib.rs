@@ -6,7 +6,9 @@
 )]
 
 mod error;
+mod threads;
 mod tls;
 
 pub use error::LoadError;
+pub use threads::{HelperTls, load_helper};
 pub use tls::{HELPER_IMAGE_BASE, HELPER_INDEX_RVA, MAX_TLS_TEMPLATE, helper_dll};

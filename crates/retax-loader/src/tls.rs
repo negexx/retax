@@ -1,5 +1,5 @@
 //! The per-thread data helper DLL. `helper_dll` writes its bytes: a generated PE image whose TLS
-//! directory gives the program one per-thread block. Loading the bytes is a later step.
+//! directory gives the program one per-thread block. `threads` loads the bytes.
 
 #![forbid(unsafe_code)]
 
@@ -19,12 +19,15 @@ const SECTION_RVA: u32 = 0x1000;
 const TEMPLATE_RVA: u32 = 0x1040;
 /// The bytes of the section that come before the template.
 const TEMPLATE_OFFSET: u32 = TEMPLATE_RVA - SECTION_RVA;
+/// The size of the empty import directory: one zero import descriptor, which ends the table.
+const IMPORT_SIZE: u32 = 20;
 const PAGE: u32 = 0x1000;
 const FILE_ALIGNMENT: u32 = 0x200;
 
 /// The helper DLL's bytes. Its one section holds the TLS directory, the index slot, a relocation block
-/// for the directory's three address fields, and `template`. `characteristics` goes into the directory
-/// unchanged.
+/// for the directory's three address fields, `template`, and an empty import directory after the
+/// template. Windows assigns no TLS slot without that import directory. `characteristics` goes into the
+/// directory unchanged.
 ///
 /// # Errors
 ///
@@ -40,8 +43,16 @@ pub fn helper_dll(template: &[u8], characteristics: u32) -> Result<Vec<u8>, Load
         .ok()
         .filter(|&n| n <= MAX_TLS_TEMPLATE)
         .ok_or_else(over_limit)?;
-    // VirtualSize: the bytes before the template, then the template.
-    let used = len.checked_add(TEMPLATE_OFFSET).ok_or_else(over_limit)?;
+    // The template ends the section's data, then comes the empty import directory, 8-byte aligned.
+    let template_end = len.checked_add(TEMPLATE_OFFSET).ok_or_else(over_limit)?;
+    let import_offset = align_up(template_end, 8).ok_or_else(over_limit)?;
+    let import_rva = SECTION_RVA
+        .checked_add(import_offset)
+        .ok_or_else(over_limit)?;
+    // VirtualSize: the bytes before the template, the template, and the empty import directory.
+    let used = import_offset
+        .checked_add(IMPORT_SIZE)
+        .ok_or_else(over_limit)?;
     // SizeOfRawData rounds `used` up to the file alignment. SizeOfImage rounds it up to a page and adds
     // one page for the headers.
     let raw = align_up(used, FILE_ALIGNMENT).ok_or_else(over_limit)?;
@@ -59,7 +70,7 @@ pub fn helper_dll(template: &[u8], characteristics: u32) -> Result<Vec<u8>, Load
         .ok_or_else(over_limit)?;
 
     let mut file = vec![0u8; file_len];
-    write_headers(&mut file, used, raw, image)?;
+    write_headers(&mut file, used, raw, image, import_rva)?;
     write_section(&mut file, template, end, characteristics)?;
     Ok(file)
 }
@@ -93,7 +104,13 @@ fn layout_error() -> LoadError {
 
 /// The DOS header, the PE and optional headers, and the one section header. Every byte not written
 /// here stays zero, as the layout requires.
-fn write_headers(file: &mut [u8], used: u32, raw: u32, image: u32) -> Result<(), LoadError> {
+fn write_headers(
+    file: &mut [u8],
+    used: u32,
+    raw: u32,
+    image: u32,
+    import_rva: u32,
+) -> Result<(), LoadError> {
     put(file, 0x00, b"MZ")?;
     put(file, 0x3C, &0x40u32.to_le_bytes())?; // e_lfanew: the PE signature is at 0x40
     put(file, 0x40, b"PE\0\0")?;
@@ -120,7 +137,10 @@ fn write_headers(file: &mut [u8], used: u32, raw: u32, image: u32) -> Result<(),
     put(file, 0xB0, &0x0010_0000u64.to_le_bytes())?; // SizeOfHeapReserve
     put(file, 0xB8, &0x1000u64.to_le_bytes())?; // SizeOfHeapCommit
     put(file, 0xC4, &16u32.to_le_bytes())?; // NumberOfRvaAndSizes
-    // Data directory 5 (base relocation) at 0xF0, and data directory 9 (TLS) at 0x110.
+    // Data directory 1 (import) at 0xD0, data directory 5 (base relocation) at 0xF0, and data
+    // directory 9 (TLS) at 0x110.
+    put(file, 0xD0, &import_rva.to_le_bytes())?;
+    put(file, 0xD4, &IMPORT_SIZE.to_le_bytes())?;
     put(file, 0xF0, &0x1030u32.to_le_bytes())?;
     put(file, 0xF4, &16u32.to_le_bytes())?;
     put(file, 0x110, &SECTION_RVA.to_le_bytes())?;
@@ -137,7 +157,8 @@ fn write_headers(file: &mut [u8], used: u32, raw: u32, image: u32) -> Result<(),
 }
 
 /// The one section, at file offset 0x200 (RVA `SECTION_RVA`): the TLS directory, the index slot, a
-/// relocation block for the directory's three address fields, and the template.
+/// relocation block for the directory's three address fields, and the template. The empty import
+/// directory after the template stays zero.
 fn write_section(
     file: &mut [u8],
     template: &[u8],

@@ -7,7 +7,7 @@
 )]
 
 use retax_loader::{HELPER_IMAGE_BASE, LoadError, MAX_TLS_TEMPLATE, helper_dll};
-use retax_pe::{Relocation, RelocationBlock, Section, Tls, parse};
+use retax_pe::{DataDirectory, Relocation, RelocationBlock, Section, Tls, parse};
 
 /// The characteristics that the tests pass. The TLS directory must carry them through unchanged.
 const CHARACTERISTICS: u32 = 0x0030_0000;
@@ -24,11 +24,19 @@ fn a_40_byte_template_gives_the_layout_that_windows_needs() {
     assert_eq!(pe.entry_point_rva, 0);
     assert_eq!(pe.size_of_image, 0x2000);
     assert_eq!(
+        pe.data_directories.get(1),
+        Some(&DataDirectory {
+            rva: 0x1068,
+            size: 20,
+        }),
+        "the import directory is one empty descriptor after the template"
+    );
+    assert_eq!(
         pe.sections,
         vec![Section {
             name: ".data".to_string(),
             virtual_address: 0x1000,
-            virtual_size: 0x68,
+            virtual_size: 0x7C,
             raw_offset: 0x200,
             raw_size: 0x200,
             characteristics: 0xC000_0040,
@@ -77,7 +85,8 @@ fn a_40_byte_template_gives_the_layout_that_windows_needs() {
         Some(&[0xFF; 4][..]),
         "the index slot starts as the sentinel"
     );
-    // The file is 0x200 + R bytes, with R the 0x200-aligned size of the 0x40-byte block and the template.
+    // The file is 0x200 + R bytes, with R the 0x200-aligned size of the 0x40-byte block, the template and the
+    // empty import directory.
     assert_eq!(bytes.len(), 0x400, "the file is 0x200 + R bytes");
     assert_eq!(
         bytes.get(0x240..0x240 + template.len()),

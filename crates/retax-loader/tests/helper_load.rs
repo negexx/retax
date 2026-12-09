@@ -1,0 +1,102 @@
+//! The helper DLL is loaded for real. Windows must set up its per-thread data on a thread that existed
+//! before the load, on the loading thread, and on a thread created after the load.
+
+#![allow(
+    clippy::expect_used,
+    reason = "the helpers below are not test functions, so clippy.toml's test allowances do not cover them; a failed setup should stop the test"
+)]
+
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process;
+use std::sync::mpsc;
+use std::thread;
+
+use retax_loader::{HelperTls, load_helper};
+
+#[test]
+fn per_thread_data_reaches_threads_before_and_after_the_load() {
+    let template: Vec<u8> = (1..=48).collect();
+
+    // Thread A exists before the load. It reports that it is running, so the load cannot start before
+    // Windows has finished setting up A's thread.
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (handle_tx, handle_rx) = mpsc::channel::<HelperTls>();
+    let thread_a = thread::spawn(move || {
+        ready_tx
+            .send(())
+            .expect("the test waits for the ready signal");
+        let helper = handle_rx.recv().expect("the test sends the handle");
+        helper.data_on_this_thread()
+    });
+    ready_rx.recv().expect("thread A is running");
+
+    let folder = fresh_dir();
+    let first = load_helper(&folder, &template, 0).expect("the helper DLL loads");
+    assert_eq!(
+        first.data_on_this_thread(),
+        Some(template.clone()),
+        "the loading thread has the data"
+    );
+
+    handle_tx
+        .send(first)
+        .expect("thread A is waiting for the handle");
+    assert_eq!(
+        thread_a.join().expect("thread A does not panic"),
+        Some(template.clone()),
+        "a thread created before the load has the data"
+    );
+
+    let thread_b = thread::spawn(move || first.data_on_this_thread());
+    assert_eq!(
+        thread_b.join().expect("thread B does not panic"),
+        Some(template.clone()),
+        "a thread created after the load has the data"
+    );
+
+    let second_template = vec![0x77u8; 16];
+    let second = load_helper(&folder, &second_template, 0).expect("a second helper DLL loads");
+    assert_ne!(
+        second.slot(),
+        first.slot(),
+        "the second module has its own slot"
+    );
+    assert_eq!(second.data_on_this_thread(), Some(second_template));
+
+    let third = load_helper(&folder, &[], 0).expect("a helper DLL with no data loads");
+    assert_ne!(
+        third.slot(),
+        first.slot(),
+        "the third module has its own slot"
+    );
+    assert_ne!(
+        third.slot(),
+        second.slot(),
+        "the third module has its own slot"
+    );
+    assert_eq!(third.data_on_this_thread(), Some(Vec::new()));
+
+    assert_eq!(dll_count(&folder), 3, "each load wrote one DLL");
+}
+
+/// A new, empty folder under this test target's temp folder, which Cargo sets for integration tests.
+/// The DLLs stay loaded until the process ends, so this test cannot remove the folder.
+fn fresh_dir() -> PathBuf {
+    let base = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    fs::create_dir_all(base).expect("the test temp folder can be created");
+    (0..100)
+        .map(|n| base.join(format!("helper-load-{}-{n}", process::id())))
+        .find(|dir| fs::create_dir(dir).is_ok())
+        .expect("a free folder name is found")
+}
+
+/// The number of `.dll` files directly in `folder`.
+fn dll_count(folder: &Path) -> usize {
+    fs::read_dir(folder)
+        .expect("the folder can be listed")
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().and_then(OsStr::to_str) == Some("dll"))
+        .count()
+}
