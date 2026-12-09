@@ -23,7 +23,7 @@ pub use imports::{
     Slot, StandIn, Symbol, resolve_imports, resolve_libraries, system_resolver, write_slots,
 };
 pub use modules::{FindLibrary, MAX_MODULES, discovery_names, module_names};
-pub use process::{Loaded, load, quiet_crash_dialogs};
+pub use process::{Loaded, load, load_with_libraries, quiet_crash_dialogs};
 pub use threads::{
     HelperTls, TlsRoutine, forward_thread_events, load_helper, run_stop_routines,
     thread_events_open,

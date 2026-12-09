@@ -34,10 +34,6 @@ pub(crate) const MAX_TOTAL_BYTES: u64 = 4 << 30;
 pub(crate) struct Module<'a> {
     /// The import name, escaped with `escape_control`, as it was first written. It is empty for the program.
     pub(crate) name: String,
-    #[expect(
-        dead_code,
-        reason = "used by write_image in step 10, which removes this attribute"
-    )]
     pub(crate) bytes: Cow<'a, [u8]>,
     pub(crate) pe: PeFile,
 }

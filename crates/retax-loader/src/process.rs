@@ -1,7 +1,8 @@
-//! Puts a program into memory and runs it. `load` checks the program, lays it out, resolves its imports, sets up its
-//! per-thread data, protects its pages and registers its exception table. Nothing from the program runs in `load`.
-//! `Loaded::run` then forwards the thread events, runs the process-start routines, calls the entry point and runs the
-//! stop routines.
+//! Puts a program and the DLLs beside it into memory and runs it. `load_with_libraries` finds and checks every module,
+//! resolves every import, reserves every module, lays each out, sets up its per-thread data, and only then protects the
+//! pages and registers the exception tables. Nothing from the program or a DLL runs in `load_with_libraries`. `load` is
+//! the same for a program with no DLLs. `Loaded::run` then forwards the thread events, runs the program's process-start
+//! routines, calls its entry point and runs the stop routines.
 
 use std::ffi::c_void;
 use std::mem::{size_of, transmute};
@@ -9,7 +10,7 @@ use std::path::Path;
 use std::ptr::{null_mut, with_exposed_provenance, with_exposed_provenance_mut};
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use retax_pe::PeFile;
+use retax_pe::{PeFile, parse};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     IMAGE_RUNTIME_FUNCTION_ENTRY, RtlAddFunctionTable, SEM_FAILCRITICALERRORS,
     SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX, SetErrorMode,
@@ -17,13 +18,16 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
 use windows_sys::Win32::System::Memory::{PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE};
 use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 
-use crate::checks::{check_supported, entry_rva};
-use crate::error::LoadError;
+use crate::checks::{check_supported, entry_rva, library_entry_rva};
+use crate::error::{LoadError, combine};
 use crate::image::{
     Protection, check_table_readable, exception_table, layout, protection_plan, relocate,
 };
-use crate::imports::{StandIn, resolve_imports, shares_a_slot, system_resolver, write_slots};
+use crate::imports::{
+    PendingSlot, Slot, StandIn, Target, resolve_set, shares_a_slot, system_resolver, write_slots,
+};
 use crate::memory::Reservation;
+use crate::modules::{FindLibrary, MAX_TOTAL_BYTES, Module, find_modules};
 use crate::threads::{
     HelperTls, TlsRoutine, forward_thread_events, load_helper, run_stop_routines,
     thread_events_open,
@@ -81,84 +85,305 @@ impl Drop for Claim {
     }
 }
 
-/// A program in memory, ready to run. Nothing from it has run yet. Its memory is never freed.
+/// A program and the DLLs beside it, in memory, ready to run. Nothing from them has run yet. Their memory is never freed.
 #[derive(Debug)]
 pub struct Loaded {
+    /// Every module in start order: each DLL after the DLLs that it imports, and the program last.
+    modules: Vec<LoadedModule>,
+    /// The indices into `modules` of the DLLs, in the order they were found, which is the order in which Windows was seen
+    /// to give a new thread's attach event.
+    #[expect(
+        dead_code,
+        reason = "used by Loaded::run to start the DLLs, which a later step adds"
+    )]
+    attach_order: Vec<usize>,
+}
+
+/// One module that `load_with_libraries` mapped: the program, whose name is empty, or a DLL.
+#[derive(Debug)]
+struct LoadedModule {
+    /// The import name as first written, escaped. It is empty for the program.
+    name: String,
     base: usize,
-    entry_rva: u32,
+    /// The entry point's RVA. The program always has one. A DLL has one unless its header says 0.
+    entry_rva: Option<u32>,
     routines: Vec<u32>,
 }
 
-/// What `write_image` leaves for `load`: the exception table to register, the thread routines to forward, and the
-/// helper DLL that gives the program its per-thread data, if it has any. Dropping the helper unloads the DLL, so `load`
-/// keeps it only once the load has succeeded.
+/// What `write_image` leaves for `load_with_libraries`: the exception table to register, the thread routines to forward,
+/// and the helper DLL that gives the module its per-thread data, if it has any. Dropping the helper unloads the DLL, so the
+/// load keeps it only once the load has succeeded.
 struct Written {
     exceptions: Option<(u32, u32)>,
     routines: Vec<u32>,
     helper: Option<HelperTls>,
 }
 
-/// Loads `program` into this process, with `stand_ins` answering the imports that name them. If the program has
-/// per-thread data, its helper DLL is written into `helper_folder`. Nothing from the program runs. A process holds one
-/// program. The load takes the process first, so a load that starts while another is working, or after one has
-/// succeeded, is refused before it reserves memory or writes a helper DLL. A load that fails gives the process back,
-/// and unloads its helper DLL, so a later load can succeed.
+/// What the checks of one module leave for the load: its protection plan, and its entry point, which the checks have found
+/// to lie in executable memory.
+struct Checked {
+    plan: Vec<Protection>,
+    entry: Option<u32>,
+}
+
+/// Loads `program` into this process, with `stand_ins` answering the imports that name them. It has no DLLs beside it, so
+/// every library that it imports is answered by a stand-in or by Windows. This is `load_with_libraries` with a finder that
+/// finds nothing, and it is refused and succeeds in the same way.
 ///
 /// # Errors
 ///
-/// Returns `Refused` if a program has already been loaded in this process, or another load is working. Returns `Parse`
-/// if the bytes are not a supported PE image. Returns `Refused` for a program the loader does not support, for an entry
-/// point or thread routine that is not in executable memory, and for an exception table in memory that cannot be read.
-/// Returns `OutOfBounds` for a table or address outside the program's memory, `MissingImports` listing each unresolved
-/// import, and `Windows` or `Helper` when Windows refuses a memory, module or table call. A load that fails gives the
-/// process back.
+/// The same as `load_with_libraries`, for a program with no DLLs.
 pub fn load(
     program: &[u8],
     stand_ins: &[StandIn],
     helper_folder: &Path,
 ) -> Result<Loaded, LoadError> {
+    load_with_libraries(program, stand_ins, &mut |_| Ok(None), helper_folder)
+}
+
+/// Loads `program`, and the DLLs that it imports from beside it, into this process. `find` gives a DLL's bytes by its import
+/// name, `stand_ins` answers the imports of libraries that are not beside the program, and then Windows does. If a module
+/// has per-thread data, its helper DLL is written into `helper_folder`. Nothing from any module runs. A process holds one
+/// program with its DLLs. The load takes the process first, so a load that starts while another is working, or after one has
+/// succeeded, is refused before it reserves memory or writes a helper DLL. A load that fails gives the process back, and
+/// unloads its helper DLLs, so a later load can succeed.
+///
+/// The phases are: take the process; find the DLLs; check every module; resolve every import; return every problem found
+/// so far, if there is one; reserve every module, so that every base is known; give each module its import addresses and
+/// lay it out, which includes the checks that need the laid-out image; return every problem of those, if there is one;
+/// protect every module and register every exception table; keep the helper DLLs. Until the protection starts, nothing is
+/// protected, registered or run, and dropping the reservations and the helper DLLs gives everything back. Windows refusing
+/// a protection or a table part-way leaves the modules before it mapped, as ADR 0003 records.
+///
+/// The problems are returned together: first those of finding the DLLs, then each module's first refusal from the checks
+/// (a DLL's with its name in front), then each module's missing imports, then a refusal if the images are together over
+/// 4 GiB. Then, if none of those, the problems of laying the images out, in start order. The program is last in start order.
+///
+/// # Errors
+///
+/// Returns `Refused` if a program has already been loaded in this process, or another load is working. Returns `Parse`
+/// if the bytes are not a supported PE image, and the refusal of `check_supported` for a program that the loader does not
+/// support, both before `find` is called. Then returns the problems above, as one error if there is one and as `Several` if
+/// there are more. A DLL's problems are `InModule` with its import name. A problem is `Refused` for a DLL or a module the
+/// loader does not support, for an entry point or thread routine that is not in executable memory, and for an exception
+/// table in memory that cannot be read, `OutOfBounds` for a table or address outside a module's memory, `MissingImports`
+/// listing each unresolved import, and `Windows` or `Helper` when Windows refuses a memory, module or table call. A load
+/// that fails gives the process back.
+pub fn load_with_libraries(
+    program: &[u8],
+    stand_ins: &[StandIn],
+    find: &mut FindLibrary<'_>,
+    helper_folder: &Path,
+) -> Result<Loaded, LoadError> {
     let claim = Claim::take()?;
-    let pe = retax_pe::parse(program).map_err(LoadError::Parse)?;
+    let pe = parse(program).map_err(LoadError::Parse)?;
     check_supported(&pe)?;
-    let entry = entry_rva(&pe)?;
-    let plan = protection_plan(&pe)?;
-    check_executable(&plan, entry, "the entry point")?;
-    // The table's location is in the data directory, so it is checked before any memory is reserved or the helper DLL
-    // is written.
-    check_table_readable(&pe, &plan)?;
-    let size = usize::try_from(pe.size_of_image).map_err(|_| LoadError::OutOfBounds("image"))?;
-    let mut reservation = Reservation::new(size)?;
-    let written = write_image(
-        &pe,
-        program,
-        stand_ins,
-        helper_folder,
-        &plan,
-        reservation.address(),
-        reservation.bytes_mut(),
-    )?;
-    let base = reservation.protect(&plan)?;
-    if let Some((rva, count)) = written.exceptions {
-        // If Windows refuses the table, this returns with the image still in memory, because `protect` has kept it. The
-        // helper DLL is unloaded, because `written` drops, and the claim is released, so a later load can succeed.
-        register_exception_table(base, rva, count)?;
+    let mut set = find_modules(program, pe, find);
+    let mut problems = std::mem::take(&mut set.problems);
+    let (checked, check_problems) = check_modules(&set.modules);
+    problems.extend(check_problems);
+    let (pending, missing) = resolve_set(&set, stand_ins, &mut system_resolver());
+    problems.extend(missing);
+    if images_over_total(set.modules.iter().map(|module| module.pe.size_of_image)) {
+        problems.push(LoadError::Refused(
+            "the images of the program and its DLLs together are over 4 GiB".to_string(),
+        ));
+    }
+    combine(problems)?;
+    // With no problem, every module passed its checks and has its slots, so the lists are as long as the modules.
+    if checked.len() != set.modules.len() || pending.len() != set.modules.len() {
+        return Err(LoadError::Refused(
+            "the checks did not cover every module".to_string(),
+        ));
+    }
+
+    // Every module is reserved before any is written, so each one's address is known when the import slots are made.
+    let mut reservations = Vec::with_capacity(set.modules.len());
+    for module in &set.modules {
+        let size = usize::try_from(module.pe.size_of_image)
+            .map_err(|_| in_module(&module.name, LoadError::OutOfBounds("image")))?;
+        reservations.push(Reservation::new(size).map_err(|error| in_module(&module.name, error))?);
+    }
+    let bases: Vec<usize> = reservations.iter().map(Reservation::address).collect();
+
+    // Each module is laid out, whatever happened to the ones before it, so that every problem of every image is reported.
+    let mut written = Vec::with_capacity(set.modules.len());
+    let mut problems = Vec::new();
+    let work = set
+        .modules
+        .iter()
+        .zip(&checked)
+        .zip(&pending)
+        .zip(&mut reservations);
+    for (((module, check), pending), reservation) in work {
+        let base = reservation.address();
+        let outcome = make_slots(pending, &set.modules, &bases).and_then(|slots| {
+            write_image(
+                &module.pe,
+                &module.bytes,
+                &slots,
+                helper_folder,
+                &check.plan,
+                base,
+                reservation.bytes_mut(),
+            )
+        });
+        match outcome {
+            Ok(done) => written.push(done),
+            Err(error) => problems.push(in_module(&module.name, error)),
+        }
+    }
+    // A refusal here drops `written` and `reservations`: the helper DLLs are unloaded and the memory is released.
+    combine(problems)?;
+
+    let mut mapped = Vec::with_capacity(set.modules.len());
+    let protecting = set
+        .modules
+        .iter()
+        .zip(&checked)
+        .zip(written)
+        .zip(reservations);
+    for (((module, check), done), reservation) in protecting {
+        let base = reservation
+            .protect(&check.plan)
+            .map_err(|error| in_module(&module.name, error))?;
+        mapped.push((base, done));
+    }
+    for (module, (base, done)) in set.modules.iter().zip(&mapped) {
+        if let Some((rva, count)) = done.exceptions {
+            // If Windows refuses a table, this returns with the images still in memory, because `protect` has kept them.
+            // The helper DLLs are unloaded, because `mapped` drops, and the claim is released, so a later load can
+            // succeed.
+            register_exception_table(*base, rva, count)
+                .map_err(|error| in_module(&module.name, error))?;
+        }
     }
     claim.finish();
-    // The program can run from here on, so its helper DLL stays loaded for the rest of the process.
-    if let Some(helper) = written.helper {
-        helper.keep();
+    // The modules can run from here on, so their helper DLLs stay loaded for the rest of the process.
+    let mut modules = Vec::with_capacity(mapped.len());
+    for ((module, check), (base, done)) in set.modules.iter().zip(&checked).zip(mapped) {
+        if let Some(helper) = done.helper {
+            helper.keep();
+        }
+        modules.push(LoadedModule {
+            name: module.name.clone(),
+            base,
+            entry_rva: check.entry,
+            routines: done.routines,
+        });
     }
     Ok(Loaded {
-        base,
-        entry_rva: entry,
-        routines: written.routines,
+        modules,
+        attach_order: set.discovery,
     })
+}
+
+/// `error`, with the name of the DLL `name` in front of each line, or unchanged for the program, whose name is empty.
+fn in_module(name: &str, error: LoadError) -> LoadError {
+    if name.is_empty() {
+        error
+    } else {
+        LoadError::InModule {
+            module: name.to_string(),
+            error: Box::new(error),
+        }
+    }
+}
+
+/// Checks each module of `modules`, which are in start order with the program last. Gives what each module that passed
+/// leaves for the load, and the first refusal of each module that did not, with a DLL's name in front.
+fn check_modules(modules: &[Module<'_>]) -> (Vec<Checked>, Vec<LoadError>) {
+    let program = modules.len().saturating_sub(1);
+    let mut checked = Vec::with_capacity(modules.len());
+    let mut problems = Vec::new();
+    for (index, module) in modules.iter().enumerate() {
+        match check_module(&module.pe, index == program) {
+            Ok(done) => checked.push(done),
+            Err(error) => problems.push(in_module(&module.name, error)),
+        }
+    }
+    (checked, problems)
+}
+
+/// The checks of one module that need only its headers, in this order: its entry point lies in the image, its sections
+/// have a protection plan, its entry point is in executable memory, and its exception table can be read. The program must
+/// have an entry point, and a DLL need not.
+///
+/// # Errors
+///
+/// Returns the first refusal of `entry_rva` or `library_entry_rva`, `protection_plan`, `check_executable` and
+/// `check_table_readable`.
+fn check_module(pe: &PeFile, is_program: bool) -> Result<Checked, LoadError> {
+    let entry = if is_program {
+        Some(entry_rva(pe)?)
+    } else {
+        library_entry_rva(pe)?
+    };
+    let plan = protection_plan(pe)?;
+    if let Some(rva) = entry {
+        check_executable(&plan, rva, "the entry point")?;
+    }
+    // The table's location is in the data directory, so it is checked before any memory is reserved or a helper DLL is
+    // written.
+    check_table_readable(pe, &plan)?;
+    Ok(Checked { plan, entry })
+}
+
+/// Whether images of these sizes, added together, are over `MAX_TOTAL_BYTES`. A sum that does not fit in a `u64` is over.
+fn images_over_total(sizes: impl IntoIterator<Item = u32>) -> bool {
+    let total = sizes
+        .into_iter()
+        .try_fold(0u64, |total, size| total.checked_add(u64::from(size)));
+    total.is_none_or(|total| total > MAX_TOTAL_BYTES)
+}
+
+/// Turns the targets of one module's imports into slots, now that every module has a base. The address of an export is its
+/// module's base plus its RVA, and the RVA is checked against that module's `SizeOfImage` first.
+///
+/// # Errors
+///
+/// Returns `OutOfBounds("export")` for an export whose RVA is at or past the end of its module's image or whose address
+/// does not fit, and `Refused` for a target that names a module that the load does not have, which the code cannot make.
+fn make_slots(
+    pending: &[PendingSlot],
+    modules: &[Module<'_>],
+    bases: &[usize],
+) -> Result<Vec<Slot>, LoadError> {
+    pending
+        .iter()
+        .map(|slot| {
+            let address = match slot.target {
+                Target::Address(address) => address,
+                Target::Export { module, rva } => {
+                    let exporter = modules.get(module).zip(bases.get(module)).ok_or_else(|| {
+                        LoadError::Refused(
+                            "an import resolved to a module that is not there".to_string(),
+                        )
+                    })?;
+                    let (exporter, base) = exporter;
+                    let outside = || LoadError::OutOfBounds("export");
+                    if rva >= exporter.pe.size_of_image {
+                        return Err(outside());
+                    }
+                    u64::try_from(*base)
+                        .ok()
+                        .and_then(|base| base.checked_add(u64::from(rva)))
+                        .ok_or_else(outside)?
+                }
+            };
+            Ok(Slot {
+                rva: slot.rva,
+                address,
+            })
+        })
+        .collect()
 }
 
 impl Loaded {
     /// Runs the program. Its thread routines are forwarded, and each gets the process-start call. Thread events open
     /// once those calls have returned. Then the entry point is called, and the stop routines run. Returns what the
-    /// entry point returns.
+    /// entry point returns. The DLLs that were loaded with the program are mapped and their imports are answered, but
+    /// their own start routines and thread routines are not called yet.
     ///
     /// # Errors
     ///
@@ -183,12 +408,13 @@ impl Loaded {
     /// }
     /// ```
     pub unsafe fn run(self) -> Result<u32, LoadError> {
-        let (routines, entry) = self.pointers()?;
+        let program = self.program()?;
+        let (routines, entry) = program.pointers()?;
         // SAFETY: the caller of `run` has promised that the program's routines meet the contract of
-        // `forward_thread_events` (see `# Safety`). `self` can only be made by `load`, which checked each routine's address to
-        // lie in executable memory of this image, and the image is never unmapped.
-        unsafe { forward_thread_events(self.base, routines.clone()) }?;
-        let module = with_exposed_provenance_mut::<c_void>(self.base);
+        // `forward_thread_events` (see `# Safety`). `self` can only be made by `load_with_libraries`, which checked each
+        // routine's address to lie in executable memory of this image, and the image is never unmapped.
+        unsafe { forward_thread_events(program.base, routines.clone()) }?;
+        let module = with_exposed_provenance_mut::<c_void>(program.base);
         for &routine in &routines {
             // SAFETY: the routine's address is the image base plus an RVA that `load` checked to lie in executable memory
             // of this image, and the image is never unmapped. The caller of `run` has promised that the routine may run in
@@ -207,30 +433,58 @@ impl Loaded {
         Ok(result)
     }
 
-    /// The thread routines and the entry point as function pointers. Each address is `base` plus an RVA that `load`
-    /// checked.
+    /// The program, which is the last module.
     ///
     /// # Errors
     ///
-    /// Returns `OutOfBounds` if one of the addresses does not fit in an address, which `load` rules out.
+    /// Returns `Refused` if there is no module, which `load_with_libraries` rules out.
+    fn program(&self) -> Result<&LoadedModule, LoadError> {
+        self.modules
+            .last()
+            .ok_or_else(|| LoadError::Refused("no program is loaded".to_string()))
+    }
+
+    /// The program's base and the DLLs' bases, each with the module's name, in start order: each DLL after the DLLs that it
+    /// imports, and the program, whose name is empty, last. The names are the import names as first written, escaped. This
+    /// is public so that tests can see where each module was mapped.
+    #[must_use]
+    pub fn module_bases(&self) -> Vec<(String, usize)> {
+        self.modules
+            .iter()
+            .map(|module| (module.name.clone(), module.base))
+            .collect()
+    }
+}
+
+impl LoadedModule {
+    /// The thread routines and the entry point as function pointers. Each address is `base` plus an RVA that
+    /// `load_with_libraries` checked.
+    ///
+    /// # Errors
+    ///
+    /// Returns `OutOfBounds` if one of the addresses does not fit in an address, which `load_with_libraries` rules out.
+    /// Returns `Refused` if the module has no entry point, which a program always has.
     fn pointers(&self) -> Result<(Vec<TlsRoutine>, Entry), LoadError> {
         let routines = self
             .routines
             .iter()
             .map(|&rva| -> Result<TlsRoutine, LoadError> {
                 let address = self.code_address(rva)?;
-                // SAFETY: `address` is the address of a thread routine, the image base plus an RVA that `load` checked to
-                // lie in executable memory of this image, and the image is never unmapped. A thin pointer and a function
-                // pointer have the same size, and the pointer keeps the image base's exposed provenance, so the transmute
-                // yields a callable pointer.
+                // SAFETY: `address` is the address of a thread routine, the image base plus an RVA that
+                // `load_with_libraries` checked to lie in executable memory of this image, and the image is never unmapped.
+                // A thin pointer and a function pointer have the same size, and the pointer keeps the image base's exposed
+                // provenance, so the transmute yields a callable pointer.
                 Ok(unsafe { transmute::<*const (), TlsRoutine>(with_exposed_provenance(address)) })
             })
             .collect::<Result<Vec<TlsRoutine>, LoadError>>()?;
-        let entry_address = self.code_address(self.entry_rva)?;
+        let entry_rva = self
+            .entry_rva
+            .ok_or_else(|| LoadError::Refused("the program has no entry point".to_string()))?;
+        let entry_address = self.code_address(entry_rva)?;
         // SAFETY: `entry_address` is the entry point's address, the image base plus an RVA that `entry_rva` checked to lie
-        // inside the image and `load` checked to lie in executable memory of it. The image is never unmapped. A thin
-        // pointer and a function pointer have the same size, and the pointer keeps the image base's exposed provenance, so
-        // the transmute yields a callable pointer.
+        // inside the image and `load_with_libraries` checked to lie in executable memory of it. The image is never
+        // unmapped. A thin pointer and a function pointer have the same size, and the pointer keeps the image base's
+        // exposed provenance, so the transmute yields a callable pointer.
         let entry =
             unsafe { transmute::<*const (), Entry>(with_exposed_provenance(entry_address)) };
         Ok((routines, entry))
@@ -258,28 +512,27 @@ pub fn quiet_crash_dialogs() {
     let _previous = unsafe { SetErrorMode(mode) };
 }
 
-/// The image steps of `load`: it lays the program out, applies its relocations, writes its import slots and sets up its
-/// per-thread data. The exception table is read last, after the final write, so that it is checked against the bytes
-/// that Windows will read.
+/// The image steps of `load_with_libraries` for one module: it lays the module out from `file`, applies its relocations
+/// for `base`, writes its import `slots` and sets up its per-thread data. The exception table is read last, after the final
+/// write, so that it is checked against the bytes that Windows will read.
 fn write_image(
     pe: &PeFile,
-    program: &[u8],
-    stand_ins: &[StandIn],
+    file: &[u8],
+    slots: &[Slot],
     helper_folder: &Path,
     plan: &[Protection],
     base: usize,
     image: &mut [u8],
 ) -> Result<Written, LoadError> {
-    layout(pe, program, image)?;
+    layout(pe, file, image)?;
     relocate(pe, image, base as u64)?;
-    let slots = resolve_imports(pe, stand_ins, system_resolver())?;
-    write_slots(image, &slots)?;
+    write_slots(image, slots)?;
     let mut routines = Vec::new();
     let mut helper = None;
     if let Some(tls) = tls_plan(pe, image)? {
         // The index is written after the helper DLL is loaded. An index over an import slot would overwrite part of
         // the slot's address, so it is refused here, before a helper DLL is written.
-        if shares_a_slot(&slots, tls.index_rva, size_of::<u32>()) {
+        if shares_a_slot(slots, tls.index_rva, size_of::<u32>()) {
             return Err(LoadError::Refused(
                 "the per-thread index overlaps an import slot".to_string(),
             ));
@@ -403,6 +656,111 @@ mod tests {
                 "RVA {rva:#x} is not in executable memory"
             );
         }
+    }
+
+    #[test]
+    fn images_are_over_the_total_only_past_4_gib() {
+        let gib = 1u32 << 30;
+        assert!(!images_over_total([]), "no image");
+        assert!(!images_over_total([gib; 4]), "exactly 4 GiB");
+        assert!(images_over_total([gib, gib, gib, gib, 1]), "one byte over");
+        assert!(images_over_total([gib; 5]), "5 GiB");
+        assert!(
+            images_over_total(std::iter::repeat_n(u32::MAX, 3)),
+            "three images of nearly 4 GiB"
+        );
+    }
+
+    #[test]
+    fn an_import_that_resolved_to_a_module_that_is_not_there_is_refused() {
+        let pending = [PendingSlot {
+            rva: 0x2000,
+            target: Target::Export {
+                module: 3,
+                rva: 0x1000,
+            },
+        }];
+        assert_eq!(
+            make_slots(&pending, &[], &[0x1000]),
+            Err(LoadError::Refused(
+                "an import resolved to a module that is not there".to_string()
+            ))
+        );
+    }
+
+    /// A module with no sections or tables whose image is `size_of_image` bytes long.
+    fn empty_module(size_of_image: u32) -> Module<'static> {
+        Module {
+            name: "a.dll".to_string(),
+            bytes: std::borrow::Cow::Borrowed(&[]),
+            pe: PeFile {
+                machine: 0x8664,
+                characteristics: 0x2022,
+                image_base: 0x1_8000_0000,
+                entry_point_rva: 0,
+                section_alignment: 0x1000,
+                file_alignment: 0x200,
+                size_of_image,
+                size_of_headers: 0x200,
+                subsystem: 3,
+                dll_characteristics: 0x160,
+                data_directories: Vec::new(),
+                sections: Vec::new(),
+                imports: Vec::new(),
+                delay_imports: Vec::new(),
+                exports: None,
+                tls: None,
+                relocations: Vec::new(),
+                exceptions: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn an_export_is_the_base_of_its_module_plus_its_rva_and_must_lie_in_that_image() {
+        let modules = [empty_module(0x3000), empty_module(0x2000)];
+        let bases = [0x1_0000_0000, 0x2_0000_0000];
+        let slot = |module, rva| {
+            [PendingSlot {
+                rva: 0x2000,
+                target: Target::Export { module, rva },
+            }]
+        };
+        // The base is the one of the module that exports, not of the first or of the importer.
+        assert_eq!(
+            make_slots(&slot(1, 0x1FFF), &modules, &bases),
+            Ok(vec![Slot {
+                rva: 0x2000,
+                address: 0x2_0000_1FFF
+            }])
+        );
+        // The same RVA is inside the first module's image and outside the second's.
+        assert_eq!(
+            make_slots(&slot(0, 0x2000), &modules, &bases),
+            Ok(vec![Slot {
+                rva: 0x2000,
+                address: 0x1_0000_2000
+            }])
+        );
+        assert_eq!(
+            make_slots(&slot(1, 0x2000), &modules, &bases),
+            Err(LoadError::OutOfBounds("export"))
+        );
+    }
+
+    #[test]
+    fn an_address_is_turned_into_a_slot_unchanged() {
+        let pending = [PendingSlot {
+            rva: 0x2000,
+            target: Target::Address(0x1234),
+        }];
+        assert_eq!(
+            make_slots(&pending, &[], &[]),
+            Ok(vec![Slot {
+                rva: 0x2000,
+                address: 0x1234
+            }])
+        );
     }
 
     #[test]
