@@ -1,12 +1,26 @@
 //! Runs a program in a child process and reports how it ended.
 
-#![allow(
-    dead_code,
-    reason = "classify is only called by the tests until run_parent uses it in the next step"
-)]
+use std::env;
+use std::fmt::Display;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{self, Command, ExitCode};
+use std::thread;
+use std::time::Duration;
 
-use std::path::Path;
-use std::process::ExitCode;
+use retax_loader::{Loaded, load, quiet_crash_dialogs};
+
+use crate::inspect::{MAX_FILE_LEN, TOO_LARGE};
+use crate::stand_ins;
+
+/// The file in the run folder where the child records what it did.
+const STATUS_FILE: &str = "status";
+
+/// The removal of the run folder is tried this many times, with `REMOVE_WAIT` between tries. A child's helper DLL can
+/// stay mapped for a moment after the child exits.
+const REMOVE_TRIES: u32 = 50;
+const REMOVE_WAIT: Duration = Duration::from_millis(100);
 
 /// How a program ended.
 #[derive(Debug, PartialEq, Eq)]
@@ -45,16 +59,169 @@ pub fn classify(status: &str, exit_code: Option<i32>) -> Outcome {
     }
 }
 
-/// Runs `program` in a child process. Not written yet: the next step adds it.
-pub fn run_parent(_program: &Path) -> ExitCode {
-    eprintln!("error: retax run is not available yet");
-    ExitCode::from(1)
+/// Runs `program` in a child process and reports how it ended. A program that is not a file is reported before any
+/// child starts.
+pub fn run_parent(program: &Path) -> ExitCode {
+    if !program.is_file() {
+        eprintln!("error: program not found");
+        return ExitCode::from(1);
+    }
+    match run_in_folder(program) {
+        Ok(outcome) => report(&outcome),
+        Err(message) => {
+            eprintln!("error: {message}");
+            ExitCode::from(1)
+        }
+    }
 }
 
-/// The child half of `retax run`. Not written yet: the next step adds it.
-pub fn run_child(_folder: &Path, _program: &Path) -> ExitCode {
-    eprintln!("error: retax run-child is not available yet");
-    ExitCode::from(1)
+/// Creates a run folder, runs the child in it, reads what the child recorded and removes the folder. The folder is
+/// removed even when the child cannot start, so no run leaves one behind.
+fn run_in_folder(program: &Path) -> Result<Outcome, String> {
+    let folder = create_run_folder()?;
+    let child = run_child_process(&folder, program);
+    let status = fs::read_to_string(folder.join(STATUS_FILE)).unwrap_or_default();
+    let removed = remove_run_folder(&folder);
+    let code = child.map_err(|err| format!("cannot start the program: {err}"))?;
+    if !removed {
+        return Err("cannot remove the run folder".to_string());
+    }
+    Ok(classify(&status, code))
+}
+
+/// Creates a new folder for this run in the temp folder. Its name holds the process id and a counter, so a folder that
+/// an earlier run left behind is skipped.
+fn create_run_folder() -> Result<PathBuf, String> {
+    let temp = env::temp_dir();
+    let pid = process::id();
+    for n in 0..100u32 {
+        let folder = temp.join(format!("retax-run-{pid}-{n}"));
+        match fs::create_dir(&folder) {
+            Ok(()) => return Ok(folder),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(format!("cannot create the run folder: {err}")),
+        }
+    }
+    Err("cannot create the run folder: every name is taken".to_string())
+}
+
+/// Starts `retax run-child` on `program` with `folder` as its run folder, and waits for it. Returns its exit code. A
+/// child with no exit code gives `None`, which `classify` reads as a crash.
+fn run_child_process(folder: &Path, program: &Path) -> io::Result<Option<i32>> {
+    let status = Command::new(env::current_exe()?)
+        .arg("run-child")
+        .arg(folder)
+        .arg(program)
+        .status()?;
+    Ok(status.code())
+}
+
+/// Removes the run folder, trying up to `REMOVE_TRIES` times. Returns false if it is still there after the last try.
+fn remove_run_folder(folder: &Path) -> bool {
+    for _ in 1..REMOVE_TRIES {
+        if remove_once(folder) {
+            return true;
+        }
+        thread::sleep(REMOVE_WAIT);
+    }
+    remove_once(folder)
+}
+
+/// One attempt to remove the run folder. A folder that is already gone counts as removed.
+fn remove_once(folder: &Path) -> bool {
+    match fs::remove_dir_all(folder) {
+        Ok(()) => true,
+        Err(err) => err.kind() == io::ErrorKind::NotFound,
+    }
+}
+
+/// Prints what the program did. Returns the exit code that `retax run` gives for it.
+fn report(outcome: &Outcome) -> ExitCode {
+    match outcome {
+        Outcome::Returned(value) => {
+            println!("program returned {value}");
+            ExitCode::SUCCESS
+        }
+        Outcome::EndedItself(code) => {
+            println!("program ended itself with code {code}");
+            ExitCode::SUCCESS
+        }
+        Outcome::Crashed(code) => {
+            eprintln!("error: program crashed with exception {code:#010x}");
+            ExitCode::from(1)
+        }
+        Outcome::NotLoaded => {
+            eprintln!("error: program was not started");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// The child half of `retax run`. It runs in its own process, so a crash or an exit of the program does not take the
+/// report with it. It writes `loaded` to the status file once the program is loaded, and `returned N` once the program
+/// has returned. It exits with 3 when the program cannot be read or loaded, and with 1 for any other failure.
+pub fn run_child(folder: &Path, program: &Path) -> ExitCode {
+    quiet_crash_dialogs();
+    match child_steps(folder, program) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(stop) => {
+            for line in stop.text.lines() {
+                eprintln!("error: {line}");
+            }
+            ExitCode::from(stop.code)
+        }
+    }
+}
+
+/// Why the child stopped before the program ended: the exit code, and the text to print.
+struct Stop {
+    code: u8,
+    text: String,
+}
+
+/// The child's steps, in order. The status file is created before the program is read, and `loaded` is written before the
+/// program runs. So a program runs only when the parent can see that it loaded.
+fn child_steps(folder: &Path, program: &Path) -> Result<(), Stop> {
+    let mut status = File::create_new(folder.join(STATUS_FILE)).map_err(|err| Stop {
+        code: 1,
+        text: format!("cannot create the status file: {err}"),
+    })?;
+    let loaded = load_program(program, folder).map_err(|text| Stop { code: 3, text })?;
+    record(&mut status, "loaded")?;
+    let returned = loaded.run();
+    record(&mut status, format!("returned {returned}"))?;
+    Ok(())
+}
+
+/// Reads the program and loads it with the stand-ins. The helper DLL, if the program needs one, goes into `folder`. The
+/// error is the text to print, which has one line for each problem.
+fn load_program(program: &Path, folder: &Path) -> Result<Loaded, String> {
+    let file = File::open(program).map_err(|err| format!("cannot read the program: {err}"))?;
+    let bytes = read_limited(file, MAX_FILE_LEN)?;
+    load(&bytes, &stand_ins::table(), folder).map_err(|err| err.to_string())
+}
+
+/// Reads at most `max_len` bytes from `reader`. Longer input is refused with `TOO_LARGE`. The read stops one byte past
+/// the limit, so an endless input is never read in full.
+fn read_limited(reader: impl Read, max_len: u64) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    reader
+        .take(max_len.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("cannot read the program: {err}"))?;
+    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if len > max_len {
+        return Err(TOO_LARGE.to_string());
+    }
+    Ok(bytes)
+}
+
+/// Writes one line to the status file. A failed write stops the child with exit code 1.
+fn record(status: &mut File, line: impl Display) -> Result<(), Stop> {
+    writeln!(status, "{line}").map_err(|err| Stop {
+        code: 1,
+        text: format!("cannot write the status file: {err}"),
+    })
 }
 
 #[cfg(test)]
@@ -111,5 +278,23 @@ mod tests {
     #[test]
     fn a_missing_exit_code_is_a_crash() {
         assert_eq!(classify("loaded\n", None), Outcome::Crashed(u32::MAX));
+    }
+
+    #[test]
+    fn input_of_exactly_the_limit_is_read_whole() {
+        assert_eq!(read_limited(&b"0123"[..], 4), Ok(b"0123".to_vec()));
+    }
+
+    #[test]
+    fn input_one_byte_past_the_limit_is_refused() {
+        assert_eq!(read_limited(&b"01234"[..], 4), Err(TOO_LARGE.to_string()));
+    }
+
+    #[test]
+    fn endless_input_is_cut_off_one_byte_past_the_limit() {
+        assert_eq!(
+            read_limited(std::io::repeat(7), 4),
+            Err(TOO_LARGE.to_string())
+        );
     }
 }

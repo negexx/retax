@@ -1,0 +1,363 @@
+//! End-to-end tests for `retax run`. Each test writes a hand-made program into its own folder, using the builder in this
+//! file, and runs the built `retax` on it. No program binary is in the repository, and no game file is read.
+
+#![allow(
+    clippy::arithmetic_side_effects,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    reason = "the program builder writes fixed offsets into a buffer it sizes itself, and the helpers fail the test with a panic when a setup step fails"
+)]
+
+mod common;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use common::{file_bytes, fresh_dir, stderr};
+
+/// The import that a hand-made program calls from its entry point.
+enum Import {
+    /// The export with this ordinal.
+    Ordinal(u16),
+    /// The export with this name.
+    Name(&'static str),
+}
+
+/// Writes `bytes` at file offset `at`.
+fn put(file: &mut [u8], at: usize, bytes: &[u8]) {
+    file[at..at + bytes.len()].copy_from_slice(bytes);
+}
+
+/// Writes data directory `index` as its RVA and its size. The directories start at file offset 0xC8.
+fn put_directory(file: &mut [u8], index: usize, rva: u32, size: u32) {
+    put(file, 0xC8 + 8 * index, &rva.to_le_bytes());
+    put(file, 0xCC + 8 * index, &size.to_le_bytes());
+}
+
+/// Writes a section header at `at`: the name, then `VirtualSize`, `VirtualAddress`, `SizeOfRawData` and
+/// `PointerToRawData` from `fields`, then `Characteristics`.
+fn put_section(file: &mut [u8], at: usize, name: &str, fields: [u32; 4], characteristics: u32) {
+    let [virtual_size, virtual_address, raw_size, raw_offset] = fields;
+    put(file, at, name.as_bytes());
+    put(file, at + 8, &virtual_size.to_le_bytes());
+    put(file, at + 12, &virtual_address.to_le_bytes());
+    put(file, at + 16, &raw_size.to_le_bytes());
+    put(file, at + 20, &raw_offset.to_le_bytes());
+    put(file, at + 36, &characteristics.to_le_bytes());
+}
+
+/// The bytes of `text` followed by a zero byte, as a name in the file.
+fn nul_terminated(text: &str) -> Vec<u8> {
+    let mut bytes = text.as_bytes().to_vec();
+    bytes.push(0);
+    bytes
+}
+
+/// A 0x600-byte program that calls one import, built from the bytes the loader reads. Its entry point passes 3 in
+/// `ecx`, the first argument, and then jumps through the import's slot. A stand-in ignores the argument and returns its
+/// value. `ExitProcess` exits with 3, so the same entry point shows both kinds of result.
+fn program(library: &str, import: &Import) -> Vec<u8> {
+    assert!(
+        library.len() < 0x20,
+        "the library name must end before the descriptor"
+    );
+    let mut file = vec![0u8; 0x600];
+    // The DOS header and the PE signature.
+    put(&mut file, 0x00, b"MZ");
+    put(&mut file, 0x3C, &0x40u32.to_le_bytes());
+    put(&mut file, 0x40, b"PE\0\0");
+    // The COFF header: x64, two sections, a 0xF0-byte optional header, executable and large-address-aware.
+    put(&mut file, 0x44, &0x8664u16.to_le_bytes());
+    put(&mut file, 0x46, &2u16.to_le_bytes());
+    put(&mut file, 0x54, &0xF0u16.to_le_bytes());
+    put(&mut file, 0x56, &0x0022u16.to_le_bytes());
+    // The optional header (PE32+) starts at 0x58.
+    put(&mut file, 0x58, &0x020Bu16.to_le_bytes());
+    put(&mut file, 0x5A, &[14]);
+    put(&mut file, 0x68, &0x1000u32.to_le_bytes()); // AddressOfEntryPoint
+    put(&mut file, 0x70, &0x1_4000_0000u64.to_le_bytes()); // ImageBase
+    put(&mut file, 0x78, &0x1000u32.to_le_bytes()); // SectionAlignment
+    put(&mut file, 0x7C, &0x200u32.to_le_bytes()); // FileAlignment
+    put(&mut file, 0x80, &6u16.to_le_bytes()); // MajorOperatingSystemVersion
+    put(&mut file, 0x88, &6u16.to_le_bytes()); // MajorSubsystemVersion
+    put(&mut file, 0x90, &0x3000u32.to_le_bytes()); // SizeOfImage
+    put(&mut file, 0x94, &0x200u32.to_le_bytes()); // SizeOfHeaders
+    put(&mut file, 0x9C, &3u16.to_le_bytes()); // Subsystem: console
+    put(&mut file, 0x9E, &0x0160u16.to_le_bytes()); // DllCharacteristics: high entropy, dynamic base, NX compatible
+    put(&mut file, 0xA0, &0x10_0000u64.to_le_bytes()); // SizeOfStackReserve
+    put(&mut file, 0xA8, &0x1000u64.to_le_bytes()); // SizeOfStackCommit
+    put(&mut file, 0xB0, &0x10_0000u64.to_le_bytes()); // SizeOfHeapReserve
+    put(&mut file, 0xB8, &0x1000u64.to_le_bytes()); // SizeOfHeapCommit
+    put(&mut file, 0xC4, &16u32.to_le_bytes()); // NumberOfRvaAndSizes
+    // Directory 1 is the import table: one descriptor and its zero terminator. Directory 5 is the relocation table.
+    put_directory(&mut file, 1, 0x2060, 40);
+    put_directory(&mut file, 5, 0x2088, 12);
+    // The section headers.
+    put_section(
+        &mut file,
+        0x148,
+        ".text",
+        [0x20, 0x1000, 0x200, 0x200],
+        0x6000_0020,
+    );
+    put_section(
+        &mut file,
+        0x170,
+        ".rdata",
+        [0x200, 0x2000, 0x200, 0x400],
+        0x4000_0040,
+    );
+    // `.text` at file 0x200 (RVA 0x1000): `mov ecx, 3`, then `jmp [rip+0xFF5]`, which reads the import slot at RVA 0x2000.
+    put(
+        &mut file,
+        0x200,
+        &[0xB9, 3, 0, 0, 0, 0xFF, 0x25, 0xF5, 0x0F, 0x00, 0x00],
+    );
+    // `.rdata` at file 0x400 (RVA 0x2000). The import address table and the lookup table hold the same entry until the
+    // loader writes the stand-in's address or the export's over the slot. An ordinal entry has its top bit set.
+    let entry = match import {
+        Import::Ordinal(ordinal) => 0x8000_0000_0000_0000 | u64::from(*ordinal),
+        Import::Name(_) => 0x2100,
+    };
+    put(&mut file, 0x400, &entry.to_le_bytes()); // the import address table, at RVA 0x2000
+    put(&mut file, 0x410, &entry.to_le_bytes()); // the import lookup table, at RVA 0x2010
+    put(&mut file, 0x440, &nul_terminated(library)); // the library name, at RVA 0x2040
+    // The import descriptor at RVA 0x2060: OriginalFirstThunk, TimeDateStamp, ForwarderChain, Name and FirstThunk. Its
+    // all-zero terminator follows at RVA 0x2074, so the table's 40 bytes end at 0x2088.
+    put(&mut file, 0x460, &0x2010u32.to_le_bytes());
+    put(&mut file, 0x46C, &0x2040u32.to_le_bytes());
+    put(&mut file, 0x470, &0x2000u32.to_le_bytes());
+    // A name import has its hint and name at RVA 0x2100.
+    if let Import::Name(name) = import {
+        put(&mut file, 0x500, &[0, 0]);
+        put(&mut file, 0x502, &nul_terminated(name));
+    }
+    // The relocation block at RVA 0x2088: page 0x2000, 12 bytes long, one DIR64 fixup at offset 0x0A0, then padding.
+    put(&mut file, 0x488, &0x2000u32.to_le_bytes());
+    put(&mut file, 0x48C, &12u32.to_le_bytes());
+    put(&mut file, 0x490, &0xA0A0u16.to_le_bytes());
+    // The pointer that the fixup relocates, at RVA 0x20A0. The code does not use it.
+    put(&mut file, 0x4A0, &0x1_4000_1000u64.to_le_bytes());
+    file
+}
+
+/// Writes `bytes` as `name` in `folder`, and returns the path.
+fn write_file(folder: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+    let path = folder.join(name);
+    fs::write(&path, bytes).expect("write the program");
+    path
+}
+
+/// An empty temp folder inside `root`. `retax run` is pointed at it, so a run folder that is left behind shows up.
+fn temp_folder(root: &Path) -> PathBuf {
+    let tmp = root.join("tmp");
+    fs::create_dir_all(&tmp).expect("create the temp folder");
+    tmp
+}
+
+/// Runs `retax run <program>` from `current_dir`, with the temp folder set to `tmp`.
+fn run(current_dir: &Path, program: &Path, tmp: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_retax"))
+        .arg("run")
+        .arg(program)
+        .current_dir(current_dir)
+        .env("TMP", tmp)
+        .env("TEMP", tmp)
+        .output()
+        .expect("run retax")
+}
+
+/// The number of entries in `folder`.
+fn entries(folder: &Path) -> usize {
+    fs::read_dir(folder).expect("read the folder").count()
+}
+
+#[test]
+fn run_without_a_program_is_a_usage_error() {
+    let root = fresh_dir("run", "no_program");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_retax"))
+        .arg("run")
+        .current_dir(&root)
+        .output()
+        .expect("run retax");
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        stderr(&output).contains("missing program"),
+        "stderr: {}",
+        stderr(&output)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+}
+
+#[test]
+fn run_with_two_programs_is_a_usage_error() {
+    let root = fresh_dir("run", "two_programs");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_retax"))
+        .args(["run", "a.exe", "b.exe"])
+        .current_dir(&root)
+        .output()
+        .expect("run retax");
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        stderr(&output).contains("too many arguments"),
+        "stderr: {}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn a_program_that_does_not_exist_is_not_found_and_leaves_no_folder() {
+    let root = fresh_dir("run", "not_found");
+    let tmp = temp_folder(&root);
+
+    let output = run(&root, &root.join("missing.exe"), &tmp);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(stderr(&output), "error: program not found\n");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+    assert_eq!(entries(&tmp), 0, "a run folder was left behind");
+}
+
+#[test]
+fn a_file_that_is_not_a_pe_is_refused_and_not_started() {
+    let root = fresh_dir("run", "not_a_pe");
+    let tmp = temp_folder(&root);
+    let path = write_file(&root, "text.exe", b"not a pe");
+
+    let output = run(&root, &path, &tmp);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stderr(&output),
+        "error: not a supported program: bad DOS signature\nerror: program was not started\n"
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+    assert_eq!(entries(&tmp), 0, "a run folder was left behind");
+}
+
+#[test]
+fn a_dll_is_refused_and_not_started() {
+    let root = fresh_dir("run", "dll");
+    let tmp = temp_folder(&root);
+    let mut bytes = program("retax_synthetic_ordinals.dll", &Import::Ordinal(1));
+    // COFF Characteristics: IMAGE_FILE_DLL (0x2000) added to EXECUTABLE_IMAGE and LARGE_ADDRESS_AWARE.
+    put(&mut bytes, 0x56, &0x2022u16.to_le_bytes());
+    let path = write_file(&root, "library.exe", &bytes);
+
+    let output = run(&root, &path, &tmp);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stderr(&output),
+        "error: refused: the program is a DLL\nerror: program was not started\n"
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+    assert_eq!(entries(&tmp), 0, "a run folder was left behind");
+}
+
+#[test]
+fn a_program_without_relocation_information_is_refused_and_not_started() {
+    let root = fresh_dir("run", "no_relocations");
+    let tmp = temp_folder(&root);
+    let mut bytes = program("retax_synthetic_ordinals.dll", &Import::Ordinal(1));
+    // Data directory 5 is the relocation table. Zeroing it leaves the program without relocation information.
+    put_directory(&mut bytes, 5, 0, 0);
+    let path = write_file(&root, "fixed.exe", &bytes);
+
+    let output = run(&root, &path, &tmp);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stderr(&output),
+        "error: refused: the program has no relocation information\nerror: program was not started\n"
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+    assert_eq!(entries(&tmp), 0, "a run folder was left behind");
+}
+
+#[test]
+fn a_missing_import_is_listed_and_the_program_is_not_started() {
+    // The library is not a stand-in, and no system DLL has this name, so the import is missing. Its entry point would
+    // jump to the unresolved slot and crash if any of its code ran, so "not started" shows that none did.
+    let root = fresh_dir("run", "missing_import");
+    let tmp = temp_folder(&root);
+    let bytes = program("retax_nosuchlib.dll", &Import::Ordinal(1));
+    let path = write_file(&root, "needs.exe", &bytes);
+
+    let output = run(&root, &path, &tmp);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stderr(&output),
+        "error: missing import retax_nosuchlib.dll ordinal 1\nerror: program was not started\n"
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+    assert_eq!(entries(&tmp), 0, "a run folder was left behind");
+}
+
+#[test]
+fn a_program_that_returns_has_its_result_reported_and_its_folder_is_not_written() {
+    let root = fresh_dir("run", "returns");
+    let tmp = temp_folder(&root);
+    let title = root.join("title");
+    fs::create_dir_all(&title).unwrap();
+    let bytes = program("retax_synthetic_ordinals.dll", &Import::Ordinal(1));
+    let path = write_file(&title, "returns.exe", &bytes);
+    let before = file_bytes(&title);
+
+    let output = run(&root, &path, &tmp);
+
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "program returned 4097\n"
+    );
+    assert_eq!(stderr(&output), "");
+    assert_eq!(entries(&tmp), 0, "a run folder was left behind");
+    assert_eq!(file_bytes(&title), before, "the program's folder changed");
+}
+
+#[test]
+fn a_program_that_crashes_is_reported_with_its_exception_code() {
+    // The entry point executes `ud2`, an illegal instruction, so Windows ends the process with its exception code.
+    let root = fresh_dir("run", "crashes");
+    let tmp = temp_folder(&root);
+    let mut bytes = program("retax_synthetic_ordinals.dll", &Import::Ordinal(1));
+    put(&mut bytes, 0x200, &[0x0F, 0x0B]);
+    let path = write_file(&root, "crashes.exe", &bytes);
+
+    let output = run(&root, &path, &tmp);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stderr(&output),
+        "error: program crashed with exception 0xc000001d\n"
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+    assert_eq!(entries(&tmp), 0, "a run folder was left behind");
+}
+
+#[test]
+fn a_program_that_ends_itself_is_reported_with_its_exit_code() {
+    // The entry point passes 3 to `ExitProcess` from kernel32.dll, which is not a stand-in, so the system's own export
+    // runs. The process ends before the program returns, so the status file has `loaded` and no `returned` line.
+    let root = fresh_dir("run", "ends_itself");
+    let tmp = temp_folder(&root);
+    let bytes = program("kernel32.dll", &Import::Name("ExitProcess"));
+    let path = write_file(&root, "exits.exe", &bytes);
+
+    let output = run(&root, &path, &tmp);
+
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "program ended itself with code 3\n"
+    );
+    assert_eq!(stderr(&output), "");
+    assert_eq!(entries(&tmp), 0, "a run folder was left behind");
+}

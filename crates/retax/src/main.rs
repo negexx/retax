@@ -5,6 +5,7 @@
 mod inspect;
 mod report;
 mod run;
+mod stand_ins;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
