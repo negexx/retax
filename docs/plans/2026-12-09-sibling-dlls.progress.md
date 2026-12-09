@@ -82,3 +82,6 @@ Step 12 implemented (commits 928b165 review fixes for step 11, de229f5 step 12; 
 Ruling: `StartFailed` carries the DLL's name as the program imports it ("c.dll").
 Note: tests/run_events.rs (from the loader slice) writes its helper DLL into the shared CARGO_TARGET_TMPDIR, so a reused process id can collide with an old file (os error 80); the command is not affected (it makes a new folder per run). The new tests use an emptied folder of their own.
 Not tested: ExitProcess from a DLL's TLS routine, the program's TLS attach or entry with DLLs loaded.
+Step 13 implemented (commit c62d5c4, Sonnet at high effort; check re-run by the orchestrator: workspace tests, clippy, fmt -> pass). It already did step 14's rewrite of the old "DLL beside the program is not loaded" test (now `missing_imports_are_listed_for_libraries_that_are_not_beside_the_program`); step 14 skips that item.
+Ruling: a program folder that cannot be listed refuses every program that imports something (the finder is asked for system names too) — the spec forbids falling back past a DLL that may be there — a program in a folder that denies listing no longer runs; rare, and the message says why.
+Not tested at step 13: a folder that denies listing, the two-matches/own-name/non-file refusals end to end, a bare program name with a DLL beside it, `--release`.
