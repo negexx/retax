@@ -1,19 +1,24 @@
 //! Loads the helper DLL and reads its per-thread data. Windows gives the DLL a TLS slot and writes the
 //! slot into the DLL's index. This module checks the slot, and reads the calling thread's copy of the data.
+//! It also forwards thread starts and exits to a program's routines, through retax's own TLS callback.
 
 use std::arch::asm;
+use std::ffi::c_void;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process;
-use std::ptr::{null_mut, read_volatile};
+use std::ptr::{null_mut, read_volatile, without_provenance_mut};
 use std::slice;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
 use windows_sys::Win32::Foundation::{GetLastError, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::LoadLibraryExW;
+use windows_sys::Win32::System::SystemServices::{
+    DLL_PROCESS_DETACH, DLL_THREAD_ATTACH, DLL_THREAD_DETACH,
+};
 
 use crate::error::LoadError;
 use crate::tls::{HELPER_INDEX_RVA, helper_dll};
@@ -187,4 +192,117 @@ fn read_slot(module: HMODULE) -> Result<u32, LoadError> {
 /// A `Helper` error for a failed file operation. The text of an `io::Error` names no path.
 fn io_error(what: &str, err: &io::Error) -> LoadError {
     LoadError::Helper(format!("{what}: {err}"))
+}
+
+/// A routine with the signature of a TLS callback: it takes a module handle, a reason code and a reserved pointer.
+pub type TlsRoutine = unsafe extern "system" fn(*mut c_void, u32, *mut c_void);
+
+/// The routines of the one program in this process, and the module handle that they are given.
+struct Routines {
+    module: usize,
+    routines: Vec<TlsRoutine>,
+}
+
+/// The stored routines. It is null until `forward_thread_events` stores some, and again once they have been
+/// stopped. A stored `Routines` is never freed, so a callback that races with a stop never reads freed memory.
+static FORWARD: AtomicPtr<Routines> = AtomicPtr::new(null_mut());
+
+/// The entries of the `.CRT$XLB` section are TLS callbacks, which Windows calls for the process and for every
+/// thread. `#[used]` keeps this static in its object file. `forward_thread_events` refers to it, so the linker
+/// keeps that object.
+#[used]
+#[unsafe(link_section = ".CRT$XLB")]
+static THREAD_CALLBACK: TlsRoutine = on_thread_event;
+
+/// Forwards thread starts and exits to `routines`, and the process detach that ends the program. Each routine
+/// is called with `module` as its first argument, the reason as its second and null as its third.
+///
+/// # Errors
+///
+/// Returns `Refused` if forwarding is already active. After `run_stop_routines` has stopped it, a new start is
+/// accepted.
+///
+/// # Safety
+///
+/// Each routine must be sound to call with `(module, reason, null)` on any thread, until the process ends.
+pub unsafe fn forward_thread_events(
+    module: usize,
+    routines: Vec<TlsRoutine>,
+) -> Result<(), LoadError> {
+    // Referring to the callback here makes the linker keep the object file that holds it.
+    std::hint::black_box(&raw const THREAD_CALLBACK);
+    let stored = Box::into_raw(Box::new(Routines { module, routines }));
+    FORWARD
+        .compare_exchange(null_mut(), stored, Ordering::AcqRel, Ordering::Acquire)
+        .map(|_| ())
+        .map_err(|_| {
+            // SAFETY: the exchange failed, so `stored` was never published. No other thread has it, and this
+            // frees the box that `into_raw` gave up.
+            drop(unsafe { Box::from_raw(stored) });
+            LoadError::Refused("a program has already been loaded in this process".to_string())
+        })
+}
+
+/// Calls the stored routines with `DLL_PROCESS_DETACH` and stops forwarding. Returns `false` if forwarding is
+/// not active, so only the first stop does any work. A callback that was already running on another thread may
+/// still call a routine after this returns.
+#[must_use]
+pub fn run_stop_routines() -> bool {
+    stop_forwarding()
+}
+
+/// Swaps the stored routines out and calls them with `DLL_PROCESS_DETACH`. Returns `false` if there were none.
+fn stop_forwarding() -> bool {
+    let stored = FORWARD.swap(null_mut(), Ordering::AcqRel);
+    if stored.is_null() {
+        return false;
+    }
+    // SAFETY: `stored` was published by `forward_thread_events`, which leaks it and never frees it. Its routines
+    // are sound to call on this thread, as `forward_thread_events` requires.
+    unsafe { call_all(stored, DLL_PROCESS_DETACH) };
+    true
+}
+
+/// Calls every routine in `stored` with `reason`, the module as the first argument and null as the third.
+///
+/// # Safety
+///
+/// `stored` must come from `forward_thread_events`, so it is never freed. Its routines must be sound to call
+/// on this thread, which `forward_thread_events` required.
+unsafe fn call_all(stored: *const Routines, reason: u32) {
+    // SAFETY: `stored` points at a leaked `Routines` that is never freed, so the reference stays valid (see `# Safety`).
+    let stored = unsafe { &*stored };
+    let module = without_provenance_mut::<c_void>(stored.module);
+    for &routine in &stored.routines {
+        // SAFETY: `forward_thread_events` required each routine to be sound to call with `(module, reason, null)` on any thread.
+        unsafe { routine(module, reason, null_mut()) };
+    }
+}
+
+/// The TLS callback for the process and for every thread. Windows calls it under its loader lock, so it does
+/// not panic, allocate or block. It forwards thread starts and exits, and the process detach.
+///
+/// # Safety
+///
+/// Windows calls this as a TLS callback, with the reason codes that it defines. The module and reserved
+/// arguments are not read.
+unsafe extern "system" fn on_thread_event(
+    _module: *mut c_void,
+    reason: u32,
+    _reserved: *mut c_void,
+) {
+    match reason {
+        DLL_THREAD_ATTACH | DLL_THREAD_DETACH => {
+            let stored = FORWARD.load(Ordering::Acquire);
+            if !stored.is_null() {
+                // SAFETY: `stored` was published by `forward_thread_events`, is never freed, and its routines are
+                // sound to call on this thread.
+                unsafe { call_all(stored, reason) };
+            }
+        }
+        DLL_PROCESS_DETACH => {
+            stop_forwarding();
+        }
+        _ => {}
+    }
 }

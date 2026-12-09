@@ -10,5 +10,5 @@ mod threads;
 mod tls;
 
 pub use error::LoadError;
-pub use threads::{HelperTls, load_helper};
+pub use threads::{HelperTls, TlsRoutine, forward_thread_events, load_helper, run_stop_routines};
 pub use tls::{HELPER_IMAGE_BASE, HELPER_INDEX_RVA, MAX_TLS_TEMPLATE, helper_dll};
