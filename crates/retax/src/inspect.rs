@@ -64,7 +64,7 @@ fn check_and_write_report_with(
         return Err("output path changed during the run".to_string());
     }
     before_write();
-    write_report(&path, bytes).map_err(|err| format!("cannot write report: {err}"))
+    write_report(&path, bytes)
 }
 
 /// Opens `dir` without sharing delete. While the file is open, `dir` and the folders above it cannot
@@ -80,20 +80,29 @@ fn hold_folder(dir: &Path) -> io::Result<fs::File> {
 }
 
 /// Writes `bytes` to a new file beside `out`, then renames it over `out`. `out` is never opened,
-/// so a hard link or symlink at `out` cannot send the report into the inspected folder. The
-/// temporary file is removed if the write or the rename fails.
-fn write_report(out: &Path, bytes: &[u8]) -> io::Result<()> {
+/// so a hard link or symlink at `out` cannot send the report into the inspected folder. The output
+/// folder must allow adding files and reading attributes: with only adding files, the temporary
+/// file is written but the rename fails. An error creating or writing the temporary file is
+/// reported as "cannot write report"; an error renaming it is reported as "cannot replace the
+/// report". The temporary file is removed if the write or the rename fails.
+fn write_report(out: &Path, bytes: &[u8]) -> Result<(), String> {
     let temp = temp_path(out);
-    let written = fs::OpenOptions::new()
+    let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&temp)?
-        .write_all(bytes);
-    let result = written.and_then(|()| fs::rename(&temp, out));
-    if result.is_err() {
+        .open(&temp)
+        .map_err(|err| format!("cannot write report: {err}"))?;
+    let written = file.write_all(bytes);
+    // Windows refuses to remove or rename a file that is still open, so it is closed first.
+    drop(file);
+    if let Err(err) = written {
         let _ = fs::remove_file(&temp);
+        return Err(format!("cannot write report: {err}"));
     }
-    result
+    fs::rename(&temp, out).map_err(|err| {
+        let _ = fs::remove_file(&temp);
+        format!("cannot replace the report: {err}")
+    })
 }
 
 /// A name beside `out`, built from its file name and this process id.
@@ -431,22 +440,29 @@ mod tests {
 
     #[test]
     fn held_folder_can_be_written_into_by_a_user_who_cannot_list_it() {
+        // The running account as `whoami` names it, which is the name the deny entry must use.
+        let whoami = process::Command::new("whoami").output().unwrap();
+        assert!(whoami.status.success(), "whoami failed");
+        let account = String::from_utf8_lossy(&whoami.stdout).trim().to_string();
         let base = scratch_dir("held_folder_not_listable");
         let dir = base.join("dir");
         fs::create_dir_all(&dir).unwrap();
-        let user = std::env::var("USERNAME").expect("USERNAME is set on Windows");
-        let deny = format!("{user}:(RD)");
+        let deny = format!("{account}:(RD)");
         let denied = icacls(&dir, &["/deny", deny.as_str()]);
-        let written =
-            hold_folder(&dir).and_then(|_held| write_report(&dir.join("report.json"), b"{}"));
+        // Checked while the deny is in place and before the hold is tested.
+        let listable = fs::read_dir(&dir).is_ok();
+        let written = hold_folder(&dir)
+            .map_err(|err| err.to_string())
+            .and_then(|_held| write_report(&dir.join("report.json"), b"{}"));
         // The deny entry is removed before any assertion, so the folder is removed even if one fails.
-        let restored = icacls(&dir, &["/remove:d", user.as_str()]);
+        let restored = icacls(&dir, &["/remove:d", account.as_str()]);
         let cleanup = fs::remove_dir_all(&base);
 
         assert!(
             denied.is_ok_and(|output| output.status.success()),
             "icacls could not deny listing"
         );
+        assert!(!listable, "the deny does not stop the folder being listed");
         assert!(
             restored.is_ok_and(|output| output.status.success()),
             "icacls could not remove the deny entry"
@@ -502,6 +518,53 @@ mod tests {
     }
 
     #[test]
+    fn output_folder_swapped_for_a_junction_elsewhere_is_refused_and_nothing_is_written() {
+        let root = scratch_dir("guard_swap_junction");
+        let folder = root.join("folder");
+        let reports = root.join("reports");
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir_all(&folder).unwrap();
+        fs::create_dir_all(&reports).unwrap();
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::write(folder.join("a.dll"), b"x").unwrap();
+        let out = reports.join("report.json");
+
+        let result = check_and_write_report_with(
+            &folder,
+            &out,
+            b"{}",
+            || {
+                fs::remove_dir(&reports).unwrap();
+                let made = process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(mklink_path(&reports))
+                    .arg(mklink_path(&elsewhere))
+                    .output()
+                    .unwrap();
+                assert!(made.status.success(), "mklink failed");
+            },
+            || {},
+        );
+
+        let inspected = fs::read_dir(&folder).unwrap().count();
+        let target = fs::read_dir(&elsewhere).unwrap().count();
+        fs::remove_dir(&reports).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(
+            result,
+            Err("output path changed during the run".to_string())
+        );
+        assert_eq!(
+            inspected, 1,
+            "something was written under the inspected folder"
+        );
+        assert_eq!(
+            target, 0,
+            "something was written to the folder the junction points to"
+        );
+    }
+
+    #[test]
     fn output_folder_cannot_be_renamed_while_the_report_is_written() {
         let root = scratch_dir("guard_rename");
         let folder = root.join("folder");
@@ -532,6 +595,61 @@ mod tests {
         );
         assert!(written, "the report was not written");
         assert!(!moved);
+    }
+
+    #[test]
+    fn report_that_cannot_replace_the_output_file_says_the_replace_failed() {
+        let root = scratch_dir("guard_replace_failed");
+        let folder = root.join("folder");
+        let reports = root.join("reports");
+        fs::create_dir_all(&folder).unwrap();
+        fs::create_dir_all(&reports).unwrap();
+        fs::write(folder.join("a.dll"), b"x").unwrap();
+        let out = reports.join("report.json");
+
+        let result = check_and_write_report_with(
+            &folder,
+            &out,
+            b"{}",
+            || {},
+            || {
+                // A directory at the output path makes the rename over it fail.
+                fs::create_dir(&out).unwrap();
+            },
+        );
+
+        // Only the directory is left, so the temporary file was removed after the failed rename.
+        let entries = fs::read_dir(&reports).unwrap().count();
+        fs::remove_dir_all(&root).unwrap();
+        let err = result.unwrap_err();
+        assert!(err.starts_with("cannot replace the report: "), "{err}");
+        assert_eq!(entries, 1, "the temporary file was left behind");
+    }
+
+    #[test]
+    fn report_whose_temporary_file_cannot_be_created_says_the_write_failed() {
+        let root = scratch_dir("guard_temp_failed");
+        let folder = root.join("folder");
+        let reports = root.join("reports");
+        fs::create_dir_all(&folder).unwrap();
+        fs::create_dir_all(&reports).unwrap();
+        fs::write(folder.join("a.dll"), b"x").unwrap();
+        let out = reports.join("report.json");
+
+        let result = check_and_write_report_with(
+            &folder,
+            &out,
+            b"{}",
+            || {},
+            || {
+                // A file already at the temporary path makes its creation fail.
+                fs::write(temp_path(&out), b"").unwrap();
+            },
+        );
+
+        fs::remove_dir_all(&root).unwrap();
+        let err = result.unwrap_err();
+        assert!(err.starts_with("cannot write report: "), "{err}");
     }
 
     #[test]

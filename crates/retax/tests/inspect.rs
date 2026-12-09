@@ -381,7 +381,7 @@ fn failed_rename_exits_1_and_leaves_no_temporary_file() {
     assert_eq!(output.status.code(), Some(1));
     let err = stderr(&output);
     assert!(
-        err.contains("error: cannot write report: "),
+        err.contains("error: cannot replace the report: "),
         "stderr: {err}"
     );
     assert!(!err.contains(path_str(&out)));
