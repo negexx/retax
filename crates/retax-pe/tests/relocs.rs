@@ -256,7 +256,8 @@ fn exception_table_ending_in_a_terminator_gives_its_entries() {
 
 #[test]
 fn exception_directory_of_only_a_terminator_has_no_entries() {
-    // The directory is the terminator alone, so the two functions written before it are not read.
+    // The directory is the terminator alone, at the table's first word. The two functions written
+    // after it lie outside the directory, so they are not read.
     let pe = parse(&image_with_exception_tail(4, 0xFFFF_FFFF).bytes)
         .expect("terminator-only table parses");
     assert_eq!(pe.exceptions, Vec::new());
@@ -287,9 +288,10 @@ fn exception_directory_of_another_remainder_ending_in_a_terminator_is_malformed(
 }
 
 #[test]
-fn exception_terminator_past_the_end_of_the_file_is_truncated() {
-    // The header declares 0x5000 bytes, so the directory maps past the 0x4000-byte input. It is one
-    // entry and a terminator, and the terminator's bytes, 0x4004 to 0x4008, lie past the end.
+fn exception_directory_past_the_end_of_the_file_is_truncated() {
+    // SizeOfHeaders is 0x5000, so RVA 0x3FF8 maps to file offset 0x3FF8 with 0x1008 bytes mapped.
+    // The 16-byte directory (an entry and a terminator) ends at 0x4008, past the 0x4000-byte input.
+    // The whole directory is range-checked before any entry or the terminator is read.
     let mut image = TestImage::new();
     image.put_u32(OPTIONAL + 60, 0x5000);
     image.set_dir(3, 0x3FF8, 16);
@@ -307,6 +309,21 @@ fn exception_count_over_the_limit_is_too_many() {
     // The count is checked from the directory size, before the table is read.
     let mut image = TestImage::new();
     image.set_dir(3, RUNTIME_FUNCTIONS, 12 * (MAX_EXCEPTION_ENTRIES + 1));
+    assert_eq!(
+        parse(&image.bytes),
+        Err(PeError::TooMany {
+            what: "exception entries",
+            limit: MAX_EXCEPTION_ENTRIES,
+        })
+    );
+}
+
+#[test]
+fn exception_count_with_a_terminator_over_the_limit_is_too_many() {
+    // 12n+4 bytes are n entries and a terminator, so this is MAX_EXCEPTION_ENTRIES + 1 entries.
+    // The count is checked from the directory size, before the table is read.
+    let mut image = TestImage::new();
+    image.set_dir(3, RUNTIME_FUNCTIONS, 12 * (MAX_EXCEPTION_ENTRIES + 1) + 4);
     assert_eq!(
         parse(&image.bytes),
         Err(PeError::TooMany {
