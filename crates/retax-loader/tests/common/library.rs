@@ -1,9 +1,10 @@
 //! The hand-made test DLL that the loader's integration tests and the command's end-to-end tests load. `library` writes
 //! the bytes of a small, valid x64 DLL from a `LibrarySpec`, so no DLL binary is in the repository. The DLL has two
-//! sections: `.text` holds the stubs, and `.rdata` holds the import tables, the export directory, a stored pointer and the
-//! base relocation table that moves it. Every address is computed from the spec as the tables are written, and `offsets`
-//! reads the same layout, so a change to the spec moves the tables and the offsets together. A stored pointer is added to
-//! `pointers` in `build`, which gives it a fixup.
+//! sections: `.text` holds the stubs, and `.rdata` holds the import tables, the export directory, a stored pointer, the
+//! per-thread data and the exception table if the spec asks for them, and the base relocation table that moves the
+//! pointers. Every address is computed from the spec as the tables are written, and `offsets` reads the same layout, so a
+//! change to the spec moves the tables and the offsets together. A stored pointer is added to `pointers` in `build`, which
+//! gives it a fixup.
 //!
 //! The retax tests include this file and `program.rs` with `#[path]`, so `super::program` names the same file in both
 //! test crates.
@@ -30,6 +31,21 @@ pub struct LibrarySpec {
     pub imports: Vec<(String, Vec<ImportSpec>)>,
     /// What the entry point does.
     pub entry: EntrySpec,
+    /// The per-thread data and the thread routines, or `None` for a DLL without a TLS directory.
+    pub tls: Option<TlsSpec>,
+    /// Whether the DLL has an exception table: one `RUNTIME_FUNCTION` that covers one stub, with a minimal unwind info.
+    pub exceptions: bool,
+}
+
+/// The TLS directory of a DLL.
+#[derive(Clone, Debug)]
+pub struct TlsSpec {
+    /// The bytes that each thread starts with. They are in the image, between the directory's start and end addresses.
+    pub template: Vec<u8>,
+    /// The thread routines, in order. Each is a stub: `ReturnsZero`, or `JumpsToImport`, which touches no register, so a
+    /// stand-in that the slot holds receives the callback's three arguments. `EntrySpec::None` has no stub, so a callback
+    /// that is `None` makes `library` panic.
+    pub callbacks: Vec<EntrySpec>,
 }
 
 /// One export. `ordinal` is the export's ordinal.
@@ -116,6 +132,46 @@ pub struct LibraryOffsets {
     pub image_base: usize,
     /// `SizeOfImage`, a `u32`.
     pub size_of_image: usize,
+    /// The RVA of data directory 9, the TLS directory, a `u32`. It is 0 if the spec has no TLS directory.
+    pub directory_9_rva: usize,
+    /// The size of data directory 9, a `u32`.
+    pub directory_9_size: usize,
+    /// The RVA of data directory 3, the exception table, a `u32`. It is 0 if the spec has no exception table.
+    pub directory_3_rva: usize,
+    /// The size of data directory 3, a `u32`.
+    pub directory_3_size: usize,
+    /// The fields of the TLS directory, if the spec has one.
+    pub tls: Option<TlsOffsets>,
+    /// The fields of the one `RUNTIME_FUNCTION`, if the spec has an exception table.
+    pub exception: Option<ExceptionOffsets>,
+}
+
+/// The file offsets of the TLS directory's fields and of what they point to.
+#[derive(Clone, Copy, Debug)]
+pub struct TlsOffsets {
+    /// `StartAddressOfRawData`, a `u64` address.
+    pub start: usize,
+    /// `EndAddressOfRawData`, a `u64` address.
+    pub end: usize,
+    /// `AddressOfIndex`, a `u64` address.
+    pub index: usize,
+    /// `AddressOfCallBacks`, a `u64` address.
+    pub callbacks: usize,
+    /// The first pointer in the array of callbacks, a `u64` address, or `None` if the spec has no callbacks.
+    pub first_callback: Option<usize>,
+    /// The first byte of the template.
+    pub template: usize,
+}
+
+/// The file offsets of the fields of the `RUNTIME_FUNCTION`, each a `u32` RVA.
+#[derive(Clone, Copy, Debug)]
+pub struct ExceptionOffsets {
+    /// `BeginAddress`.
+    pub begin: usize,
+    /// `EndAddress`.
+    pub end: usize,
+    /// `UnwindInfoAddress`.
+    pub unwind_info: usize,
 }
 
 /// The bytes of the DLL that `spec` describes.
@@ -159,6 +215,12 @@ const PAGE_SIZE: u32 = 0x1000;
 const BLOCK_HEADER: u32 = 8;
 /// The bytes of the export directory's own header.
 const EXPORT_HEADER: u32 = 40;
+/// The bytes of an `IMAGE_TLS_DIRECTORY64`.
+const TLS_DIRECTORY_SIZE: u32 = 40;
+/// The bytes of one `RUNTIME_FUNCTION`.
+const RUNTIME_FUNCTION_SIZE: u32 = 12;
+/// An unwind info with version 1, no flags, no prolog, no codes and no frame register.
+const MINIMAL_UNWIND_INFO: [u8; 4] = [1, 0, 0, 0];
 
 // The file offsets of the header fields that `LibraryOffsets` reports. The PE signature is at 0x40 and the COFF header
 // follows it. The optional header starts at 0x58, its data directories start at 0xC8, and the section table at 0x148.
@@ -167,6 +229,8 @@ const CHARACTERISTICS: usize = 0x56;
 const ENTRY_POINT: usize = 0x68;
 const IMAGE_BASE_FIELD: usize = 0x70;
 const SIZE_OF_IMAGE: usize = 0x90;
+const DIRECTORY_3: usize = 0xC8 + 8 * 3;
+const DIRECTORY_9: usize = 0xC8 + 8 * 9;
 const DIRECTORY_13: usize = 0xC8 + 8 * 13;
 const SECTION_TABLE: usize = 0x148;
 
@@ -355,6 +419,19 @@ struct Layout {
     exports: Table,
     imports: Table,
     relocations: Table,
+    tls: Option<TlsWritten>,
+    /// The RVA of the one `RUNTIME_FUNCTION`.
+    exception: Option<u32>,
+}
+
+/// Where `write_tls` put the parts of the TLS directory, as RVAs in `.rdata`.
+#[derive(Clone, Copy)]
+struct TlsWritten {
+    /// The directory itself. It is data directory 9's table.
+    directory: u32,
+    template: u32,
+    /// The first pointer of the callbacks array, or `None` if the array holds only its terminator.
+    first_callback: Option<u32>,
 }
 
 /// Where an export's function table entry points.
@@ -383,6 +460,27 @@ fn check_spec(spec: &LibrarySpec) {
         names.windows(2).all(|pair| pair[0] != pair[1]),
         "two exports share a name"
     );
+    assert!(
+        spec.tls
+            .iter()
+            .flat_map(|tls| &tls.callbacks)
+            .all(|callback| *callback != EntrySpec::None),
+        "a TLS callback is EntrySpec::None, which has no stub"
+    );
+}
+
+/// The stub of a thread routine. `check_spec` has refused `EntrySpec::None`.
+fn callback_stub(callback: EntrySpec) -> Stub {
+    match callback {
+        EntrySpec::ReturnsZero => Stub::ReturnsZero,
+        EntrySpec::JumpsToImport(import) => Stub::Jumps(import),
+        EntrySpec::None => unreachable!("check_spec refuses a callback without a stub"),
+    }
+}
+
+/// The preferred address of `rva`.
+fn absolute(rva: u32) -> u64 {
+    IMAGE_BASE + u64::from(rva)
 }
 
 /// Writes the DLL, and finds the offsets of its patchable fields.
@@ -407,6 +505,15 @@ fn build(spec: &LibrarySpec) -> (Vec<u8>, LibraryOffsets) {
         EntrySpec::ReturnsZero => text.add(Stub::ReturnsZero),
         EntrySpec::JumpsToImport(import) => text.add(Stub::Jumps(import)),
     };
+    // The thread routines and the cell that the exception entry covers come after everything a DLL without them has, so
+    // that such a DLL is laid out as it always was.
+    let callbacks: Vec<u32> = spec
+        .tls
+        .iter()
+        .flat_map(|tls| &tls.callbacks)
+        .map(|callback| text.add(callback_stub(*callback)))
+        .collect();
+    let covered = spec.exceptions.then(|| text.add(Stub::Ret));
 
     let text_place = Place::new(TEXT_RVA, text.span(), HEADERS_SIZE);
     let rdata_rva = (TEXT_RVA + text.span()).next_multiple_of(SECTION_ALIGNMENT);
@@ -417,7 +524,12 @@ fn build(spec: &LibrarySpec) -> (Vec<u8>, LibraryOffsets) {
     // RVA goes in `pointers`, which the relocation table is made from.
     let mut pointers = Vec::new();
     rdata.align(8);
-    pointers.push(rdata.push(&(IMAGE_BASE + u64::from(anchor)).to_le_bytes()));
+    pointers.push(rdata.push(&absolute(anchor).to_le_bytes()));
+    let tls = spec
+        .tls
+        .as_ref()
+        .map(|tls| write_tls(&mut rdata, tls, &callbacks, &mut pointers));
+    let exception = covered.map(|begin| write_exception(&mut rdata, begin));
     let relocations = write_relocations(&mut rdata, &pointers);
 
     let rdata_place = Place::new(
@@ -433,6 +545,8 @@ fn build(spec: &LibrarySpec) -> (Vec<u8>, LibraryOffsets) {
         exports,
         imports,
         relocations,
+        tls,
+        exception,
     };
     let mut file = vec![0; to_usize(layout.rdata.offset + layout.rdata.raw_size)];
     write_headers(&mut file, &layout);
@@ -559,6 +673,56 @@ fn write_exports(rdata: &mut Part, exports: &[ExportSpec], targets: &[Target<'_>
     }
 }
 
+/// Writes the per-thread data: the template, the index slot, the array of thread routines that ends in a zero, and then
+/// the TLS directory, which names them by their addresses at the preferred base. Each address that is stored, the four in
+/// the directory and one for each thread routine, has its RVA added to `pointers`. `callbacks` has the RVA of each thread
+/// routine's stub, in order.
+fn write_tls(
+    rdata: &mut Part,
+    tls: &TlsSpec,
+    callbacks: &[u32],
+    pointers: &mut Vec<u32>,
+) -> TlsWritten {
+    rdata.align(8);
+    let template = rdata.push(&tls.template);
+    let template_end = rdata.here();
+    rdata.align(4);
+    let index = rdata.reserve(4);
+    rdata.align(8);
+    let array = rdata.here();
+    let mut first_callback = None;
+    for &callback in callbacks {
+        let at = rdata.push(&absolute(callback).to_le_bytes());
+        first_callback.get_or_insert(at);
+        pointers.push(at);
+    }
+    rdata.push(&0u64.to_le_bytes());
+    let directory = rdata.reserve(TLS_DIRECTORY_SIZE);
+    // The start and the end of the template, the index slot and the callbacks array. `SizeOfZeroFill` and
+    // `Characteristics` stay 0.
+    for (field, target) in [(0, template), (8, template_end), (16, index), (24, array)] {
+        rdata.set(directory + field, &absolute(target).to_le_bytes());
+        pointers.push(directory + field);
+    }
+    TlsWritten {
+        directory,
+        template,
+        first_callback,
+    }
+}
+
+/// Writes the exception table: an unwind info, and then the one `RUNTIME_FUNCTION` that covers the stub cell at `begin`.
+/// Returns the RVA of the `RUNTIME_FUNCTION`. The unwind info is 4-aligned, as the loader requires.
+fn write_exception(rdata: &mut Part, begin: u32) -> u32 {
+    rdata.align(4);
+    let unwind_info = rdata.push(&MINIMAL_UNWIND_INFO);
+    let entry = rdata.here();
+    for field in [begin, begin + STUB_CELL, unwind_info] {
+        rdata.push(&field.to_le_bytes());
+    }
+    entry
+}
+
 /// Writes the base relocation table: a block for each page that holds a pointer, with a DIR64 fixup for each pointer, and
 /// one padding entry (type 0) after an odd number of fixups, which keeps the block a multiple of 4 bytes long. `pointers`
 /// has the RVA of each stored pointer.
@@ -623,10 +787,17 @@ fn write_headers(file: &mut [u8], layout: &Layout) {
     put(file, 0xB0, &0x10_0000u64.to_le_bytes()); // SizeOfHeapReserve
     put(file, 0xB8, &0x1000u64.to_le_bytes()); // SizeOfHeapCommit
     put(file, 0xC4, &16u32.to_le_bytes()); // NumberOfRvaAndSizes
-    // Directory 0 is the export table, 1 the import table and 5 the base relocation table.
+    // Directory 0 is the export table, 1 the import table, 3 the exception table, 5 the base relocation table and 9 the TLS
+    // directory. A DLL without an exception table or per-thread data leaves 3 and 9 zero.
     put_directory(file, 0, layout.exports.rva, layout.exports.size);
     put_directory(file, 1, layout.imports.rva, layout.imports.size);
+    if let Some(entry) = layout.exception {
+        put_directory(file, 3, entry, RUNTIME_FUNCTION_SIZE);
+    }
     put_directory(file, 5, layout.relocations.rva, layout.relocations.size);
+    if let Some(tls) = &layout.tls {
+        put_directory(file, 9, tls.directory, TLS_DIRECTORY_SIZE);
+    }
     // The section headers: `.text` is code that executes and reads, and `.rdata` is initialized data that reads.
     put_section(
         file,
@@ -649,7 +820,28 @@ fn offsets_in(layout: &Layout) -> LibraryOffsets {
     // The first relocation entry follows the header of the first block.
     let relocation_entry =
         layout.rdata.offset + (layout.relocations.rva - layout.rdata.rva) + BLOCK_HEADER;
+    // The file offset of an RVA in `.rdata`.
+    let in_file = |rva: u32| to_usize(layout.rdata.offset + (rva - layout.rdata.rva));
+    let tls = layout.tls.map(|tls| TlsOffsets {
+        start: in_file(tls.directory),
+        end: in_file(tls.directory + 8),
+        index: in_file(tls.directory + 16),
+        callbacks: in_file(tls.directory + 24),
+        first_callback: tls.first_callback.map(in_file),
+        template: in_file(tls.template),
+    });
+    let exception = layout.exception.map(|entry| ExceptionOffsets {
+        begin: in_file(entry),
+        end: in_file(entry + 4),
+        unwind_info: in_file(entry + 8),
+    });
     LibraryOffsets {
+        directory_9_rva: DIRECTORY_9,
+        directory_9_size: DIRECTORY_9 + 4,
+        directory_3_rva: DIRECTORY_3,
+        directory_3_size: DIRECTORY_3 + 4,
+        tls,
+        exception,
         machine: MACHINE,
         characteristics: CHARACTERISTICS,
         relocation_entry: to_usize(relocation_entry),

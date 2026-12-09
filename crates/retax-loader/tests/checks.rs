@@ -10,12 +10,12 @@
 
 mod common;
 
-use common::library::{EntrySpec, ExportSpec, ImportSpec, LibrarySpec, library, offsets};
+use common::library::{EntrySpec, ExportSpec, ImportSpec, LibrarySpec, TlsSpec, library, offsets};
 use common::pe;
 use common::program::put;
 use retax_loader::{
-    LoadError, MAX_IMAGE_SIZE, check_library, check_supported, entry_rva, helper_dll,
-    library_entry_rva,
+    LoadError, MAX_IMAGE_SIZE, TlsPlan, check_library, check_supported, entry_rva, exception_table,
+    helper_dll, layout, library_entry_rva, relocate, tls_plan,
 };
 use retax_pe::{
     DataDirectory, Export, Exports, ImportEntry, ImportLibrary, PeError, PeFile, Relocation,
@@ -579,6 +579,8 @@ fn mixed_spec() -> LibrarySpec {
             ),
         ],
         entry: EntrySpec::JumpsToImport(0),
+        tls: None,
+        exceptions: false,
     }
 }
 
@@ -688,6 +690,8 @@ fn a_dll_with_no_entry_point_and_nothing_else_is_accepted() {
         exports: Vec::new(),
         imports: Vec::new(),
         entry: EntrySpec::None,
+        tls: None,
+        exceptions: false,
     };
     let pe = parse(&library(&spec)).expect("the built DLL parses");
     assert_eq!(pe.entry_point_rva, 0);
@@ -718,6 +722,8 @@ fn each_stub_is_the_instruction_that_its_spec_names() {
         exports: Vec::new(),
         imports: Vec::new(),
         entry: EntrySpec::ReturnsZero,
+        tls: None,
+        exceptions: false,
     };
     let bytes = library(&spec);
     let pe = parse(&bytes).expect("the built DLL parses");
@@ -841,4 +847,406 @@ fn each_offset_reaches_the_field_that_a_test_patches() {
         check_library(&parse(&small).expect("the patched DLL parses")),
         Err(LoadError::OutOfBounds("export"))
     );
+}
+
+/// The bytes of the 24-byte template of `thread_spec`.
+fn template() -> Vec<u8> {
+    (1..=24_u8).collect()
+}
+
+/// A DLL with per-thread data and an exception table. It has one import, `host.dll` `Hook`, which has flat index 0. Its
+/// first thread routine returns 0, and its second jumps through the slot of the import.
+fn thread_spec() -> LibrarySpec {
+    LibrarySpec {
+        exports: vec![ExportSpec::Returns {
+            name: Some("Value".to_string()),
+            ordinal: 1,
+            value: 7,
+        }],
+        imports: vec![(
+            "host.dll".to_string(),
+            vec![ImportSpec::Name("Hook".to_string())],
+        )],
+        entry: EntrySpec::ReturnsZero,
+        tls: Some(TlsSpec {
+            template: template(),
+            callbacks: vec![EntrySpec::ReturnsZero, EntrySpec::JumpsToImport(0)],
+        }),
+        exceptions: true,
+    }
+}
+
+/// Whether `rva` lies in the span of `.text`.
+fn in_text(pe: &PeFile, rva: u32) -> bool {
+    let text = pe
+        .sections
+        .iter()
+        .find(|section| section.name == ".text")
+        .expect("the DLL has a .text section");
+    (text.virtual_address..text.virtual_address + text.virtual_size).contains(&rva)
+}
+
+/// The RVAs that the base relocation table fixes with a DIR64 fixup. Any other entry must be padding, type 0.
+fn dir64_targets(pe: &PeFile) -> Vec<u32> {
+    let mut targets = Vec::new();
+    for block in &pe.relocations {
+        for entry in &block.entries {
+            assert!(
+                matches!(entry.kind, 0 | 10),
+                "a fixup of type {}",
+                entry.kind
+            );
+            if entry.kind == 10 {
+                targets.push(block.page_rva + u32::from(entry.offset));
+            }
+        }
+    }
+    targets
+}
+
+#[test]
+fn a_dll_with_per_thread_data_and_an_exception_table_parses_and_is_accepted() {
+    let bytes = library(&thread_spec());
+    let pe = parse(&bytes).expect("the built DLL parses");
+    assert_eq!(
+        pe.sections
+            .iter()
+            .map(|section| section.name.as_str())
+            .collect::<Vec<_>>(),
+        [".text", ".rdata"]
+    );
+
+    // The directory gives back the template, in the image between the start and end addresses.
+    let tls = pe.tls.as_ref().expect("the DLL has a TLS directory");
+    assert_eq!(pe.data_directories[9].size, 40);
+    let rva = |va: u64| u32::try_from(va - pe.image_base).expect("an address in the image");
+    let start = rva(tls.raw_data_start_va);
+    assert_eq!(rva(tls.raw_data_end_va) - start, 24);
+    let at = file_offset(&pe, start);
+    assert_eq!(bytes[at..at + 24], template()[..]);
+    assert_eq!(tls.size_of_zero_fill, 0);
+    assert_eq!(tls.characteristics, 0);
+
+    // The index slot is four zero bytes inside the image.
+    let index = rva(tls.address_of_index_va);
+    assert!(
+        index + 4 <= pe.size_of_image,
+        "the index slot is in the image"
+    );
+    assert_eq!(read::<4>(&bytes, file_offset(&pe, index)), [0; 4]);
+
+    // Two thread routines in `.text`: `xor eax, eax; ret`, and a jump through the slot of the import.
+    let callbacks: Vec<u32> = tls.callbacks.iter().map(|&va| rva(va)).collect();
+    assert_eq!(callbacks.len(), 2);
+    assert!(callbacks.iter().all(|&callback| in_text(&pe, callback)));
+    assert_eq!(
+        read::<3>(&bytes, file_offset(&pe, callbacks[0])),
+        [0x31, 0xC0, 0xC3]
+    );
+    assert_eq!(
+        jump_slot(&bytes, &pe, callbacks[1]),
+        pe.imports[0].address_table_rva
+    );
+
+    // One exception entry that covers one 16-byte cell of `.text`, with a four-byte unwind info: version 1, no flags, no
+    // prolog and no codes.
+    assert_eq!(pe.data_directories[3].size, 12);
+    assert_eq!(pe.exceptions.len(), 1);
+    let function = &pe.exceptions[0];
+    assert!(in_text(&pe, function.begin_rva));
+    assert_eq!(function.end_rva - function.begin_rva, 16);
+    assert!(in_text(&pe, function.end_rva - 1));
+    assert_eq!(function.unwind_info_rva % 4, 0);
+    assert_eq!(
+        read::<4>(&bytes, file_offset(&pe, function.unwind_info_rva)),
+        [1, 0, 0, 0]
+    );
+
+    // Each stored absolute address has a DIR64 fixup, and no other fixup is there: the stored pointer of every DLL, the four
+    // address fields of the TLS directory, and the two thread routines in the callbacks array make seven.
+    let targets = dir64_targets(&pe);
+    assert_eq!(targets.len(), 7, "{targets:x?}");
+    for target in targets {
+        let stored = u64::from_le_bytes(read(&bytes, file_offset(&pe, target)));
+        assert!(
+            (pe.image_base..pe.image_base + u64::from(pe.size_of_image)).contains(&stored),
+            "the address at {target:#x} is in the image"
+        );
+    }
+
+    assert_eq!(check_library(&pe), Ok(()));
+}
+
+/// Parses `bytes` and lays the image out as the loader does, with its relocations applied for `base`.
+fn laid_out(bytes: &[u8], base: u64) -> (PeFile, Vec<u8>) {
+    let pe = parse(bytes).expect("the DLL parses");
+    let mut image = vec![0; usize::try_from(pe.size_of_image).expect("a u32 fits in usize")];
+    layout(&pe, bytes, &mut image).expect("the DLL lays out");
+    relocate(&pe, &mut image, base).expect("the DLL relocates");
+    (pe, image)
+}
+
+/// What `tls_plan` says about the DLL in `bytes`, laid out at a base that is not the preferred one.
+fn plan_of(bytes: &[u8]) -> Result<Option<TlsPlan>, LoadError> {
+    let (pe, image) = laid_out(bytes, 0x2_0000_0000);
+    tls_plan(&pe, &image)
+}
+
+/// What `exception_table` says about the DLL in `bytes`, laid out at a base that is not the preferred one.
+fn table_of(bytes: &[u8]) -> Result<Option<(u32, u32)>, LoadError> {
+    let (pe, image) = laid_out(bytes, 0x2_0000_0000);
+    exception_table(&pe, &image)
+}
+
+#[test]
+fn the_loader_plans_the_per_thread_data_and_finds_the_exception_table_of_a_relocated_dll() {
+    let bytes = library(&thread_spec());
+    let base = 0x2_0000_0000;
+    let (pe, image) = laid_out(&bytes, base);
+    assert_ne!(base, pe.image_base);
+
+    let tls = pe.tls.as_ref().expect("the DLL has a TLS directory");
+    let rva = |va: u64| u32::try_from(va - pe.image_base).expect("an address in the image");
+    let plan = tls_plan(&pe, &image)
+        .expect("the plan is made")
+        .expect("the DLL has a plan");
+    assert_eq!(plan.template, template());
+    assert_eq!(plan.index_rva, rva(tls.address_of_index_va));
+    assert_eq!(
+        plan.callback_rvas,
+        tls.callbacks.iter().map(|&va| rva(va)).collect::<Vec<_>>()
+    );
+    assert_eq!(plan.callback_rvas.len(), 2);
+    assert!(plan.callback_rvas.iter().all(|&rva| in_text(&pe, rva)));
+    assert_eq!(plan.characteristics, 0);
+
+    // The relocated array holds the thread routines at the new base, so the fixups reach it.
+    let array = usize::try_from(rva(tls.callbacks_va)).expect("a u32 fits in usize");
+    for (index, callback) in plan.callback_rvas.iter().enumerate() {
+        let stored = u64::from_le_bytes(read(&image, array + 8 * index));
+        assert_eq!(stored, base + u64::from(*callback));
+    }
+
+    assert_eq!(
+        exception_table(&pe, &image),
+        Ok(Some((pe.data_directories[3].rva, 1)))
+    );
+}
+
+/// Reads the `u64` at file offset `at`.
+fn read_u64(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(read(bytes, at))
+}
+
+/// Reads the `u32` at file offset `at`.
+fn read_u32(bytes: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes(read(bytes, at))
+}
+
+#[test]
+fn each_thread_data_and_exception_offset_reaches_its_field() {
+    let spec = thread_spec();
+    let bytes = library(&spec);
+    let offsets = offsets(&spec);
+    let pe = parse(&bytes).expect("the built DLL parses");
+    let tls = pe.tls.as_ref().expect("the DLL has a TLS directory");
+    let fields = offsets.tls.expect("the spec has a TLS directory");
+
+    assert_eq!(
+        read_u32(&bytes, offsets.directory_9_rva),
+        pe.data_directories[9].rva
+    );
+    assert_eq!(read_u32(&bytes, offsets.directory_9_size), 40);
+    assert_eq!(
+        read_u32(&bytes, offsets.directory_3_rva),
+        pe.data_directories[3].rva
+    );
+    assert_eq!(read_u32(&bytes, offsets.directory_3_size), 12);
+
+    assert_eq!(read_u64(&bytes, fields.start), tls.raw_data_start_va);
+    assert_eq!(read_u64(&bytes, fields.end), tls.raw_data_end_va);
+    assert_eq!(read_u64(&bytes, fields.index), tls.address_of_index_va);
+    assert_eq!(read_u64(&bytes, fields.callbacks), tls.callbacks_va);
+    assert_eq!(
+        read_u64(
+            &bytes,
+            fields.first_callback.expect("the spec has callbacks")
+        ),
+        tls.callbacks[0]
+    );
+    assert_eq!(bytes[fields.template..fields.template + 24], template()[..]);
+
+    let function = &pe.exceptions[0];
+    let exception = offsets.exception.expect("the spec has an exception table");
+    assert_eq!(read_u32(&bytes, exception.begin), function.begin_rva);
+    assert_eq!(read_u32(&bytes, exception.end), function.end_rva);
+    assert_eq!(
+        read_u32(&bytes, exception.unwind_info),
+        function.unwind_info_rva
+    );
+
+    // A spec without them has no such fields to patch, and its directories are empty.
+    let plain = offsets_of_plain_spec();
+    assert!(plain.tls.is_none() && plain.exception.is_none());
+    let bytes = library(&mixed_spec());
+    assert_eq!(read_u64(&bytes, plain.directory_9_rva), 0);
+    assert_eq!(read_u64(&bytes, plain.directory_3_rva), 0);
+}
+
+/// The offsets of `mixed_spec`, which has neither per-thread data nor an exception table.
+fn offsets_of_plain_spec() -> common::library::LibraryOffsets {
+    offsets(&mixed_spec())
+}
+
+#[test]
+fn the_loader_refuses_a_patched_thread_routine_per_thread_index_or_template() {
+    let spec = thread_spec();
+    let bytes = library(&spec);
+    let offsets = offsets(&spec);
+    let fields = offsets.tls.expect("the spec has a TLS directory");
+    let pe = parse(&bytes).expect("the built DLL parses");
+    let patched = |at: usize, value: u64| {
+        let mut copy = bytes.clone();
+        put(&mut copy, at, &value.to_le_bytes());
+        copy
+    };
+    let past_the_image = pe.image_base + u64::from(pe.size_of_image);
+    let callback = fields.first_callback.expect("the spec has callbacks");
+
+    // The unpatched DLL has a plan.
+    assert!(matches!(plan_of(&bytes), Ok(Some(_))));
+
+    // A thread routine past the end of the image, and one below the image base.
+    for value in [past_the_image, past_the_image + 0x1000, 0x1000] {
+        assert_eq!(
+            plan_of(&patched(callback, value)),
+            Err(LoadError::OutOfBounds("thread routine")),
+            "{value:#x}"
+        );
+    }
+    // The index slot, whose four bytes must all lie in the image, a half inside it or far outside.
+    for value in [past_the_image - 2, past_the_image + 0x1000, 0] {
+        assert_eq!(
+            plan_of(&patched(fields.index, value)),
+            Err(LoadError::OutOfBounds("per-thread index")),
+            "{value:#x}"
+        );
+    }
+    // The template's start and end.
+    for at in [fields.start, fields.end] {
+        for value in [past_the_image + 0x1000, 0] {
+            assert_eq!(
+                plan_of(&patched(at, value)),
+                Err(LoadError::OutOfBounds("per-thread data")),
+                "{at:#x} {value:#x}"
+            );
+        }
+    }
+
+    // A zero callbacks pointer is a directory without thread routines.
+    let plan = plan_of(&patched(fields.callbacks, 0))
+        .expect("the plan is made")
+        .expect("the DLL has a plan");
+    assert_eq!(plan.callback_rvas, Vec::<u32>::new());
+    assert_eq!(plan.template, template());
+
+    // A callbacks pointer outside the image is a table that the parser cannot read.
+    let error = parse(&patched(fields.callbacks, past_the_image + 0x1000))
+        .expect_err("the array is outside the image");
+    println!("callbacks pointer outside the image: parse gives {error:?}");
+
+    // A zero directory 9 is no directory.
+    let mut none = bytes.clone();
+    put(&mut none, offsets.directory_9_rva, &0u32.to_le_bytes());
+    put(&mut none, offsets.directory_9_size, &0u32.to_le_bytes());
+    assert_eq!(plan_of(&none), Ok(None));
+    // A directory 9 outside the image is a directory that the parser cannot read.
+    let mut far = bytes.clone();
+    put(
+        &mut far,
+        offsets.directory_9_rva,
+        &pe.size_of_image.to_le_bytes(),
+    );
+    let error = parse(&far).expect_err("the directory is outside the image");
+    println!("directory 9 outside the image: parse gives {error:?}");
+}
+
+#[test]
+fn the_loader_refuses_a_patched_exception_table() {
+    let spec = thread_spec();
+    let bytes = library(&spec);
+    let offsets = offsets(&spec);
+    let fields = offsets.exception.expect("the spec has an exception table");
+    let pe = parse(&bytes).expect("the built DLL parses");
+    let function = pe.exceptions[0].clone();
+    let patched = |at: usize, value: u32| {
+        let mut copy = bytes.clone();
+        put(&mut copy, at, &value.to_le_bytes());
+        copy
+    };
+
+    // The unpatched DLL has a table of one entry.
+    assert_eq!(table_of(&bytes), Ok(Some((pe.data_directories[3].rva, 1))));
+
+    // An unwind info that is not 4-aligned, and one that is outside the image.
+    assert_eq!(
+        table_of(&patched(fields.unwind_info, function.unwind_info_rva + 1)),
+        Err(LoadError::Refused(
+            "the unwind info is not aligned".to_string()
+        ))
+    );
+    assert_eq!(
+        table_of(&patched(fields.unwind_info, pe.size_of_image)),
+        Err(LoadError::OutOfBounds("exception table"))
+    );
+    // A code range that is empty, reversed, or past the end of the image.
+    for (at, value) in [
+        (fields.begin, function.end_rva),
+        (fields.begin, function.end_rva + 1),
+        (fields.end, function.begin_rva),
+        (fields.end, pe.size_of_image + 1),
+    ] {
+        assert_eq!(
+            table_of(&patched(at, value)),
+            Err(LoadError::OutOfBounds("exception table")),
+            "{at:#x} {value:#x}"
+        );
+    }
+
+    // A zero directory 3 is no table.
+    let mut none = bytes.clone();
+    put(&mut none, offsets.directory_3_rva, &0u32.to_le_bytes());
+    put(&mut none, offsets.directory_3_size, &0u32.to_le_bytes());
+    assert_eq!(table_of(&none), Ok(None));
+}
+
+/// A deterministic hash of `bytes`: FNV-1a over 64 bits.
+fn fingerprint(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xCBF2_9CE4_8422_2325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3)
+    })
+}
+
+#[test]
+fn a_spec_without_per_thread_data_or_an_exception_table_builds_the_dll_it_always_did() {
+    // These two hashes and lengths were taken from the builder before it knew about per-thread data and exception tables.
+    let empty = LibrarySpec {
+        exports: Vec::new(),
+        imports: Vec::new(),
+        entry: EntrySpec::None,
+        tls: None,
+        exceptions: false,
+    };
+    for (spec, hash, len) in [
+        (mixed_spec(), 0x7582_D771_6937_31DE, 1536),
+        (empty, 0xC9CF_AF1E_A501_64B0, 1536),
+    ] {
+        let bytes = library(&spec);
+        assert_eq!(bytes.len(), len);
+        assert_eq!(fingerprint(&bytes), hash);
+        let pe = parse(&bytes).expect("the built DLL parses");
+        assert!(pe.tls.is_none() && pe.exceptions.is_empty());
+        assert_eq!(pe.data_directories[9], DataDirectory { rva: 0, size: 0 });
+        assert_eq!(pe.data_directories[3], DataDirectory { rva: 0, size: 0 });
+    }
 }
