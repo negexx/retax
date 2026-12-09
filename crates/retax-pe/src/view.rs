@@ -1,5 +1,7 @@
 //! Bounds-checked reads of the input, and the image layout that maps RVAs to file offsets.
 
+use std::ffi::CStr;
+
 use crate::error::PeError;
 use crate::{MAX_NAME_LEN, MAX_TOTAL_NAME_BYTES, Section};
 
@@ -139,18 +141,18 @@ impl<'a> View<'a> {
     pub(crate) fn name_at(&mut self, rva: u32, what: &'static str) -> Result<String, PeError> {
         let unterminated = || PeError::UnterminatedName { what, rva };
         let (offset, mapped) = self.map_rva(rva).ok_or_else(unterminated)?;
-        let file_len = u64::try_from(self.bytes.len()).unwrap_or(u64::MAX);
-        let file_left = file_len.checked_sub(offset).ok_or_else(unterminated)?;
+        // A usize always fits in a u64, so this cast cannot truncate.
+        let file_left = (self.bytes.len() as u64)
+            .checked_sub(offset)
+            .ok_or_else(unterminated)?;
         // One byte more than the name limit, so a NUL right after a full-length name is seen.
         let readable = mapped.min(file_left).min(u64::from(MAX_NAME_LEN) + 1);
-        let window = self
-            .bytes_at(offset, readable, what)
-            .map_err(|_| unterminated())?;
-        let terminator = window
-            .iter()
-            .position(|&byte| byte == 0)
-            .ok_or_else(unterminated)?;
-        let raw = window.get(..terminator).ok_or_else(unterminated)?;
+        // `readable` is at most `file_left`, so the window lies inside the input. Any error here is
+        // a real one, and it is returned as such.
+        let window = self.bytes_at(offset, readable, what)?;
+        let raw = CStr::from_bytes_until_nul(window)
+            .map_err(|_| unterminated())?
+            .to_bytes();
         // Charge the stored length: each invalid byte is stored as 3 bytes of U+FFFD.
         let name = String::from_utf8_lossy(raw).into_owned();
         let total = u32::try_from(name.len())
@@ -194,6 +196,21 @@ mod tests {
             Err(PeError::UnterminatedName {
                 what: "export name",
                 rva: 0x10,
+            })
+        );
+    }
+
+    #[test]
+    fn name_starting_past_the_end_of_input_is_unterminated() {
+        // The headers are declared 0x400 bytes long, but the input ends at 0x200.
+        let bytes = vec![0u8; 0x200];
+        let mut view = View::new(&bytes);
+        view.set_layout(BASE, 0x400);
+        assert_eq!(
+            view.name_at(0x300, "export name"),
+            Err(PeError::UnterminatedName {
+                what: "export name",
+                rva: 0x300,
             })
         );
     }
