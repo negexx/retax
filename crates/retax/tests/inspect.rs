@@ -384,6 +384,9 @@ fn failed_rename_exits_1_and_leaves_no_temporary_file() {
 
 /// The test program, built once per test run. Returns the path of its `basic.exe`.
 fn test_program() -> &'static Path {
+    // The target is named, so a CARGO_BUILD_TARGET or a build target in a config file does not
+    // move the output.
+    const TARGET: &str = "x86_64-pc-windows-msvc";
     static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
     PROGRAM
         .get_or_init(|| {
@@ -391,7 +394,14 @@ fn test_program() -> &'static Path {
                 Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-titles/basic/Cargo.toml");
             let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("test-title-build");
             let output = Command::new(env!("CARGO"))
-                .args(["build", "--release", "--locked", "--manifest-path"])
+                .args([
+                    "build",
+                    "--release",
+                    "--locked",
+                    "--target",
+                    TARGET,
+                    "--manifest-path",
+                ])
                 .arg(&manifest)
                 .arg("--target-dir")
                 .arg(&target)
@@ -402,14 +412,14 @@ fn test_program() -> &'static Path {
                 "building the test program failed: {}",
                 stderr(&output)
             );
-            target.join("release").join("basic.exe")
+            target.join(TARGET).join("release").join("basic.exe")
         })
         .as_path()
 }
 
-/// Every file under `folder` with its length, keyed by its path relative to `folder`, with `/`.
-fn file_lengths(folder: &Path) -> BTreeMap<String, u64> {
-    let mut lengths = BTreeMap::new();
+/// The bytes of every file under `folder`, keyed by its path relative to `folder`, with `/`.
+fn file_bytes(folder: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut contents = BTreeMap::new();
     let mut pending = vec![(folder.to_path_buf(), String::new())];
     while let Some((dir, relative)) = pending.pop() {
         for entry in fs::read_dir(&dir).expect("read folder") {
@@ -423,12 +433,12 @@ fn file_lengths(folder: &Path) -> BTreeMap<String, u64> {
             if entry.file_type().expect("file type").is_dir() {
                 pending.push((entry.path(), relative));
             } else {
-                let length = fs::metadata(entry.path()).expect("file length").len();
-                lengths.insert(relative, length);
+                let bytes = fs::read(entry.path()).expect("read file");
+                contents.insert(relative, bytes);
             }
         }
     }
-    lengths
+    contents
 }
 
 /// The entries of the import library `library` in one file's summary.
@@ -460,7 +470,7 @@ fn inspect_reports_the_test_program_and_the_invalid_file() {
     fs::create_dir_all(title.join("sub")).unwrap();
     fs::copy(test_program(), title.join("basic.exe")).unwrap();
     fs::write(title.join("sub").join("broken.dll"), b"not a pe").unwrap();
-    let before = file_lengths(&title);
+    let before = file_bytes(&title);
     let out = root.join("report.json");
 
     let output = inspect(&root, &[path_str(&title), "--out", path_str(&out)]);
@@ -470,7 +480,7 @@ fn inspect_reports_the_test_program_and_the_invalid_file() {
         String::from_utf8_lossy(&output.stdout),
         "inspected 2 files\n"
     );
-    assert_eq!(file_lengths(&title), before, "the inspected folder changed");
+    assert_eq!(file_bytes(&title), before, "the inspected folder changed");
 
     let text = fs::read_to_string(&out).expect("report was written");
     let report: serde_json::Value = serde_json::from_str(&text).expect("report is JSON");
@@ -523,15 +533,22 @@ fn inspect_reports_the_test_program_and_the_invalid_file() {
         !lowered.contains("not a pe"),
         "the report has file contents"
     );
-    let folder = path_str(&root).to_lowercase();
-    for form in [
-        folder.replace('\\', "/"),
-        folder.replace('\\', "\\\\"),
-        folder.clone(),
-    ] {
-        assert!(
-            !lowered.contains(form.as_str()),
-            "the report has an absolute path"
-        );
+    // The DOS stub is text the linker writes into basic.exe. The report must not carry it.
+    let dos_stub = "This program cannot be run in DOS mode";
+    let program_bytes = fs::read(title.join("basic.exe")).unwrap();
+    assert!(
+        String::from_utf8_lossy(&program_bytes).contains(dos_stub),
+        "basic.exe has no DOS stub text"
+    );
+    assert!(
+        !lowered.contains(&dos_stub.to_lowercase()),
+        "the report has the contents of basic.exe"
+    );
+    // The separators are normalised first, so a root spelled with forward slashes gives the same
+    // needles. JSON writes each backslash as two, so the escaped form is the one that can occur.
+    let root_path = path_str(&root).to_lowercase().replace('\\', "/");
+    let json_escaped = root_path.replace('/', "\\\\");
+    for needle in [root_path.as_str(), json_escaped.as_str()] {
+        assert!(!lowered.contains(needle), "the report has an absolute path");
     }
 }
