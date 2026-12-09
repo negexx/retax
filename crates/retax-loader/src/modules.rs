@@ -27,8 +27,8 @@ pub type FindLibrary<'a> = dyn FnMut(&str) -> Result<Option<Vec<u8>>, String> + 
 /// imported functions are the other caps of a run, and the search stops at whichever is reached first.
 pub const MAX_MODULES: usize = 256;
 
-/// The most bytes of DLL files in one run, summed over the files that are admitted. The program is not counted. Like
-/// the other caps of a run, it is reported once, and then the search stops.
+/// The most bytes of DLL files in one run, summed over every file that the finder gives, also one that is then
+/// rejected. The program is not counted. Like the other caps of a run, it is reported once, and then the search stops.
 pub(crate) const MAX_TOTAL_BYTES: u64 = 4 << 30;
 
 /// The program or one DLL.
@@ -113,12 +113,14 @@ struct Found<'a> {
     /// Whether a cap has been reported: `MAX_MODULES` on the count, `MAX_TOTAL_BYTES` on the bytes, or `import_limit`
     /// on the imported functions. After it, no new name is asked for.
     full: bool,
-    /// The bytes of the admitted DLL files, summed, to check each new file against `MAX_TOTAL_BYTES`.
+    /// The bytes of every file that the finder has given, summed, to check each new file against `byte_limit`.
     total: u64,
     /// The functions that the program and the admitted DLLs import, summed.
     imports: u64,
     /// The most that `imports` may be. It is `MAX_TOTAL_IMPORTS`, and a field so that a test can use a small one.
     import_limit: u64,
+    /// The most that `total` may be. It is `MAX_TOTAL_BYTES`, and a field so that a test can use a small one.
+    byte_limit: u64,
 }
 
 impl<'a> Found<'a> {
@@ -137,6 +139,7 @@ impl<'a> Found<'a> {
             full: false,
             total: 0,
             import_limit: u64::from(MAX_TOTAL_IMPORTS),
+            byte_limit: MAX_TOTAL_BYTES,
         }
     }
 
@@ -161,8 +164,8 @@ impl<'a> Found<'a> {
     }
 
     /// Asks the finder for `name`, and checks what it gives. Three caps stop the search: `MAX_MODULES` on the count of
-    /// modules, `MAX_TOTAL_BYTES` on the bytes of the admitted DLLs, and `import_limit` on the imported functions, which
-    /// `add` checks. When one is reached it is reported once, and no later name is asked for.
+    /// modules, `MAX_TOTAL_BYTES` on the bytes of the files that the finder gives, and `import_limit` on the imported
+    /// functions, which `add` checks. When one is reached it is reported once, and no later name is asked for.
     fn ask(&mut self, name: &str, find: &mut FindLibrary<'_>) -> Library {
         if self.full {
             return Library::Broken;
@@ -180,26 +183,26 @@ impl<'a> Found<'a> {
                 )));
                 Library::Broken
             }
-            Ok(Some(bytes)) if over_total(self.total, bytes.len()) => {
+            Ok(Some(bytes)) if over_total(self.total, bytes.len(), self.byte_limit) => {
                 self.full = true;
                 self.problems.push(LoadError::Refused(
                     "the DLL files together are over 4 GiB".to_string(),
                 ));
                 Library::Broken
             }
-            Ok(Some(bytes)) => match admit(bytes) {
-                Ok(pe_and_bytes) => {
-                    let (pe, bytes) = pe_and_bytes;
-                    // `over_total` refused any length that does not fit in a u64, so the fallback is not used.
-                    let length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-                    self.total = self.total.saturating_add(length);
-                    self.add(name, pe, bytes)
+            Ok(Some(bytes)) => {
+                // Counted before admission, so that a file that is rejected counts too. `over_total` refused any length
+                // that does not fit in a u64, so the fallback is not used.
+                let length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                self.total = self.total.saturating_add(length);
+                match admit(bytes) {
+                    Ok((pe, bytes)) => self.add(name, pe, bytes),
+                    Err(error) => {
+                        self.refuse(name, error);
+                        Library::Broken
+                    }
                 }
-                Err(error) => {
-                    self.refuse(name, error);
-                    Library::Broken
-                }
-            },
+            }
         }
     }
 
@@ -293,11 +296,11 @@ fn imported_functions(pe: &PeFile) -> u64 {
     })
 }
 
-/// Whether admitting a DLL file of `next` bytes, after `total` bytes of DLL files, goes over `MAX_TOTAL_BYTES`. A
-/// length that does not fit in a `u64` is over.
-fn over_total(total: u64, next: usize) -> bool {
+/// Whether a DLL file of `next` bytes, after `total` bytes of DLL files, goes over `limit`. A length that does not
+/// fit in a `u64` is over.
+fn over_total(total: u64, next: usize, limit: u64) -> bool {
     match u64::try_from(next) {
-        Ok(next) => total.saturating_add(next) > MAX_TOTAL_BYTES,
+        Ok(next) => total.saturating_add(next) > limit,
         Err(_) => true,
     }
 }
@@ -486,6 +489,7 @@ mod tests {
             total: 0,
             imports: 0,
             import_limit: 0,
+            byte_limit: 0,
         };
         let set = found.into_ordered();
         assert_eq!(
@@ -541,21 +545,59 @@ mod tests {
     }
 
     #[test]
+    fn a_rejected_file_counts_towards_the_byte_limit() {
+        let mut found = Found::new(&[], module("").pe);
+        assert_eq!(found.byte_limit, MAX_TOTAL_BYTES);
+        found.byte_limit = 20;
+        let mut calls = 0;
+        // Ten bytes that do not parse, for any name.
+        let mut find = |_: &str| {
+            calls += 1;
+            Ok(Some(vec![0u8; 10]))
+        };
+
+        for name in ["a.dll", "b.dll", "c.dll", "d.dll"] {
+            assert_eq!(found.ask(name, &mut find), Library::Broken, "{name}");
+        }
+
+        assert_eq!(
+            calls, 3,
+            "two files reach the limit, the third passes it and stops the search"
+        );
+        assert_eq!(found.problems.len(), 3, "{:?}", found.problems);
+        assert_eq!(
+            found.problems.last(),
+            Some(&LoadError::Refused(
+                "the DLL files together are over 4 GiB".to_string()
+            ))
+        );
+    }
+
+    #[test]
     fn the_total_is_over_the_cap_only_past_it() {
-        assert!(!over_total(0, 0), "no DLL file yet");
-        assert!(!over_total(MAX_TOTAL_BYTES - 1, 1), "exactly at the cap");
-        assert!(over_total(MAX_TOTAL_BYTES, 1), "one byte over the cap");
-        assert!(over_total(MAX_TOTAL_BYTES - 1, 2), "two bytes over the cap");
+        assert!(!over_total(0, 0, MAX_TOTAL_BYTES), "no DLL file yet");
         assert!(
-            !over_total(MAX_TOTAL_BYTES - 10, 10),
+            !over_total(MAX_TOTAL_BYTES - 1, 1, MAX_TOTAL_BYTES),
+            "exactly at the cap"
+        );
+        assert!(
+            over_total(MAX_TOTAL_BYTES, 1, MAX_TOTAL_BYTES),
+            "one byte over the cap"
+        );
+        assert!(
+            over_total(MAX_TOTAL_BYTES - 1, 2, MAX_TOTAL_BYTES),
+            "two bytes over the cap"
+        );
+        assert!(
+            !over_total(MAX_TOTAL_BYTES - 10, 10, MAX_TOTAL_BYTES),
             "exactly at the cap, in two files"
         );
     }
 
     #[test]
     fn a_total_near_the_largest_u64_is_over_and_does_not_overflow() {
-        assert!(over_total(u64::MAX, 1));
-        assert!(over_total(u64::MAX, 0));
-        assert!(over_total(u64::MAX - 2, usize::MAX));
+        assert!(over_total(u64::MAX, 1, MAX_TOTAL_BYTES));
+        assert!(over_total(u64::MAX, 0, MAX_TOTAL_BYTES));
+        assert!(over_total(u64::MAX - 2, usize::MAX, MAX_TOTAL_BYTES));
     }
 }
