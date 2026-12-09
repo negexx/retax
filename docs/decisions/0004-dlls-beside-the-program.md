@@ -70,7 +70,8 @@ Step 1 of the plan read the reserved-argument rules from Microsoft's documentati
 - When the run stops, no new thread event reaches a module. The stop then waits for the thread events that are running on other threads, and only then makes the end calls. So a DLL does not get both at once.
 - The wait ends after five seconds. Then the end calls are made anyway, so a thread event that never returns cannot hang the run. A stop made from inside a thread event does not wait for that event.
 - The detach that `ExitProcess` makes never waits. Windows holds the loader lock there, and the other threads have ended.
-- If `ExitProcess` is called while the stop is still waiting, no module gets an end call. No test covers this.
+- The stop keeps the routines until its wait is over. So if `ExitProcess` is called while it waits, the detach that `ExitProcess` makes gives the end calls. The test is `crates/retax-loader/tests/stop_exit.rs`, with the call made from a thread attach. A call from another thread is not tested with a real `ExitProcess`.
+- On build 26300, `ExitProcess` called from a thread detach routine ended the process with `0xC0000409` inside `ntdll`, before any process detach, with or without a stop. No module gets an end call then.
 - A thread that starts before the events open, and exits after they open, gives a DLL's entry point a thread detach. That entry point never saw the attach. The program's routines get the same call (ADR 0003).
 - In a run that Windows loaded itself (step 14, build 26300), Windows did not call a DLL's TLS routine at process detach when the program returned from its entry point. It did call it when the program ended with `ExitProcess`. retax calls the TLS routine on both paths. The cause of the difference is not known.
 

@@ -14,7 +14,7 @@ use std::path::Path;
 use std::process;
 use std::ptr::{null_mut, read_volatile, with_exposed_provenance_mut};
 use std::slice;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -261,10 +261,15 @@ pub(crate) struct ModuleRoutines {
     pub(crate) entry: Option<DllEntry>,
 }
 
+/// Thread events of a `Routines`: not open yet, open, or closed by a stop, which is for good.
+const EVENTS_NOT_OPEN: u8 = 0;
+const EVENTS_OPEN: u8 = 1;
+const EVENTS_CLOSED: u8 = 2;
+
 /// The routines of the modules in this process, the DLLs in start order and the program last, how many of them have
-/// started, and whether thread events are open. They start closed, with none started, and `thread_events_open` opens them.
-/// `for_each_call` reads the three lists that follow `modules`, which `new` derives from it once, so that the callback has
-/// nothing to build.
+/// started, and whether thread events are open. They start not open, with none started, `thread_events_open` opens them,
+/// and a manual stop closes them. `for_each_call` reads the three lists that follow `modules`, which `new` derives from
+/// it once, so that the callback has nothing to build.
 struct Routines {
     modules: Vec<ModuleRoutines>,
     /// How many thread routines each module has.
@@ -278,7 +283,8 @@ struct Routines {
     started: AtomicUsize,
     /// The address that an entry point gets as its reserved argument at a process detach. Zero is null.
     detach_reserved: usize,
-    open: AtomicBool,
+    /// One of `EVENTS_NOT_OPEN`, `EVENTS_OPEN` and `EVENTS_CLOSED`.
+    events: AtomicU8,
 }
 
 impl Routines {
@@ -300,7 +306,7 @@ impl Routines {
             attach_order,
             started: AtomicUsize::new(started),
             detach_reserved,
-            open: AtomicBool::new(false),
+            events: AtomicU8::new(EVENTS_NOT_OPEN),
         }
     }
 
@@ -492,13 +498,22 @@ fn publish(
 /// process-start routines have all returned. Until then, thread starts and exits are dropped, so a thread that a routine
 /// starts during process attach gets no attach event, and no exit event if it exits before this call. The reason is that
 /// no routine may see a thread event before its process-attach call has run. Windows would delay these events rather than
-/// drop them; this loader drops them. This call does nothing if forwarding is not active.
+/// drop them; this loader drops them. This call does nothing if forwarding is not active, or once `run_stop_routines`
+/// has begun to stop it.
 pub fn thread_events_open() {
     let stored = FORWARD.load(Ordering::Acquire);
     if !stored.is_null() {
         // SAFETY: `stored` was published by `publish`, which leaks it and never frees it, so it points at a
-        // live `Routines`. Only its atomic `open` flag is written through this reference.
-        unsafe { &*stored }.open.store(true, Ordering::Release);
+        // live `Routines`. Only its atomic `events` value is written through this reference.
+        let events = &unsafe { &*stored }.events;
+        // The routines stay stored while a stop waits, so this must not reopen what the stop closed. The exchange
+        // fails unless the events were never open.
+        let _already_open_or_closed = events.compare_exchange(
+            EVENTS_NOT_OPEN,
+            EVENTS_OPEN,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 }
 
@@ -518,16 +533,24 @@ pub(crate) fn mark_started(count: usize) {
     }
 }
 
-/// Stops forwarding and calls the stored routines with `DLL_PROCESS_DETACH`. Returns `false` if forwarding is
-/// not active, so only the first stop does any work.
+/// Stops forwarding and calls the stored routines with `DLL_PROCESS_DETACH`. Returns `true` if this call made those
+/// calls. Returns `false` if forwarding is not active, or if they were taken from this call while it waited (see below),
+/// so they are made only once.
 ///
 /// From the start of the stop, no new thread start or exit reaches a routine. Before the process-detach calls, the stop
 /// waits for those that are running on other threads, so that a module does not get both at once. The wait ends after
 /// five seconds: then the calls are made anyway, and a notification that is still running overlaps them and may call a
 /// routine after this returns. So a caller must not hold a lock that a routine takes in a thread start or exit.
 ///
+/// The routines stay stored during the wait. If `ExitProcess` is called then, by one of those notifications or by
+/// another thread, the process detach that it causes makes the calls at once and this does not return, so the started
+/// modules are still stopped. Once this call has taken the routines, an `ExitProcess` on another thread can end this one
+/// before every call is made. Inside a thread exit, `ExitProcess` was seen to end the process in Windows itself, before
+/// any process detach, with or without a stop (build 26300, ADR 0004).
+///
 /// A routine may call this from inside a thread start or exit. The stop does not wait for that notification, whose
-/// remaining calls are made after this returns.
+/// remaining calls are made after this returns. If another stop is waiting for that notification, this one makes the
+/// process-detach calls and the other returns `false`.
 ///
 /// A routine must tolerate a call that arrives late, a call that overlaps a call on another thread, a call that
 /// re-enters it on the same thread, and a thread-detach that arrives after this process-detach call. The program's image
@@ -537,15 +560,30 @@ pub fn run_stop_routines() -> bool {
     stop_forwarding(|| wait_for_others(&IN_FLIGHT, OWN_IN_FLIGHT.get(), STOP_WAIT))
 }
 
-/// Swaps the stored routines out, calls `wait`, and calls the routines with `DLL_PROCESS_DETACH`. Returns `false`, and
-/// does not call `wait`, if there were none.
+/// The manual stop. Closes thread events for the stored routines, calls `wait`, and then takes the routines and calls
+/// them with `DLL_PROCESS_DETACH`. The routines stay stored during `wait`, so that a process detach from the callback
+/// still finds them. Returns `false` if there were none, and does not call `wait`. Returns `false` too if they were
+/// taken during `wait`, by that process detach or by another stop, which then makes the calls.
 fn stop_forwarding(wait: impl FnOnce()) -> bool {
-    // SeqCst: see `on_thread_event`.
-    let stored = FORWARD.swap(null_mut(), Ordering::SeqCst);
+    let stored = FORWARD.load(Ordering::Acquire);
     if stored.is_null() {
         return false;
     }
+    // SAFETY: `stored` was published by `publish`, which leaks it and never frees it, so it points at a live
+    // `Routines`. Only its atomic `events` value is written through this reference.
+    // SeqCst: see `on_thread_event`.
+    unsafe { &*stored }
+        .events
+        .store(EVENTS_CLOSED, Ordering::SeqCst);
     wait();
+    // Only the routines that were closed above are taken, not a set that was published during `wait`. A stored
+    // `Routines` is never freed, so no later set has the same address.
+    if FORWARD
+        .compare_exchange(stored, null_mut(), Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return false;
+    }
     // SAFETY: `stored` was published by `publish`, which leaks it and never frees it. Its routines and entry points
     // are sound to call on this thread, as the callers of `publish`, `forward_thread_events` and `forward_modules`,
     // require.
@@ -685,22 +723,25 @@ fn visit_module(
 /// Whether thread events are open for `stored`, which `publish` published and never frees.
 fn thread_events_are_open(stored: *const Routines) -> bool {
     // SAFETY: `stored` was published by `publish`, which leaks it and never frees it, so it points at a
-    // live `Routines`. Only its atomic `open` flag is read through this reference.
-    unsafe { &*stored }.open.load(Ordering::Acquire)
+    // live `Routines`. Only its atomic `events` value is read through this reference.
+    // SeqCst: see `on_thread_event`.
+    unsafe { &*stored }.events.load(Ordering::SeqCst) == EVENTS_OPEN
 }
 
 /// The TLS callback for the process and for every thread. Windows calls it under the loader lock. retax's own code
 /// here does not panic, allocate or block. It forwards thread starts and exits once they are open, and the process
 /// detach. Every module's routines run inside this call, so they must not block under the loader lock either.
 ///
-/// A thread start or exit is counted in `IN_FLIGHT` from before `FORWARD` is read until its calls have returned.
-/// `run_stop_routines` runs outside the loader lock, so it can run at the same time: it swaps `FORWARD` and then reads
-/// the count. The add and the load here, and the swap and the read there, are all `SeqCst`, so they have one order that
-/// every thread agrees on. If the load here gives the routines, it comes before the swap in that order, so the add does
-/// too, and the stop's read of the count includes this call until it is taken off. Otherwise the load gives null.
+/// A thread start or exit is counted in `IN_FLIGHT` from before it looks whether thread events are open until its calls
+/// have returned. `run_stop_routines` runs outside the loader lock, so it can run at the same time: it closes the events
+/// and then reads the count. The add and the load of the events here, and the store that closes them and the read of the
+/// count there, are all `SeqCst`, so they have one order that every thread agrees on. If the load here finds the events
+/// open, it comes before the store in that order, so the add does too, and the stop's read of the count includes this
+/// call until it is taken off. Otherwise the load finds them not open, and no routine is called.
 ///
-/// The process detach here never waits. Windows holds the loader lock, which a running notification may need, and at
-/// `ExitProcess` it has ended the other threads, which can leave the count above zero for good.
+/// The process detach here takes the routines at once, even while a stop is waiting, and never waits itself. Windows
+/// holds the loader lock, which a running notification may need, and at `ExitProcess` it has ended the other threads,
+/// which can leave the count above zero for good.
 ///
 /// # Safety
 ///
@@ -715,7 +756,7 @@ unsafe extern "system" fn on_thread_event(
         DLL_THREAD_ATTACH | DLL_THREAD_DETACH => {
             // Counted until the end of this arm.
             let _running = Notification::enter();
-            let stored = FORWARD.load(Ordering::SeqCst);
+            let stored = FORWARD.load(Ordering::Acquire);
             if !stored.is_null() && thread_events_are_open(stored) {
                 // SAFETY: `stored` was published by `publish`, is never freed, and its routines are
                 // sound to call on this thread.
@@ -723,7 +764,12 @@ unsafe extern "system" fn on_thread_event(
             }
         }
         DLL_PROCESS_DETACH => {
-            stop_forwarding(|| {});
+            let stored = FORWARD.swap(null_mut(), Ordering::AcqRel);
+            if !stored.is_null() {
+                // SAFETY: `stored` was published by `publish`, is never freed, and its routines and entry points
+                // are sound to call on this thread.
+                unsafe { call_all(stored, DLL_PROCESS_DETACH) };
+            }
         }
         _ => {}
     }
@@ -965,6 +1011,57 @@ mod callback_tests {
             ],
             "a process detach reaches the routine before the events are open"
         );
+
+        check_what_happens_while_a_manual_stop_waits();
+    }
+
+    /// The part of the test above that looks inside a manual stop's wait. It starts with forwarding stopped.
+    fn check_what_happens_while_a_manual_stop_waits() {
+        // While a manual stop waits, thread events are closed, and `thread_events_open` cannot open them again.
+        // SAFETY: the same routine and contract as above.
+        unsafe { forward_thread_events(0x1234, vec![record as TlsRoutine]) }
+            .expect("forwarding restarts after the stop");
+        thread_events_open();
+        CURSOR.store(0, Ordering::Release);
+        assert!(stop_forwarding(|| {
+            thread_events_open();
+            deliver(DLL_THREAD_ATTACH);
+        }));
+        assert_eq!(
+            recorded(),
+            [DLL_PROCESS_DETACH],
+            "a thread start during the wait reaches no routine"
+        );
+
+        // A process detach that comes while a manual stop waits, as `ExitProcess` makes, finds the routines and makes
+        // the calls. The stop then makes none.
+        // SAFETY: the same routine and contract as above.
+        unsafe { forward_thread_events(0x1234, vec![record as TlsRoutine]) }
+            .expect("forwarding restarts after the stop");
+        CURSOR.store(0, Ordering::Release);
+        assert!(!stop_forwarding(|| {
+            deliver(DLL_PROCESS_DETACH);
+            assert_eq!(recorded(), [DLL_PROCESS_DETACH], "made during the wait");
+        }));
+        assert_eq!(recorded(), [DLL_PROCESS_DETACH], "made once");
+
+        // The stop takes only the routines that it closed. Routines that are published during its wait stay.
+        // SAFETY: the same routine and contract as above.
+        unsafe { forward_thread_events(0x1234, vec![record as TlsRoutine]) }
+            .expect("forwarding restarts after the stop");
+        CURSOR.store(0, Ordering::Release);
+        assert!(!stop_forwarding(|| {
+            deliver(DLL_PROCESS_DETACH);
+            // SAFETY: the same routine and contract as above.
+            unsafe { forward_thread_events(0x1234, vec![record as TlsRoutine]) }
+                .expect("forwarding restarts once the routines have been taken");
+        }));
+        assert_eq!(
+            recorded(),
+            [DLL_PROCESS_DETACH],
+            "the new set is not called"
+        );
+        assert!(stop_forwarding(|| {}), "the new set is still there");
     }
 }
 
