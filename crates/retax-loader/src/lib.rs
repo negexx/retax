@@ -11,6 +11,7 @@ mod error;
 mod image;
 mod imports;
 mod memory;
+mod missing;
 mod modules;
 mod process;
 mod stop;
@@ -21,8 +22,10 @@ pub use checks::{MAX_IMAGE_SIZE, check_library, check_supported, entry_rva, libr
 pub use error::LoadError;
 pub use image::{Protection, exception_table, layout, protection_plan, relocate};
 pub use imports::{
-    Slot, StandIn, Symbol, resolve_imports, resolve_libraries, system_resolver, write_slots,
+    Slot, StandIn, Symbol, missing_stand_ins, resolve_imports, resolve_libraries, system_resolver,
+    write_slots,
 };
+pub use missing::LoadOptions;
 pub use modules::{FindLibrary, MAX_MODULES, discovery_names, module_names};
 pub use process::{Loaded, load, load_with_libraries, quiet_crash_dialogs};
 pub use stop::end_now;

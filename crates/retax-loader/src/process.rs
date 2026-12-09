@@ -192,7 +192,7 @@ pub fn load_with_libraries(
     let mut problems = std::mem::take(&mut set.problems);
     let (checked, check_problems) = check_modules(&set.modules);
     problems.extend(check_problems);
-    let (pending, missing) = resolve_set(&set, stand_ins, &mut system_resolver());
+    let (pending, missing) = resolve_set(&set, stand_ins, None, &mut system_resolver());
     problems.extend(missing);
     if images_over_total(set.modules.iter().map(|module| module.pe.size_of_image)) {
         problems.push(LoadError::Refused(
@@ -378,6 +378,7 @@ fn images_over_total(sizes: impl IntoIterator<Item = u32>) -> bool {
 ///
 /// Returns `OutOfBounds("export")` for an export whose RVA is at or past the end of its module's image or whose address
 /// does not fit, and `Refused` for a target that names a module that the load does not have, which the code cannot make.
+/// It also refuses a missing function, since its stand-in is not built yet.
 fn make_slots(
     pending: &[PendingSlot],
     modules: &[Module<'_>],
@@ -403,6 +404,11 @@ fn make_slots(
                         .ok()
                         .and_then(|base| base.checked_add(u64::from(rva)))
                         .ok_or_else(outside)?
+                }
+                Target::Missing(_) => {
+                    return Err(LoadError::Refused(
+                        "the stand-in for a missing function is not built yet".to_string(),
+                    ));
                 }
             };
             Ok(Slot {
@@ -919,6 +925,20 @@ mod tests {
                 rva: 0x2000,
                 address: 0x1234
             }])
+        );
+    }
+
+    #[test]
+    fn a_missing_function_is_refused_until_its_stand_in_is_built() {
+        let pending = [PendingSlot {
+            rva: 0x2000,
+            target: Target::Missing(0),
+        }];
+        assert_eq!(
+            make_slots(&pending, &[], &[]),
+            Err(LoadError::Refused(
+                "the stand-in for a missing function is not built yet".to_string()
+            ))
         );
     }
 
