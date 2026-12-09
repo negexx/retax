@@ -70,3 +70,7 @@ Ruling: S2 — resolving imports for a refused run may load Windows system libra
 Ruling: m1 (stale `load` names in docs, "the program's exception table"), m3 (rename the test that claims an order it does not observe), m5 (`start_order` internal gap becomes an internal `Refused`) are fixed in one pass; m4 is accepted (step 14 covers several TLS modules).
 Step 10: fixes done (commit 7d85997): a test proves each DLL's first relocated word uses that DLL's own base (mutation seen failing); `refuse_late` keeps the claim once a module was protected (unit-tested only: no seam forces a later protect to fail); docs renamed to `load_with_libraries`; the order-gap internal refusal in `into_ordered`.
 Step 10: complete (commits 77c6313..7d85997, check: cargo test --workspace, clippy, fmt -> pass).
+Step 11 implemented (commit 99e893b, Sonnet at high effort; check re-run by the orchestrator: workspace tests, clippy, fmt -> pass; mutation that ignored `started` seen failing 4 tests).
+Ruling: `forward_modules` validates `attach_order` (each DLL index once, program index and out-of-range refused) — a duplicate would call a DLL twice and a gap would skip one — it cannot fire on a valid load; an internal refusal.
+Ruling: the dead-code attributes on `mark_started` (plain) and `forward_modules` (`cfg_attr(not(test), ...)`) are removed by step 12.
+Not tested at step 11: the free function `mark_started` (its core `Routines::mark_started` is tested), the real callback with several modules and the `ExitProcess` path (step 12's `start_order.rs` and the process tests).
