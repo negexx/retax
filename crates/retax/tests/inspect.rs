@@ -7,24 +7,17 @@
     reason = "the helpers fail the test with a panic when a setup step or the test program fails"
 )]
 
-use std::collections::BTreeMap;
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::OnceLock;
 
-/// A new, empty folder for one test. Leftovers from an earlier run are removed first.
+use common::{file_bytes, path_str, stderr, test_program};
+
+/// A new, empty folder for one test, under the `inspect` suite.
 fn fresh_dir(name: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("inspect")
-        .join(name);
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create test folder");
-    dir
-}
-
-fn path_str(path: &Path) -> &str {
-    path.to_str().expect("test paths are UTF-8")
+    common::fresh_dir("inspect", name)
 }
 
 /// A path as `mklink` reads it. Its switches begin with `/`, so each `/` in a path is made `\`.
@@ -39,10 +32,6 @@ fn inspect(current_dir: &Path, args: &[&str]) -> Output {
         .current_dir(current_dir)
         .output()
         .expect("run retax")
-}
-
-fn stderr(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
 fn read_report(path: &Path) -> serde_json::Value {
@@ -394,65 +383,6 @@ fn failed_rename_exits_1_and_leaves_no_temporary_file() {
     assert!(out.is_dir());
 }
 
-/// The test program, built once per test run. Returns the path of its `basic.exe`.
-fn test_program() -> &'static Path {
-    // The target is named, so a CARGO_BUILD_TARGET or a build target in a config file does not
-    // move the output.
-    const TARGET: &str = "x86_64-pc-windows-msvc";
-    static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
-    PROGRAM
-        .get_or_init(|| {
-            let manifest =
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-titles/basic/Cargo.toml");
-            let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("test-title-build");
-            let output = Command::new(env!("CARGO"))
-                .args([
-                    "build",
-                    "--release",
-                    "--locked",
-                    "--target",
-                    TARGET,
-                    "--manifest-path",
-                ])
-                .arg(&manifest)
-                .arg("--target-dir")
-                .arg(&target)
-                .output()
-                .expect("run cargo to build the test program");
-            assert!(
-                output.status.success(),
-                "building the test program failed: {}",
-                stderr(&output)
-            );
-            target.join(TARGET).join("release").join("basic.exe")
-        })
-        .as_path()
-}
-
-/// The bytes of every file under `folder`, keyed by its path relative to `folder`, with `/`.
-fn file_bytes(folder: &Path) -> BTreeMap<String, Vec<u8>> {
-    let mut contents = BTreeMap::new();
-    let mut pending = vec![(folder.to_path_buf(), String::new())];
-    while let Some((dir, relative)) = pending.pop() {
-        for entry in fs::read_dir(&dir).expect("read folder") {
-            let entry = entry.expect("read folder entry");
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let relative = if relative.is_empty() {
-                name
-            } else {
-                format!("{relative}/{name}")
-            };
-            if entry.file_type().expect("file type").is_dir() {
-                pending.push((entry.path(), relative));
-            } else {
-                let bytes = fs::read(entry.path()).expect("read file");
-                contents.insert(relative, bytes);
-            }
-        }
-    }
-    contents
-}
-
 /// The entries of the import library `library` in one file's summary.
 fn import_entries<'a>(pe: &'a serde_json::Value, library: &str) -> &'a [serde_json::Value] {
     pe["imports"]
@@ -526,7 +456,7 @@ fn inspect_reports_the_test_program_and_the_invalid_file() {
     assert!(exceptions >= 1, "exception_entry_count is {exceptions}");
     assert_eq!(program["delay_imports"], serde_json::json!([]));
     assert_eq!(program["export_count"], 0);
-    assert_eq!(program["tls_callback_count"], 0);
+    assert_eq!(program["tls_callback_count"], 1);
     assert!(
         program["sections"]
             .as_array()

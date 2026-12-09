@@ -10,10 +10,10 @@ use std::process;
 use crate::report::{FileReport, Report, SCHEMA_VERSION, summarize};
 
 /// Files longer than this are reported with an error and not read into memory.
-const MAX_FILE_LEN: u64 = 1 << 30;
+pub(crate) const MAX_FILE_LEN: u64 = 1 << 30;
 
 /// The error for a file over the limit.
-const TOO_LARGE: &str = "file is larger than 1 GiB";
+pub(crate) const TOO_LARGE: &str = "file is larger than 1 GiB";
 
 // The Windows values of these flags, which std does not export.
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;

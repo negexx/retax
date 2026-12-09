@@ -1,0 +1,29 @@
+//! Loads a 64-bit Windows program into this process. Its unsafe code is here, apart from the one call to `Loaded::run`
+//! in the `retax` command.
+
+#![warn(
+    clippy::undocumented_unsafe_blocks,
+    clippy::multiple_unsafe_ops_per_block
+)]
+
+mod checks;
+mod error;
+mod image;
+mod imports;
+mod memory;
+mod process;
+mod threads;
+mod tls;
+
+pub use checks::{MAX_IMAGE_SIZE, check_supported, entry_rva};
+pub use error::LoadError;
+pub use image::{Protection, exception_table, layout, protection_plan, relocate};
+pub use imports::{Slot, StandIn, Symbol, resolve_imports, system_resolver, write_slots};
+pub use process::{Loaded, load, quiet_crash_dialogs};
+pub use threads::{
+    HelperTls, TlsRoutine, forward_thread_events, load_helper, run_stop_routines,
+    thread_events_open,
+};
+pub use tls::{
+    HELPER_IMAGE_BASE, HELPER_INDEX_RVA, MAX_TLS_TEMPLATE, TlsPlan, helper_dll, tls_plan,
+};

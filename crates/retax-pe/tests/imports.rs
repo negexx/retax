@@ -16,6 +16,7 @@ const ORDINAL_1: u64 = 0x8000_0000_0000_0001;
 fn a_dll() -> ImportLibrary {
     ImportLibrary {
         name: "a.dll".to_string(),
+        address_table_rva: 0x1120,
         entries: vec![
             ImportEntry::Name {
                 hint: 3,
@@ -29,6 +30,7 @@ fn a_dll() -> ImportLibrary {
 fn d_dll() -> ImportLibrary {
     ImportLibrary {
         name: "d.dll".to_string(),
+        address_table_rva: 0x1370,
         entries: vec![ImportEntry::Name {
             hint: 0,
             name: "Bar".to_string(),
@@ -92,6 +94,17 @@ fn first_thunk_is_read_when_original_first_thunk_is_zero() {
     image.put_u32(IMPORT_DESCRIPTOR, 0);
     let pe = parse(&image.bytes).expect("image parses");
     assert_eq!(pe.imports, vec![a_dll()]);
+}
+
+#[test]
+fn address_table_rva_is_stored_as_read_even_when_zero() {
+    let mut image = TestImage::new();
+    write_imports(&mut image);
+    image.put_u32(IMPORT_DESCRIPTOR + 16, 0);
+    image.put_u32(DELAY_DESCRIPTOR + 12, 0);
+    let pe = parse(&image.bytes).expect("image parses");
+    assert_eq!(pe.imports[0].address_table_rva, 0);
+    assert_eq!(pe.delay_imports[0].address_table_rva, 0);
 }
 
 #[test]
@@ -302,4 +315,49 @@ fn total_imports_at_the_limit_are_accepted() {
     let pe = parse(&shared_table_image(16, 0, MAX_IMPORTS_PER_LIBRARY).bytes)
         .expect("16 libraries of 65536 imports reach the total exactly");
     assert_eq!(pe.imports.len(), 16);
+}
+
+#[test]
+fn library_name_in_raw_data_past_virtual_size_is_not_read() {
+    // The virtual size ends at RVA 0x1200, where `write_imports` puts "a.dll". That name is raw data only, and `layout`
+    // leaves it zero in the loaded image, so the parser refuses it.
+    let mut image = TestImage::new();
+    write_imports(&mut image);
+    image.put_u32(SECTION_TABLE + 8, 0x200);
+    assert_eq!(
+        parse(&image.bytes),
+        Err(PeError::UnterminatedName {
+            what: "import library name",
+            rva: 0x1200,
+        })
+    );
+}
+
+#[test]
+fn function_name_in_raw_data_past_virtual_size_is_not_read() {
+    // The virtual size ends at RVA 0x1F02. The hint of `Foo` is at 0x1F00, inside it. Its name at 0x1F02 is past it.
+    let mut image = TestImage::new();
+    write_imports(&mut image);
+    image.put_u64(A_INT, 0x1F00);
+    image.put_u16(0x1F00, 3);
+    image.put_bytes(0x1F02, b"Foo\0");
+    image.put_u32(SECTION_TABLE + 8, 0xF02);
+    assert_eq!(
+        parse(&image.bytes),
+        Err(PeError::UnterminatedName {
+            what: "import name",
+            rva: 0x1F02,
+        })
+    );
+}
+
+#[test]
+fn imports_inside_virtual_size_are_read_when_raw_data_is_larger() {
+    // Every table and name that `write_imports` writes is below RVA 0x1400, so 0x400 bytes of virtual size hold them.
+    let mut image = TestImage::new();
+    write_imports(&mut image);
+    image.put_u32(SECTION_TABLE + 8, 0x400);
+    let pe = parse(&image.bytes).expect("image parses");
+    assert_eq!(pe.imports, vec![a_dll()]);
+    assert_eq!(pe.delay_imports, vec![d_dll()]);
 }

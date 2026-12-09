@@ -1,0 +1,278 @@
+//! The memory that a program is loaded into. `Reservation` takes committed, read-write, zeroed memory from Windows, the
+//! loader writes the image into it, and `protect` then gives each part of it its page protection. Once `protect` has
+//! succeeded, the memory is kept until the process ends, because the program's code may be called at any time. Until
+//! then, a reservation that is dropped gives its memory back, so a load that fails leaves nothing allocated.
+
+use std::ffi::c_void;
+use std::ptr::null;
+use std::slice;
+
+use windows_sys::Win32::Foundation::GetLastError;
+use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
+};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+use crate::error::LoadError;
+use crate::image::Protection;
+
+/// A block of committed memory that holds one program image. `new` returns it read-write and zeroed. `protect` consumes
+/// it, so no slice of it can be used after the page protections have changed. Dropping it releases the memory, unless
+/// `protect` has kept the memory for the program.
+pub struct Reservation {
+    base: *mut c_void,
+    len: usize,
+}
+
+impl Reservation {
+    /// Reserves and commits `len` bytes of zeroed, read-write memory at an address that Windows picks.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Windows` with `VirtualAlloc` and its error code if Windows refuses the request.
+    pub fn new(len: usize) -> Result<Self, LoadError> {
+        // SAFETY: a null address lets Windows choose the place. `len` is the image's `SizeOfImage`, which
+        // `check_supported` has checked to be nonzero and at most `MAX_IMAGE_SIZE`. MEM_RESERVE and MEM_COMMIT with
+        // PAGE_READWRITE return memory that is committed, read-write and zeroed, which is what the loader writes into.
+        let base = unsafe { VirtualAlloc(null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        if base.is_null() {
+            return Err(LoadError::Windows {
+                call: "VirtualAlloc",
+                code: last_error(),
+            });
+        }
+        Ok(Self { base, len })
+    }
+
+    /// The address of the first byte, which is the program's base address.
+    #[must_use]
+    pub fn address(&self) -> usize {
+        self.base.expose_provenance()
+    }
+
+    /// The whole memory as one slice, for writing the image in place.
+    pub fn bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: `base` starts `len` bytes that `new` committed as read-write and zeroed, and only this value owns
+        // them. The slice borrows `self` mutably, so no other reference to the memory exists while it lives. `protect`
+        // takes `self` by value, so no slice can outlive a change of protection. `self` releases the memory only when it
+        // is dropped, and the borrow ends before that, so the slice stays valid for as long as it lives.
+        unsafe { slice::from_raw_parts_mut(self.base.cast::<u8>(), self.len) }
+    }
+
+    /// Gives each range of `plan` its protection, then flushes the instruction cache over the whole image. The
+    /// reservation is consumed, so the slice from `bytes_mut` cannot be used afterwards. Returns the base address.
+    /// On success the memory is kept for the rest of the process. On failure the reservation is dropped on the way
+    /// out, so its memory is released.
+    ///
+    /// Every range is checked before the first protection changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns `OutOfBounds("protection")` if a range does not lie inside the reservation. Returns `Windows` with
+    /// `VirtualProtect` or `FlushInstructionCache` and its error code if Windows refuses the call.
+    pub fn protect(self, plan: &[Protection]) -> Result<usize, LoadError> {
+        let mut ranges = Vec::with_capacity(plan.len());
+        for range in plan {
+            let offset =
+                usize::try_from(range.rva).map_err(|_| LoadError::OutOfBounds("protection"))?;
+            let size =
+                usize::try_from(range.size).map_err(|_| LoadError::OutOfBounds("protection"))?;
+            if offset.checked_add(size).is_none_or(|end| end > self.len) {
+                return Err(LoadError::OutOfBounds("protection"));
+            }
+            ranges.push((offset, size, range.flags));
+        }
+        for (offset, size, flags) in ranges {
+            let address = self.base.wrapping_byte_add(offset);
+            let mut previous: u32 = 0;
+            // SAFETY: `address` lies in the reservation, and the `size` bytes from it end inside the reservation
+            // (checked above). So Windows changes the protection of committed memory that this value owns. `previous`
+            // is a valid place for Windows to write the old protection.
+            let changed = unsafe { VirtualProtect(address, size, flags, &raw mut previous) };
+            if changed == 0 {
+                return Err(LoadError::Windows {
+                    call: "VirtualProtect",
+                    code: last_error(),
+                });
+            }
+        }
+        // SAFETY: GetCurrentProcess takes no arguments and returns a pseudo-handle for this process, which needs
+        // no closing.
+        let process = unsafe { GetCurrentProcess() };
+        // SAFETY: `process` is this process's handle. The range is the reservation, which is committed memory that this
+        // value owns. FlushInstructionCache only invalidates processor caches for that range, so it reads and writes no
+        // bytes of the program.
+        let flushed = unsafe { FlushInstructionCache(process, self.base, self.len) };
+        if flushed == 0 {
+            return Err(LoadError::Windows {
+                call: "FlushInstructionCache",
+                code: last_error(),
+            });
+        }
+        let base = self.address();
+        // The memory now holds the program, so it is kept. Forgetting the reservation stops its Drop from releasing it.
+        std::mem::forget(self);
+        Ok(base)
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        // SAFETY: `base` is the address that `VirtualAlloc` returned for this reservation, and nothing else frees it. A
+        // value is dropped only before `protect` has succeeded, so nothing has registered or run the image, and the helper
+        // DLL is a separate module that holds no pointer into this block. MEM_RELEASE with a size of zero frees the whole
+        // reservation. The result is ignored: a release that fails leaves the memory allocated and unused.
+        let _released = unsafe { VirtualFree(self.base, 0, MEM_RELEASE) };
+    }
+}
+
+/// The calling thread's last Windows error. It is read right after a Windows call has failed, before anything
+/// else runs.
+fn last_error() -> u32 {
+    // SAFETY: GetLastError takes no arguments and reads only this thread's last-error value. The call that failed
+    // set it, and the caller reads it before any other code runs on this thread.
+    unsafe { GetLastError() }
+}
+
+/// Held by each unit test in this binary that reserves memory. A test that frees a reservation and then checks the
+/// address holds it, so that no other test's reservation takes the address in between.
+#[cfg(test)]
+pub(crate) static RESERVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+mod tests {
+    use std::mem::size_of;
+    use std::ptr::with_exposed_provenance;
+    use std::sync::{MutexGuard, PoisonError};
+
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_FREE, MEMORY_BASIC_INFORMATION, PAGE_READONLY, VirtualQuery,
+    };
+
+    use super::*;
+
+    /// Takes `RESERVING` for a test that reserves memory. A test that frees an address and then looks at it holds the
+    /// lock, so no other test in this binary can reserve memory at that address in between.
+    fn reserving() -> MutexGuard<'static, ()> {
+        RESERVING.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The region that holds `address`, as `VirtualQuery` describes it.
+    fn region_at(address: usize) -> MEMORY_BASIC_INFORMATION {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: `info` is the structure that `VirtualQuery` fills, and it lives until the call returns. The query reads
+        // none of the bytes at `address`, so the address may be free.
+        let written = unsafe {
+            VirtualQuery(
+                with_exposed_provenance(address),
+                &raw mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        assert_ne!(written, 0, "VirtualQuery describes the address");
+        info
+    }
+
+    #[test]
+    fn a_reservation_is_zeroed_and_as_long_as_it_was_asked_to_be() {
+        let _reserving = reserving();
+        let mut reservation = Reservation::new(0x2000).expect("Windows reserves two pages");
+        let bytes = reservation.bytes_mut();
+        assert_eq!(bytes.len(), 0x2000);
+        assert!(
+            bytes.iter().all(|&byte| byte == 0),
+            "the memory starts zeroed"
+        );
+    }
+
+    #[test]
+    fn a_protection_past_the_reservation_is_refused_before_any_is_changed() {
+        let _reserving = reserving();
+        let reservation = Reservation::new(0x2000).expect("Windows reserves two pages");
+        // The first range has flags of 0, which VirtualProtect refuses. If the first range reached VirtualProtect, the
+        // refusal would be a Windows error. OutOfBounds shows that every range is checked before any call is made.
+        let plan = [
+            Protection {
+                rva: 0,
+                size: 0x1000,
+                flags: 0,
+            },
+            Protection {
+                rva: 0x1000,
+                size: 0x2000,
+                flags: PAGE_READONLY,
+            },
+        ];
+        assert_eq!(
+            reservation.protect(&plan),
+            Err(LoadError::OutOfBounds("protection"))
+        );
+    }
+
+    #[test]
+    fn a_reservation_dropped_before_protect_releases_its_memory() {
+        let _reserving = reserving();
+        let reservation = Reservation::new(0x1000).expect("Windows reserves a page");
+        let base = reservation.address();
+        assert_eq!(
+            region_at(base).State,
+            MEM_COMMIT,
+            "the reservation is committed"
+        );
+        drop(reservation);
+        assert_eq!(
+            region_at(base).State,
+            MEM_FREE,
+            "dropping the reservation releases its memory"
+        );
+    }
+
+    #[test]
+    fn a_protect_that_fails_releases_the_reservation() {
+        let _reserving = reserving();
+        let reservation = Reservation::new(0x1000).expect("Windows reserves a page");
+        let base = reservation.address();
+        // Protection 0 is not one that VirtualProtect accepts, so the call fails and the reservation goes with it.
+        let plan = [Protection {
+            rva: 0,
+            size: 0x1000,
+            flags: 0,
+        }];
+        assert!(
+            matches!(
+                reservation.protect(&plan),
+                Err(LoadError::Windows {
+                    call: "VirtualProtect",
+                    ..
+                })
+            ),
+            "VirtualProtect refuses protection 0"
+        );
+        assert_eq!(
+            region_at(base).State,
+            MEM_FREE,
+            "a protect that fails releases the memory"
+        );
+    }
+
+    #[test]
+    fn a_protect_that_succeeds_keeps_the_memory_with_the_protection_of_its_range() {
+        let _reserving = reserving();
+        let reservation = Reservation::new(0x1000).expect("Windows reserves a page");
+        let base = reservation.address();
+        let plan = [Protection {
+            rva: 0,
+            size: 0x1000,
+            flags: PAGE_READONLY,
+        }];
+        assert_eq!(reservation.protect(&plan), Ok(base));
+        // The memory is kept, so this test leaves it to the end of the process, as a loaded program's memory is.
+        let region = region_at(base);
+        assert_eq!(region.State, MEM_COMMIT, "the memory is kept");
+        assert_eq!(
+            region.Protect, PAGE_READONLY,
+            "the page has the protection of its range"
+        );
+    }
+}

@@ -130,6 +130,7 @@ mod tests {
             }],
             imports: vec![ImportLibrary {
                 name: "a.dll".into(),
+                address_table_rva: 0x1120,
                 entries: vec![
                     ImportEntry::Name {
                         hint: 3,

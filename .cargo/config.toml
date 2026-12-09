@@ -1,0 +1,3 @@
+# Link the C runtime statically on Windows (MSVC), so retax.exe needs no VCRUNTIME140.dll from the Windows install.
+[target.'cfg(all(windows, target_env = "msvc"))']
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -1,0 +1,40 @@
+# 0003. Child process and helper DLL
+
+- Status: accepted
+- Date: 2026-12-09
+
+## Context
+
+A program's crash or exit must not take the report with it. The program also needs per-thread data, which Windows sets up on every thread it starts.
+
+## Decision
+
+- `retax run` starts a second copy of retax as `retax run-child <folder> <program>`. The child loads the program into its own memory and runs it. It writes `loaded` to a `status` file in `<folder>` once the program is loaded, and `returned N` when the program returns. The parent reports from that file and from the child's exit code.
+- A `returned N` line counts only when the child exited with 0. A child that exited with a code of 0xC0000000 or above, or 0x80000001 to 0x80000004 (guard page, misalignment, breakpoint, single step), is reported as crashed, even if it wrote `returned`. Any other exit is reported as the program ending itself. The parent reads at most 4 KiB of the status file.
+- Per-thread data comes from a generated helper DLL, written into a new folder under the user's temp folder. Windows loads it, and the slot Windows assigns is written into the program's index variable. Windows then sets up the data on every thread.
+- Thread start and stop reach the program through retax's own TLS callback in `.CRT$XLB`, which forwards them to the program's thread routines.
+- Windows calls go through `windows-sys`, Microsoft's raw bindings.
+- Rejected:
+  - loading in the command's own process, because a crash or exit takes the report with it;
+  - writing a changed copy of the program for Windows to load, because it gives up control of loading and Windows may refuse the copy;
+  - calling an unpublished Windows function, because an update can break it;
+  - reserving a fixed block inside retax, because it limits the size and is hard to place correctly from Rust;
+  - declaring each Windows function by hand, because each signature is a chance for a silent mistake.
+
+## Consequences
+
+- The helper DLL needs a writable temp folder, and security software may block it. A block is reported as a load error. The folder is removed after the child process ends.
+- Crash detection is a heuristic. A program that calls `ExitProcess` with a crash code is reported as crashed. The program could do this on purpose; that is accepted.
+- One program per process. A second load in the same process is refused. Revisit this when DLLs beside the program are loaded.
+- Process detach is forwarded only while the program is running.
+- The helper DLL must have an import directory, even an empty one. Without it Windows loaded the DLL but gave it no TLS slot (seen on Windows 11 build 26300). This is not in Microsoft's documentation, so a Windows update could change it; the two-thread load test would show that.
+- Reading a thread's data relies on the TEB field at `gs:[0x58]` and the per-slot pointer array, which Microsoft does not document; the two-thread load test would show a change.
+- A program that calls `RtlCaptureStackBackTrace` (crash reporters, profilers) gets a stack that ends at its own first frame. Windows' capture call stops at the first return address inside an image it does not know as a module, although `RtlLookupFunctionEntry` and `RtlVirtualUnwind` walk the program's frames correctly through the registered exception table. The test program therefore unwinds by hand. This slice does not change it.
+- retax's own folder is trusted. `retax.exe` and the generated helper DLL are loaded by Windows' normal search, so a file or manifest placed next to `retax.exe` can redirect which DLL Windows selects. The program's own folder is not searched, and the system-folder check after `LoadLibraryExW` is a second line of defence, not a guarantee against code placed by someone who can already write to retax's install folder. `retax.exe` links the C runtime statically so that it does not depend on `VCRUNTIME140.dll`, and a test checks that it imports only system DLLs.
+- Loading a program that has per-thread data reads the slot array at `gs:[0x58]` once on the loading thread to check the helper DLL. On a Windows version that does not grow that array for threads that already exist, the read could go past it. It is the same reliance as above and cannot be bounded without Windows internals.
+- `Loaded::run` is an `unsafe fn`: the program's code runs with the user's full rights and may corrupt the process. The command uses a child process so that this costs only the child. The loader checks that addresses lie in executable memory of the loaded image, not that the code follows the calling convention.
+- Thread attach and detach events are dropped until the program's process-start routines have returned. A thread that a routine creates during process attach does not get its attach event. Real Windows would delay these events instead.
+- The check that a program is not in the temp folder compares canonical paths. A program reached through a network share or a drive alias of the temp folder can pass it, and retax then writes its short-lived run folder beside the program. The folder is removed again, so this is accepted.
+- A thread whose start and exit both reach the callback before thread events open gets neither event; a thread that spans the opening can get only the exit event.
+- If Windows refuses to register the exception table after the image's protections are set, the image stays mapped in a process that then stops (the command's child exits). The loader has no way to free it after protection.
+- A refused load unloads the helper DLL but leaves the helper file in its run folder; the command removes the folder after the child ends.
