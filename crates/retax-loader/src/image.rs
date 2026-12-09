@@ -1,6 +1,8 @@
 //! Lays out a program's sections in its memory, applies its base relocations, and plans the page protections
 //! and the exception table. This is pure code over byte slices and parsed headers: nothing here reserves
-//! memory, calls Windows or writes outside the slices it is given.
+//! memory, calls Windows or writes outside the slices it is given. The exception table is read from the laid-out
+//! image, because that is what Windows reads, so `exception_table` takes the image that `layout` and `relocate`
+//! produce.
 
 #![forbid(unsafe_code)]
 
@@ -26,9 +28,17 @@ const PAGE_SIZE: u64 = 0x1000;
 /// The index of the exception directory.
 const EXCEPTION_DIRECTORY: usize = 3;
 /// The bytes of one `RUNTIME_FUNCTION`: its begin RVA, its end RVA and the RVA of its unwind info.
-const RUNTIME_FUNCTION_LEN: u64 = 12;
+const RUNTIME_FUNCTION_LEN: u32 = 12;
 /// The fixed four-byte header of an unwind info, which must lie inside the image.
 const UNWIND_INFO_HEADER_LEN: u64 = 4;
+/// The bytes of the exception handler address or termination handler address that follows the unwind codes.
+const HANDLER_ADDRESS_LEN: u64 = 4;
+/// The `Flags` bits of an unwind info, which are the high five bits of its first byte. `UNW_FLAG_EHANDLER` and
+/// `UNW_FLAG_UHANDLER` put a handler address after the codes, and `UNW_FLAG_CHAININFO` puts a `RUNTIME_FUNCTION`
+/// there instead.
+const UNW_FLAG_EHANDLER: u8 = 0x1;
+const UNW_FLAG_UHANDLER: u8 = 0x2;
+const UNW_FLAG_CHAININFO: u8 = 0x4;
 
 /// Lays out the program in `image`, which must be `SizeOfImage` bytes and start zeroed. The headers are
 /// copied as they are. Each section's raw data is copied to its RVA, and the bytes after the copy stay
@@ -163,21 +173,37 @@ pub fn protection_plan(pe: &PeFile) -> Result<Vec<Protection>, LoadError> {
     Ok(plan)
 }
 
-/// Finds the program's exception table, which Windows searches to unwind a frame. Returns the table's RVA and
-/// its entry count, the two values that `RtlAddFunctionTable` takes, or `None` if the program has no table.
+/// Finds the program's exception table, which Windows searches to unwind a frame. The table is read from `image`,
+/// because Windows reads it from the laid-out image and not from the file. `image` must be the output of `layout`
+/// and `relocate` for `pe`. Returns the table's RVA and its entry count, the two values that `RtlAddFunctionTable`
+/// takes, or `None` if the program has no table.
+///
+/// Each entry is checked, and so is its unwind info: the four-byte header, the codes that the header counts, and
+/// the handler address or chained entry that the header's flags announce. The handler's own exception data is not
+/// checked, and a chained entry is not followed.
 ///
 /// # Errors
 ///
-/// Returns `Refused` if the table's RVA is not a multiple of 4. Returns `OutOfBounds("exception table")` if the
-/// table, an entry's code range or an entry's unwind info does not lie inside `SizeOfImage`, or if the entries
-/// are not sorted by begin address or two of them overlap. Windows binary-searches the table, so it refuses
-/// both.
-pub fn exception_table(pe: &PeFile) -> Result<Option<(u32, u32)>, LoadError> {
+/// Returns `Refused` if the directory's size is not a multiple of 12, if the table's RVA is not a multiple of 4,
+/// or if the entries are not sorted by begin address or two of them overlap. Returns `OutOfBounds("exception
+/// table")` if the table, an entry's code range or an entry's unwind info does not lie inside `image`, if an
+/// entry's begin is not below its end, or if an unwind info's RVA is not a multiple of 4. Windows binary-searches
+/// the table, so it refuses both kinds of disorder.
+pub fn exception_table(pe: &PeFile, image: &[u8]) -> Result<Option<(u32, u32)>, LoadError> {
     let Some(directory) = pe.data_directories.get(EXCEPTION_DIRECTORY).copied() else {
         return Ok(None);
     };
-    // `retax_pe` leaves `exceptions` empty when the directory is absent or lists no entries.
-    if directory.rva == 0 || directory.size == 0 || pe.exceptions.is_empty() {
+    // A directory with neither an RVA nor a size is absent.
+    if directory.rva == 0 && directory.size == 0 {
+        return Ok(None);
+    }
+    if !directory.size.is_multiple_of(RUNTIME_FUNCTION_LEN) {
+        return Err(LoadError::Refused(
+            "the exception table size is not a multiple of 12".to_string(),
+        ));
+    }
+    let count = directory.size / RUNTIME_FUNCTION_LEN;
+    if count == 0 {
         return Ok(None);
     }
     if !directory.rva.is_multiple_of(4) {
@@ -186,36 +212,73 @@ pub fn exception_table(pe: &PeFile) -> Result<Option<(u32, u32)>, LoadError> {
         ));
     }
     let outside = || LoadError::OutOfBounds("exception table");
-    let size = u64::from(pe.size_of_image);
-    let count = u32::try_from(pe.exceptions.len()).map_err(|_| outside())?;
-    let table_len = RUNTIME_FUNCTION_LEN
-        .checked_mul(u64::from(count))
-        .ok_or_else(outside)?;
-    let table_end = u64::from(directory.rva)
-        .checked_add(table_len)
-        .ok_or_else(outside)?;
-    if table_end > size {
-        return Err(outside());
-    }
-    let mut previous: Option<&RuntimeFunction> = None;
-    for function in &pe.exceptions {
-        let unwind_end = u64::from(function.unwind_info_rva)
-            .checked_add(UNWIND_INFO_HEADER_LEN)
-            .ok_or_else(outside)?;
-        if function.begin_rva >= function.end_rva
-            || u64::from(function.end_rva) > size
-            || unwind_end > size
-        {
+    let table =
+        bytes_at(image, u64::from(directory.rva), u64::from(directory.size)).ok_or_else(outside)?;
+    let size = u64::try_from(image.len()).unwrap_or(u64::MAX);
+    let entry_len = usize::try_from(RUNTIME_FUNCTION_LEN).map_err(|_| outside())?;
+    let mut previous_end: Option<u32> = None;
+    for bytes in table.chunks_exact(entry_len) {
+        let function = runtime_function(bytes).ok_or_else(outside)?;
+        if function.begin_rva >= function.end_rva || u64::from(function.end_rva) > size {
+            return Err(outside());
+        }
+        if !function.unwind_info_rva.is_multiple_of(4) {
+            return Err(outside());
+        }
+        let unwind_end = unwind_info_end(image, function.unwind_info_rva).ok_or_else(outside)?;
+        if unwind_end > size {
             return Err(outside());
         }
         // An entry that begins before the previous entry ends either overlaps it or is out of order, because
-        // each entry's begin is below its end. Windows binary-searches the table, so both are refused.
-        if previous.is_some_and(|before| function.begin_rva < before.end_rva) {
-            return Err(outside());
+        // each entry's begin is below its end.
+        if previous_end.is_some_and(|end| function.begin_rva < end) {
+            return Err(LoadError::Refused(
+                "the exception table is not sorted or its entries overlap".to_string(),
+            ));
         }
-        previous = Some(function);
+        previous_end = Some(function.end_rva);
     }
     Ok(Some((directory.rva, count)))
+}
+
+/// The `RUNTIME_FUNCTION` at the start of `bytes`: its begin RVA, its end RVA and the RVA of its unwind info.
+fn runtime_function(bytes: &[u8]) -> Option<RuntimeFunction> {
+    Some(RuntimeFunction {
+        begin_rva: le_u32(bytes, 0)?,
+        end_rva: le_u32(bytes, 4)?,
+        unwind_info_rva: le_u32(bytes, 8)?,
+    })
+}
+
+/// The little-endian `u32` at byte `at` of `bytes`, or `None` if its four bytes do not all lie inside `bytes`.
+fn le_u32(bytes: &[u8], at: usize) -> Option<u32> {
+    let raw = <[u8; 4]>::try_from(bytes.get(at..at.checked_add(4)?)?).ok()?;
+    Some(u32::from_le_bytes(raw))
+}
+
+/// The RVA just past the unwind info at `rva`: its header, the codes that the header counts, and the handler
+/// address or chained entry that its flags announce. `None` if the header does not lie inside `image`. The
+/// handler's own exception data is not included, and a chained entry is not read.
+fn unwind_info_end(image: &[u8], rva: u32) -> Option<u64> {
+    let header = bytes_at(image, u64::from(rva), UNWIND_INFO_HEADER_LEN)?;
+    // The version is in the low three bits of the first byte, and the flags are in the high five.
+    let flags = *header.first()? >> 3;
+    // Each code is two bytes, and the codes are padded to an even count.
+    let codes = u64::from(*header.get(2)?);
+    let code_slots = codes.checked_add(1)? & !1;
+    let mut extent = UNWIND_INFO_HEADER_LEN.checked_add(code_slots.checked_mul(2)?)?;
+    if flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER) != 0 {
+        extent = extent.checked_add(HANDLER_ADDRESS_LEN)?;
+    }
+    if flags & UNW_FLAG_CHAININFO != 0 {
+        extent = extent.checked_add(u64::from(RUNTIME_FUNCTION_LEN))?;
+    }
+    u64::from(rva).checked_add(extent)
+}
+
+/// The `len` bytes from `start`, or `None` if they do not all lie inside `image`.
+fn bytes_at(image: &[u8], start: u64, len: u64) -> Option<&[u8]> {
+    image.get(window(start, len)?)
 }
 
 /// Copies one section's raw data to its RVA. The span is `VirtualSize`, or `SizeOfRawData` when

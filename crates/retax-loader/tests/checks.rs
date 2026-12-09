@@ -39,7 +39,7 @@ fn a_supported_program_is_accepted() {
 #[test]
 fn each_refusal_gives_its_exact_message() {
     // Each case changes one thing in `pe()`, so exactly one check fails.
-    let cases: [(&str, Change); 11] = [
+    let cases: [(&str, Change); 13] = [
         ("the program is a DLL", |pe| pe.characteristics = 0x2022),
         ("the file is not an executable image", |pe| {
             pe.characteristics = 0x0020;
@@ -77,6 +77,15 @@ fn each_refusal_gives_its_exact_message() {
         ("section alignment 0x800 is below the page size", |pe| {
             pe.section_alignment = 0x800;
         }),
+        ("the program has no headers size", |pe| {
+            pe.size_of_headers = 0;
+        }),
+        (
+            "the image size is not a multiple of the section alignment",
+            |pe| {
+                pe.size_of_image = 0x3001;
+            },
+        ),
     ];
     for (message, change) in cases {
         let mut pe = pe();
@@ -173,6 +182,34 @@ fn the_entry_point_must_be_inside_the_image() {
 
     pe.entry_point_rva = 0x2FFF;
     assert_eq!(entry_rva(&pe), Ok(0x2FFF));
+}
+
+#[test]
+fn the_headers_and_image_size_checks_come_after_the_section_alignment_check() {
+    // Each step repairs the first failing check, so the next message names the next check.
+    let mut pe = pe();
+    pe.section_alignment = 0x800;
+    pe.size_of_headers = 0;
+    pe.size_of_image = 0x3001;
+    assert_eq!(
+        check_supported(&pe),
+        refused("section alignment 0x800 is below the page size")
+    );
+
+    pe.section_alignment = 0x1000;
+    assert_eq!(
+        check_supported(&pe),
+        refused("the program has no headers size")
+    );
+
+    pe.size_of_headers = 0x200;
+    assert_eq!(
+        check_supported(&pe),
+        refused("the image size is not a multiple of the section alignment")
+    );
+
+    pe.size_of_image = 0x3000;
+    assert_eq!(check_supported(&pe), Ok(()));
 }
 
 #[test]

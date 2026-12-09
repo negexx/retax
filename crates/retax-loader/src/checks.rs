@@ -49,6 +49,8 @@ const PAGE_SIZE: u32 = 0x1000;
 /// 6. Every fixup is a DIR64 fixup.
 /// 7. The image size is not zero and not over `MAX_IMAGE_SIZE`.
 /// 8. The section alignment is at least 0x1000.
+/// 9. `SizeOfHeaders` is not zero.
+/// 10. `SizeOfImage` is a multiple of the section alignment.
 ///
 /// The machine type and the PE format (PE32+) are already enforced by `retax_pe::parse`, so they are
 /// not checked here.
@@ -58,7 +60,8 @@ const PAGE_SIZE: u32 = 0x1000;
 /// Returns `Refused` with the reason when the program is a DLL, is not an executable image, has
 /// delay-loaded imports, has a directory with an address or a size but not both, has no relocation
 /// information, has a relocation type other than DIR64, has an image size of zero or over
-/// `MAX_IMAGE_SIZE`, or has a section alignment below 0x1000.
+/// `MAX_IMAGE_SIZE`, has a section alignment below 0x1000, has no headers size, or has an image size
+/// that is not a multiple of the section alignment.
 pub fn check_supported(pe: &PeFile) -> Result<(), LoadError> {
     if pe.characteristics & IMAGE_FILE_DLL != 0 {
         return Err(refused("the program is a DLL"));
@@ -107,6 +110,14 @@ pub fn check_supported(pe: &PeFile) -> Result<(), LoadError> {
             "section alignment {:#x} is below the page size",
             pe.section_alignment
         )));
+    }
+    if pe.size_of_headers == 0 {
+        return Err(refused("the program has no headers size"));
+    }
+    if !pe.size_of_image.is_multiple_of(pe.section_alignment) {
+        return Err(refused(
+            "the image size is not a multiple of the section alignment",
+        ));
     }
     Ok(())
 }

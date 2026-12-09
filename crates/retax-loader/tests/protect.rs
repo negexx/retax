@@ -11,8 +11,8 @@
 
 mod common;
 
-use common::pe;
-use retax_loader::{LoadError, Protection, exception_table, protection_plan};
+use common::{file, pe};
+use retax_loader::{LoadError, Protection, exception_table, layout, protection_plan};
 use retax_pe::{DataDirectory, PeFile, RuntimeFunction, Section};
 use windows_sys::Win32::System::Memory::{
     PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_READONLY,
@@ -40,13 +40,11 @@ fn fixture_plan() -> Vec<Protection> {
     ]
 }
 
-/// `pe()` with its exception directory at `rva` and `entries` as the parsed table. The directory's size is
-/// 12 bytes for each entry, which is how the parser counts them.
-fn with_table(rva: u32, entries: Vec<RuntimeFunction>) -> PeFile {
-    let size = u32::try_from(12 * entries.len()).expect("a few entries");
+/// `pe()` with its exception directory at `rva`, `size` bytes long. Its list of parsed entries stays empty, so
+/// `exception_table` has to read the table from the image.
+fn with_directory(rva: u32, size: u32) -> PeFile {
     let mut pe = pe();
     pe.data_directories[3] = DataDirectory { rva, size };
-    pe.exceptions = entries;
     pe
 }
 
@@ -57,6 +55,57 @@ fn entry(begin: u32, end: u32, unwind: u32) -> RuntimeFunction {
         end_rva: end,
         unwind_info_rva: unwind,
     }
+}
+
+/// `rva` as an index into an image.
+fn index(rva: u32) -> usize {
+    usize::try_from(rva).expect("an RVA fits in usize")
+}
+
+/// A zeroed image of `size` bytes with each `(rva, bytes)` written at its RVA. A part that runs past the end is
+/// cut short, so a table or unwind info at the end of the image is only partly written.
+fn image_of_size(size: u32, parts: &[(u32, Vec<u8>)]) -> Vec<u8> {
+    let mut image = vec![0; index(size)];
+    for (rva, bytes) in parts {
+        for (slot, &byte) in image.iter_mut().skip(index(*rva)).zip(bytes) {
+            *slot = byte;
+        }
+    }
+    image
+}
+
+/// The bytes of a table: 12 bytes for each `(begin, end, unwind)`, each a little-endian u32.
+fn table_bytes(entries: &[(u32, u32, u32)]) -> Vec<u8> {
+    entries
+        .iter()
+        .flat_map(|&(begin, end, unwind)| [begin, end, unwind])
+        .flat_map(u32::to_le_bytes)
+        .collect()
+}
+
+/// The four-byte header of an unwind info, with `flags` (the high five bits of its first byte) and `codes` as its
+/// count of codes. Version 1 is in the low three bits. The codes themselves are left as zeros, which the check does
+/// not read.
+fn unwind_header(flags: u8, codes: u8) -> Vec<u8> {
+    vec![0x01 | (flags << 3), 0, codes, 0]
+}
+
+/// `pe()` with its exception directory at `rva` for `entries`, and the image that holds the table. Each entry's
+/// unwind info is a plain header at its RVA.
+fn table(rva: u32, entries: &[(u32, u32, u32)]) -> (PeFile, Vec<u8>) {
+    let size = u32::try_from(12 * entries.len()).expect("a few entries");
+    let mut parts = vec![(rva, table_bytes(entries))];
+    parts.extend(
+        entries
+            .iter()
+            .map(|&(_, _, unwind)| (unwind, unwind_header(0, 0))),
+    );
+    (with_directory(rva, size), image_of_size(0x3000, &parts))
+}
+
+/// The refusal for entries that are out of order or overlap.
+fn not_sorted() -> LoadError {
+    LoadError::Refused("the exception table is not sorted or its entries overlap".to_string())
 }
 
 #[test]
@@ -207,40 +256,56 @@ fn a_small_image_gets_a_read_only_range_no_larger_than_itself() {
 
 #[test]
 fn a_program_without_entries_has_no_exception_table() {
-    // No directory at all: the parser leaves `exceptions` empty.
+    let zeroed = image_of_size(0x3000, &[]);
+
+    // No directory at all.
     let absent = PeFile {
         data_directories: Vec::new(),
         ..pe()
     };
-    assert_eq!(exception_table(&absent), Ok(None));
+    assert_eq!(exception_table(&absent, &zeroed), Ok(None));
 
-    // An empty directory.
-    assert_eq!(exception_table(&with_table(0x2100, Vec::new())), Ok(None));
+    // A directory with neither an RVA nor a size is absent too.
+    assert_eq!(exception_table(&with_directory(0, 0), &zeroed), Ok(None));
 
-    // A directory of only the terminator word: the parser reads no entries from it.
-    let mut terminator_only = pe();
-    terminator_only.data_directories[3] = DataDirectory {
-        rva: 0x2100,
-        size: 4,
-    };
-    assert_eq!(exception_table(&terminator_only), Ok(None));
+    // A directory with an RVA and no size lists no entries.
+    assert_eq!(
+        exception_table(&with_directory(0x2100, 0), &zeroed),
+        Ok(None)
+    );
+}
+
+#[test]
+fn a_size_that_is_not_a_multiple_of_12_is_refused() {
+    // The image holds the four-byte terminator that .NET ReadyToRun images end with. A size of 12n + 4 counts that
+    // word, and the loader refuses such a size as well.
+    let image = image_of_size(0x3000, &[(0x2100, u32::MAX.to_le_bytes().to_vec())]);
+    for size in [4, 16, 23] {
+        assert_eq!(
+            exception_table(&with_directory(0x2100, size), &image),
+            Err(LoadError::Refused(
+                "the exception table size is not a multiple of 12".to_string()
+            )),
+            "size {size}"
+        );
+    }
 }
 
 #[test]
 fn a_sorted_table_of_disjoint_entries_is_accepted() {
     // The second entry begins where the first one ends. That touches, and does not overlap.
-    let pe = with_table(
+    let (pe, image) = table(
         0x2100,
-        vec![entry(0x1000, 0x1100, 0x2200), entry(0x1100, 0x1200, 0x2210)],
+        &[(0x1000, 0x1100, 0x2200), (0x1100, 0x1200, 0x2210)],
     );
-    assert_eq!(exception_table(&pe), Ok(Some((0x2100, 2))));
+    assert_eq!(exception_table(&pe, &image), Ok(Some((0x2100, 2))));
 }
 
 #[test]
 fn an_unaligned_exception_table_is_refused() {
-    let pe = with_table(0x2102, vec![entry(0x1000, 0x1100, 0x2200)]);
+    let (pe, image) = table(0x2102, &[(0x1000, 0x1100, 0x2200)]);
     assert_eq!(
-        exception_table(&pe),
+        exception_table(&pe, &image),
         Err(LoadError::Refused(
             "the exception table is not aligned".to_string()
         ))
@@ -250,21 +315,21 @@ fn an_unaligned_exception_table_is_refused() {
 #[test]
 fn an_exception_table_that_runs_past_the_image_is_refused() {
     // Two entries of 12 bytes from 0x2FF0 end at 0x3008.
-    let pe = with_table(
+    let (pe, image) = table(
         0x2FF0,
-        vec![entry(0x1000, 0x1100, 0x2200), entry(0x1100, 0x1200, 0x2210)],
+        &[(0x1000, 0x1100, 0x2200), (0x1100, 0x1200, 0x2210)],
     );
     assert_eq!(
-        exception_table(&pe),
+        exception_table(&pe, &image),
         Err(LoadError::OutOfBounds("exception table"))
     );
 }
 
 #[test]
 fn an_entry_that_ends_past_the_image_is_refused() {
-    let pe = with_table(0x2100, vec![entry(0x1000, 0x3001, 0x2200)]);
+    let (pe, image) = table(0x2100, &[(0x1000, 0x3001, 0x2200)]);
     assert_eq!(
-        exception_table(&pe),
+        exception_table(&pe, &image),
         Err(LoadError::OutOfBounds("exception table"))
     );
 }
@@ -272,9 +337,9 @@ fn an_entry_that_ends_past_the_image_is_refused() {
 #[test]
 fn an_entry_whose_code_range_is_empty_or_reversed_is_refused() {
     for (begin, end) in [(0x1100, 0x1100), (0x1200, 0x1100)] {
-        let pe = with_table(0x2100, vec![entry(begin, end, 0x2200)]);
+        let (pe, image) = table(0x2100, &[(begin, end, 0x2200)]);
         assert_eq!(
-            exception_table(&pe),
+            exception_table(&pe, &image),
             Err(LoadError::OutOfBounds("exception table")),
             "code range {begin:#x}..{end:#x}"
         );
@@ -284,38 +349,139 @@ fn an_entry_whose_code_range_is_empty_or_reversed_is_refused() {
 #[test]
 fn unwind_info_that_runs_past_the_image_is_refused() {
     // The unwind info's four-byte header would end at 0x3002.
-    let pe = with_table(0x2100, vec![entry(0x1000, 0x1100, 0x2FFE)]);
+    let (pe, image) = table(0x2100, &[(0x1000, 0x1100, 0x2FFE)]);
     assert_eq!(
-        exception_table(&pe),
+        exception_table(&pe, &image),
         Err(LoadError::OutOfBounds("exception table"))
     );
 }
 
 #[test]
+fn an_unwind_info_rva_that_is_not_a_multiple_of_4_is_refused() {
+    for unwind in [0x2201, 0x2202, 0x2203] {
+        let (pe, image) = table(0x2100, &[(0x1000, 0x1100, unwind)]);
+        assert_eq!(
+            exception_table(&pe, &image),
+            Err(LoadError::OutOfBounds("exception table")),
+            "unwind info at {unwind:#x}"
+        );
+    }
+}
+
+#[test]
 fn an_unsorted_exception_table_is_refused() {
     // The second entry lies wholly before the first, so the entries are out of order. They do not overlap.
-    let pe = with_table(
+    let (pe, image) = table(
         0x2100,
-        vec![entry(0x1100, 0x1200, 0x2200), entry(0x1000, 0x1100, 0x2210)],
+        &[(0x1100, 0x1200, 0x2200), (0x1000, 0x1100, 0x2210)],
     );
-    assert_eq!(
-        exception_table(&pe),
-        Err(LoadError::OutOfBounds("exception table"))
-    );
+    assert_eq!(exception_table(&pe, &image), Err(not_sorted()));
 }
 
 #[test]
 fn an_overlapping_exception_table_is_refused() {
     // In the first table the second entry begins inside the first. In the second, both begin at 0x1000.
     let tables = [
-        vec![entry(0x1000, 0x1200, 0x2200), entry(0x1100, 0x1300, 0x2210)],
-        vec![entry(0x1000, 0x1100, 0x2200), entry(0x1000, 0x1200, 0x2210)],
+        vec![(0x1000, 0x1200, 0x2200), (0x1100, 0x1300, 0x2210)],
+        vec![(0x1000, 0x1100, 0x2200), (0x1000, 0x1200, 0x2210)],
     ];
     for entries in tables {
-        let pe = with_table(0x2100, entries);
-        assert_eq!(
-            exception_table(&pe),
+        let (pe, image) = table(0x2100, &entries);
+        assert_eq!(exception_table(&pe, &image), Err(not_sorted()));
+    }
+}
+
+#[test]
+fn a_table_that_only_the_file_holds_is_refused() {
+    // The parser maps RVA 0x1100 to file offset 0x300, inside the raw data of `.text`, so this entry is valid in
+    // the file. `layout` copies only the 0x100 bytes of `.text`'s VirtualSize, so the image is zero at 0x1100.
+    // Windows reads the image, so the table is refused.
+    let entry_bytes = table_bytes(&[(0x1000, 0x1100, 0x2200)]);
+    let mut file_bytes = file();
+    file_bytes[0x300..0x30C].copy_from_slice(&entry_bytes);
+    let pe = PeFile {
+        exceptions: vec![entry(0x1000, 0x1100, 0x2200)],
+        ..with_directory(0x1100, 12)
+    };
+    let mut image = image_of_size(0x3000, &[]);
+    layout(&pe, &file_bytes, &mut image).expect("the fixture lays out");
+    assert_eq!(
+        exception_table(&pe, &image),
+        Err(LoadError::OutOfBounds("exception table"))
+    );
+
+    // The same bytes in the image, with a plain unwind info, are accepted: the image is what counts.
+    let image = image_of_size(
+        0x3000,
+        &[(0x1100, entry_bytes), (0x2200, unwind_header(0, 0))],
+    );
+    assert_eq!(exception_table(&pe, &image), Ok(Some((0x1100, 1))));
+}
+
+#[test]
+fn unwind_codes_are_counted_and_must_fit_in_the_image() {
+    // Byte 2 of the header counts the codes. 255 codes take 256 two-byte slots, so the unwind info is 4 + 512 bytes
+    // long. At 0x2A00 it ends at 0x2C04, inside the image. At 0x2F80 it would end at 0x3184.
+    let pe = with_directory(0x2100, 12);
+    let fits = image_of_size(
+        0x3000,
+        &[
+            (0x2100, table_bytes(&[(0x1000, 0x1100, 0x2A00)])),
+            (0x2A00, unwind_header(0, 255)),
+        ],
+    );
+    assert_eq!(exception_table(&pe, &fits), Ok(Some((0x2100, 1))));
+
+    let overruns = image_of_size(
+        0x3000,
+        &[
+            (0x2100, table_bytes(&[(0x1000, 0x1100, 0x2F80)])),
+            (0x2F80, unwind_header(0, 255)),
+        ],
+    );
+    assert_eq!(
+        exception_table(&pe, &overruns),
+        Err(LoadError::OutOfBounds("exception table"))
+    );
+}
+
+#[test]
+fn a_handler_or_chained_entry_adds_its_bytes_to_the_extent() {
+    // Flag 0x1 or 0x2 puts a four-byte handler address after the codes, and flag 0x4 puts a 12-byte chained entry
+    // there. The codes are padded to an even count, and every extent is a multiple of four, so a one-byte overrun
+    // needs an image one byte shorter than 0x3000 or 0x2FFE.
+    // Each case is (image size, unwind RVA, flags, codes, accepted).
+    let cases = [
+        (0x3000, 0x2FF8, 0x1, 0, true),  // 4 + 4 bytes end exactly at 0x3000
+        (0x2FFF, 0x2FF8, 0x1, 0, false), // the same extent ends one byte past 0x2FFF
+        (0x2FFF, 0x2FF8, 0x0, 0, true),  // without the handler, 4 bytes end at 0x2FFC
+        (0x2FFF, 0x2FF8, 0x2, 0, false), // a termination handler adds the same four bytes
+        (0x3000, 0x2FF0, 0x4, 0, true),  // 4 + 12 bytes end exactly at 0x3000
+        (0x2FFF, 0x2FF0, 0x4, 0, false), // the same extent ends one byte past 0x2FFF
+        (0x2FFE, 0x2FF8, 0x0, 0, true),  // no codes: 4 bytes end at 0x2FFC
+        (0x2FFE, 0x2FF8, 0x0, 1, false), // one code takes two slots: 4 + 4 bytes end at 0x3000, past 0x2FFE
+    ];
+    for (size, unwind, flags, codes, accepted) in cases {
+        let pe = PeFile {
+            size_of_image: size,
+            ..with_directory(0x2100, 12)
+        };
+        let image = image_of_size(
+            size,
+            &[
+                (0x2100, table_bytes(&[(0x1000, 0x1100, unwind)])),
+                (unwind, unwind_header(flags, codes)),
+            ],
+        );
+        let expected = if accepted {
+            Ok(Some((0x2100, 1)))
+        } else {
             Err(LoadError::OutOfBounds("exception table"))
+        };
+        assert_eq!(
+            exception_table(&pe, &image),
+            expected,
+            "image of {size:#x} bytes, unwind info at {unwind:#x} with flags {flags:#x} and {codes} codes"
         );
     }
 }

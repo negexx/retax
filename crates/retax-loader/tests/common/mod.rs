@@ -6,7 +6,8 @@ use retax_pe::{DataDirectory, PeFile, Relocation, RelocationBlock, Section};
 
 /// A small, valid x64 executable. It has `.text` at RVA 0x1000 and `.data` at RVA 0x2000, and one
 /// data directory: the base relocation table at RVA 0x2800. Its imports and exceptions are empty, and
-/// its one relocation block holds a single DIR64 fixup on the page at RVA 0x1000.
+/// its one relocation block holds a single DIR64 fixup on the page at RVA 0x1000. `.text` has a virtual
+/// size of 0x100 but 0x200 bytes of raw data, so `layout` copies only its first 0x100 bytes.
 pub fn pe() -> PeFile {
     let data_directories = (0..16)
         .map(|index| {
