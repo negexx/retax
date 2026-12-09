@@ -11,8 +11,18 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-use std::sync::OnceLock;
+use std::process::Output;
+
+// The loader's tests build the test titles with the same file.
+#[path = "../../../retax-loader/tests/common/titles.rs"]
+pub mod titles;
+
+// The loader's tests build hand-made DLLs with these two files. `library` reaches `program` as `super::program`, so they
+// stay siblings here, as they are in the loader's tests.
+#[path = "../../../retax-loader/tests/common/library.rs"]
+pub mod library;
+#[path = "../../../retax-loader/tests/common/program.rs"]
+pub mod program;
 
 /// A new, empty folder for one test, under `suite` in the target temp directory. Leftovers from an earlier run are
 /// removed first.
@@ -33,39 +43,9 @@ pub fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
-/// The test program, built once per test run. Returns the path of its `basic.exe`.
-pub fn test_program() -> &'static Path {
-    // The target is named, so a CARGO_BUILD_TARGET or a build target in a config file does not
-    // move the output.
-    const TARGET: &str = "x86_64-pc-windows-msvc";
-    static PROGRAM: OnceLock<PathBuf> = OnceLock::new();
-    PROGRAM
-        .get_or_init(|| {
-            let manifest =
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-titles/basic/Cargo.toml");
-            let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("test-title-build");
-            let output = Command::new(env!("CARGO"))
-                .args([
-                    "build",
-                    "--release",
-                    "--locked",
-                    "--target",
-                    TARGET,
-                    "--manifest-path",
-                ])
-                .arg(&manifest)
-                .arg("--target-dir")
-                .arg(&target)
-                .output()
-                .expect("run cargo to build the test program");
-            assert!(
-                output.status.success(),
-                "building the test program failed: {}",
-                stderr(&output)
-            );
-            target.join(TARGET).join("release").join("basic.exe")
-        })
-        .as_path()
+/// The test program, built once per test run with its DLLs. Returns the path of its `basic.exe`.
+pub fn test_program() -> PathBuf {
+    titles::built().join("basic.exe")
 }
 
 /// The bytes of every file under `folder`, keyed by its path relative to `folder`, with `/`.

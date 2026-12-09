@@ -15,16 +15,22 @@ mod common;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use common::library::{EntrySpec, ExportSpec, ImportSpec, LibrarySpec, TlsSpec, library, offsets};
 use common::program::{program, program_with_thread_routine, put, put_directory, runtime_function};
-use retax_loader::{LoadError, Loaded, StandIn, Symbol, load};
+use retax_loader::{LoadError, Loaded, StandIn, Symbol, load, load_with_libraries};
 
 /// What the stand-in `Answer` returns. The program's entry point returns this, through the import.
 const ANSWER: u32 = 0x1234_5678;
 
+/// How many times a stand-in has been called. Every load in this file is refused, so nothing runs and it stays 0.
+static STAND_IN_CALLS: AtomicU32 = AtomicU32::new(0);
+
 /// The stand-in for `standin.dll` `Answer`.
 extern "system" fn answer() -> u32 {
+    STAND_IN_CALLS.fetch_add(1, Ordering::SeqCst);
     ANSWER
 }
 
@@ -154,6 +160,30 @@ fn an_exception_table_in_read_only_memory_passes_the_check() {
 }
 
 #[test]
+fn an_unwind_info_in_execute_only_memory_is_refused() {
+    let _serial = serial();
+    // `.text` is executable and not readable, which gives PAGE_EXECUTE. The table at RVA 0x2094 is in read-only memory, so
+    // it passes its own check, and its one entry's unwind info is at RVA 0x1018, in `.text`.
+    let mut bytes = program();
+    put(&mut bytes, 0x16C, &0x2000_0020u32.to_le_bytes());
+    put_directory(&mut bytes, 3, 0x2094, 12);
+    put(&mut bytes, 0x494, &runtime_function(0x1000, 0x1010, 0x1018));
+    for attempt in ["first", "second"] {
+        assert_eq!(
+            load_bytes(&bytes, &[answer_stand_in()])
+                .expect_err("an unwind info in execute-only memory is refused"),
+            refused("an unwind info is in memory that cannot be read"),
+            "the {attempt} load"
+        );
+    }
+    assert_eq!(
+        STAND_IN_CALLS.load(Ordering::SeqCst),
+        0,
+        "nothing ran, so no stand-in was called"
+    );
+}
+
+#[test]
 fn an_entry_point_outside_executable_memory_is_refused() {
     let _serial = serial();
     // RVA 0x2000 is in `.rdata`, which is read-only, so the entry point is not code.
@@ -264,4 +294,450 @@ fn a_helper_dll_is_unloaded_when_a_later_step_refuses_the_load() {
         fs::remove_file(helper)
             .expect("the refused load unloaded the helper DLL, so it can be deleted");
     }
+}
+
+// The tests below load programs with DLLs beside them. Each is refused, and each is loaded twice, so the second load shows
+// that the first gave the process back.
+
+/// The stand-in for `standin.dll` `F`, which the programs below import first. Their other imports are `F` of a DLL.
+fn f_stand_in() -> StandIn {
+    StandIn {
+        library: "standin.dll",
+        symbol: Symbol::Name("F"),
+        address: answer as *const () as usize,
+    }
+}
+
+/// A DLL that exports `F` and imports `F` from each of `imports`, with no entry point.
+fn spec_importing(imports: &[&str]) -> LibrarySpec {
+    LibrarySpec {
+        exports: vec![ExportSpec::Returns {
+            name: Some("F".to_string()),
+            ordinal: 1,
+            value: 1,
+        }],
+        imports: imports
+            .iter()
+            .map(|name| ((*name).to_string(), vec![ImportSpec::Name("F".to_string())]))
+            .collect(),
+        entry: EntrySpec::None,
+        tls: None,
+        exceptions: false,
+    }
+}
+
+/// The program that imports `F` from each of `imports`, the first of which must be `standin.dll`: the same file as the DLL,
+/// with the DLL flag cleared, and an entry point that jumps to the first import.
+fn program_importing(imports: &[&str]) -> Vec<u8> {
+    let spec = LibrarySpec {
+        entry: EntrySpec::JumpsToImport(0),
+        ..spec_importing(imports)
+    };
+    let mut bytes = library(&spec);
+    put(
+        &mut bytes,
+        offsets(&spec).characteristics,
+        &0x0022u16.to_le_bytes(),
+    );
+    bytes
+}
+
+/// A DLL with per-thread data, one thread routine and an exception table, which all pass the loader's checks.
+fn full_spec() -> LibrarySpec {
+    LibrarySpec {
+        tls: Some(TlsSpec {
+            template: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            callbacks: vec![EntrySpec::ReturnsZero],
+        }),
+        exceptions: true,
+        ..spec_importing(&[])
+    }
+}
+
+/// The DLL of `full_spec` after `patch` has changed its bytes. `patch` gets the bytes, the offsets of the fields that tests
+/// patch, the DLL's preferred base and its `SizeOfImage`.
+fn patched_full(
+    patch: impl FnOnce(&mut [u8], &common::library::LibraryOffsets, u64, u32),
+) -> Vec<u8> {
+    let spec = full_spec();
+    let mut bytes = library(&spec);
+    let parsed = retax_pe::parse(&bytes).expect("the DLL parses");
+    patch(
+        &mut bytes,
+        &offsets(&spec),
+        parsed.image_base,
+        parsed.size_of_image,
+    );
+    bytes
+}
+
+/// The virtual address that is `past` bytes beyond the end of an image at `base` of `size` bytes.
+fn beyond(base: u64, size: u32, past: u64) -> u64 {
+    base + u64::from(size) + past
+}
+
+/// The error for a problem in the DLL `name`.
+fn in_module(name: &str, error: LoadError) -> LoadError {
+    LoadError::InModule {
+        module: name.to_string(),
+        error: Box::new(error),
+    }
+}
+
+/// Loads `program` with the DLLs `files`, found by name ignoring case.
+fn load_files(
+    program: &[u8],
+    files: &[(&str, Vec<u8>)],
+    folder: &Path,
+) -> Result<Loaded, LoadError> {
+    load_with_libraries(
+        program,
+        &[f_stand_in()],
+        &mut |name| {
+            Ok(files
+                .iter()
+                .find(|(file, _)| file.eq_ignore_ascii_case(name))
+                .map(|(_, bytes)| bytes.clone()))
+        },
+        folder,
+    )
+}
+
+/// Loads twice, and expects `expected` both times: the second refusal is not "already loaded", so the first load gave the
+/// process back. Then checks that no stand-in was called, so the program did not run. The counter is the program's stand-in,
+/// so it does not show whether code of a DLL ran.
+fn assert_refused(program: &[u8], files: &[(&str, Vec<u8>)], folder: &Path, expected: &LoadError) {
+    for attempt in ["first", "second"] {
+        let error = load_files(program, files, folder).expect_err("the load is refused");
+        assert_eq!(&error, expected, "the {attempt} load");
+    }
+    assert_eq!(
+        STAND_IN_CALLS.load(Ordering::SeqCst),
+        0,
+        "the program did not run, so no stand-in was called"
+    );
+}
+
+/// `assert_refused` for a program that imports `standin.dll` and the DLL `a.dll`, with `a.dll` being `dll`.
+fn assert_dll_refused(dll: Vec<u8>, expected: &LoadError) {
+    let folder = fresh_folder("dll-refused");
+    let _cleanup = RemoveFolder(folder.clone());
+    assert_refused(
+        &program_importing(&["standin.dll", "a.dll"]),
+        &[("a.dll", dll)],
+        &folder,
+        expected,
+    );
+}
+
+#[test]
+fn a_dll_entry_point_outside_executable_memory_is_refused_with_its_name() {
+    let _serial = serial();
+    // RVA 0x100 is in the headers, which are read-only.
+    let spec = LibrarySpec {
+        entry: EntrySpec::ReturnsZero,
+        ..spec_importing(&[])
+    };
+    let mut dll = library(&spec);
+    put(
+        &mut dll,
+        offsets(&spec).entry_point,
+        &0x100u32.to_le_bytes(),
+    );
+    assert_dll_refused(
+        dll,
+        &in_module(
+            "a.dll",
+            refused("the entry point at 0x100 is not in executable memory"),
+        ),
+    );
+}
+
+#[test]
+fn a_dll_entry_point_past_its_image_is_refused_with_its_name() {
+    let _serial = serial();
+    let spec = LibrarySpec {
+        entry: EntrySpec::ReturnsZero,
+        ..spec_importing(&[])
+    };
+    let mut dll = library(&spec);
+    let size = retax_pe::parse(&dll).expect("the DLL parses").size_of_image;
+    put(
+        &mut dll,
+        offsets(&spec).entry_point,
+        &(size + 0x1000).to_le_bytes(),
+    );
+    assert_dll_refused(
+        dll,
+        &in_module("a.dll", LoadError::OutOfBounds("entry point")),
+    );
+}
+
+#[test]
+fn a_dll_thread_routine_outside_its_image_is_refused_with_its_name() {
+    let _serial = serial();
+    let dll = patched_full(|bytes, offsets, base, size| {
+        let at = offsets
+            .tls
+            .and_then(|tls| tls.first_callback)
+            .expect("the DLL has a thread routine");
+        put(bytes, at, &beyond(base, size, 0x1000).to_le_bytes());
+    });
+    assert_dll_refused(
+        dll,
+        &in_module("a.dll", LoadError::OutOfBounds("thread routine")),
+    );
+}
+
+#[test]
+fn a_dll_thread_routine_in_the_headers_is_refused_with_its_name() {
+    let _serial = serial();
+    let dll = patched_full(|bytes, offsets, base, _size| {
+        let at = offsets
+            .tls
+            .and_then(|tls| tls.first_callback)
+            .expect("the DLL has a thread routine");
+        put(bytes, at, &(base + 0x100).to_le_bytes());
+    });
+    assert_dll_refused(
+        dll,
+        &in_module(
+            "a.dll",
+            refused("the thread routine at 0x100 is not in executable memory"),
+        ),
+    );
+}
+
+#[test]
+fn a_dll_per_thread_index_outside_its_image_is_refused_with_its_name() {
+    let _serial = serial();
+    let dll = patched_full(|bytes, offsets, base, size| {
+        let at = offsets.tls.expect("the DLL has per-thread data").index;
+        put(bytes, at, &beyond(base, size, 0x1000).to_le_bytes());
+    });
+    assert_dll_refused(
+        dll,
+        &in_module("a.dll", LoadError::OutOfBounds("per-thread index")),
+    );
+}
+
+#[test]
+fn a_dll_per_thread_template_outside_its_image_is_refused_with_its_name() {
+    let _serial = serial();
+    let dll = patched_full(|bytes, offsets, base, size| {
+        let at = offsets.tls.expect("the DLL has per-thread data").end;
+        put(bytes, at, &beyond(base, size, 0x1000).to_le_bytes());
+    });
+    assert_dll_refused(
+        dll,
+        &in_module("a.dll", LoadError::OutOfBounds("per-thread data")),
+    );
+}
+
+#[test]
+fn a_dll_exception_table_outside_its_image_is_refused_with_its_name() {
+    let _serial = serial();
+    let dll = patched_full(|bytes, offsets, _base, size| {
+        let at = offsets
+            .exception
+            .expect("the DLL has an exception table")
+            .end;
+        put(bytes, at, &(size + 0x1000).to_le_bytes());
+    });
+    assert_dll_refused(
+        dll,
+        &in_module("a.dll", LoadError::OutOfBounds("exception table")),
+    );
+}
+
+#[test]
+fn a_dll_unwind_info_in_memory_that_cannot_be_read_is_refused_with_its_name() {
+    let _serial = serial();
+    // The image is a page larger than its sections need, and the unwind info is in that page. No section covers the page,
+    // so the loader treats it as unreadable.
+    let dll = patched_full(|bytes, offsets, _base, size| {
+        put(bytes, offsets.size_of_image, &(size + 0x1000).to_le_bytes());
+        let at = offsets
+            .exception
+            .expect("the DLL has an exception table")
+            .unwind_info;
+        put(bytes, at, &size.to_le_bytes());
+    });
+    assert_dll_refused(
+        dll,
+        &in_module(
+            "a.dll",
+            refused("an unwind info is in memory that cannot be read"),
+        ),
+    );
+}
+
+#[test]
+fn a_dll_helper_is_unloaded_when_a_later_dll_is_refused() {
+    let _serial = serial();
+    // `a.dll` is good and has per-thread data, so its helper DLL is written and loaded. `b.dll` starts after it and has an
+    // exception table outside its image, which is refused once every DLL has been laid out.
+    let bad = patched_full(|bytes, offsets, _base, size| {
+        let at = offsets
+            .exception
+            .expect("the DLL has an exception table")
+            .end;
+        put(bytes, at, &(size + 0x1000).to_le_bytes());
+    });
+    let files = [("a.dll", library(&full_spec())), ("b.dll", bad)];
+    let folder = fresh_folder("helper-unloaded");
+    let _cleanup = RemoveFolder(folder.clone());
+    assert_refused(
+        &program_importing(&["standin.dll", "a.dll", "b.dll"]),
+        &files,
+        &folder,
+        &in_module("b.dll", LoadError::OutOfBounds("exception table")),
+    );
+    // Each of the two loads wrote and loaded a helper DLL for `a.dll` and one for `b.dll`. Windows cannot delete a DLL that is mapped, so each
+    // file can be deleted only if the refused load unloaded its helper.
+    let helpers: Vec<PathBuf> = fs::read_dir(&folder)
+        .expect("the test folder can be listed")
+        .map(|entry| entry.expect("the folder entry can be read").path())
+        .collect();
+    assert_eq!(helpers.len(), 4, "two helper DLLs for each load");
+    for helper in &helpers {
+        fs::remove_file(helper)
+            .expect("the refused load unloaded the helper DLL, so it can be deleted");
+    }
+}
+
+#[test]
+fn two_dlls_that_fail_to_load_are_listed_together() {
+    let _serial = serial();
+    // `a.dll` is not a DLL, and `b.dll` has a relocation of type 3.
+    let spec = spec_importing(&[]);
+    let mut not_a_dll = library(&spec);
+    put(
+        &mut not_a_dll,
+        offsets(&spec).characteristics,
+        &0x0022u16.to_le_bytes(),
+    );
+    let mut bad_relocation = library(&spec);
+    let at = offsets(&spec).relocation_entry;
+    let entry = u16::from_le_bytes([bad_relocation[at], bad_relocation[at + 1]]);
+    put(
+        &mut bad_relocation,
+        at,
+        &((3 << 12) | (entry & 0x0FFF)).to_le_bytes(),
+    );
+    let folder = fresh_folder("two-broken");
+    let _cleanup = RemoveFolder(folder.clone());
+    assert_refused(
+        &program_importing(&["standin.dll", "a.dll", "b.dll"]),
+        &[("a.dll", not_a_dll), ("b.dll", bad_relocation)],
+        &folder,
+        &LoadError::Several(vec![
+            in_module("a.dll", refused("the file is not a DLL")),
+            in_module("b.dll", refused("unsupported relocation type 3")),
+        ]),
+    );
+}
+
+#[test]
+fn two_dlls_with_problems_in_their_images_are_listed_together_in_start_order() {
+    let _serial = serial();
+    // Both pass every check that needs only the headers. Their images are laid out first, and then each is refused.
+    let routine = patched_full(|bytes, offsets, base, size| {
+        let at = offsets
+            .tls
+            .and_then(|tls| tls.first_callback)
+            .expect("the DLL has a thread routine");
+        put(bytes, at, &beyond(base, size, 0x1000).to_le_bytes());
+    });
+    let table = patched_full(|bytes, offsets, _base, size| {
+        let at = offsets
+            .exception
+            .expect("the DLL has an exception table")
+            .end;
+        put(bytes, at, &(size + 0x1000).to_le_bytes());
+    });
+    let folder = fresh_folder("two-in-image");
+    let _cleanup = RemoveFolder(folder.clone());
+    assert_refused(
+        &program_importing(&["standin.dll", "a.dll", "b.dll"]),
+        &[("a.dll", routine), ("b.dll", table)],
+        &folder,
+        &LoadError::Several(vec![
+            in_module("a.dll", LoadError::OutOfBounds("thread routine")),
+            in_module("b.dll", LoadError::OutOfBounds("exception table")),
+        ]),
+    );
+}
+
+#[test]
+fn problems_are_listed_finding_first_then_checks_then_missing_imports_in_start_order() {
+    let _serial = serial();
+    // `a.dll` is not a DLL (found while looking), `c.dll` has an entry point outside executable memory (checked), `b.dll`
+    // imports a function that nothing has, and so does the program, which comes last.
+    let spec = spec_importing(&[]);
+    let mut not_a_dll = library(&spec);
+    put(
+        &mut not_a_dll,
+        offsets(&spec).characteristics,
+        &0x0022u16.to_le_bytes(),
+    );
+    let with_entry = LibrarySpec {
+        entry: EntrySpec::ReturnsZero,
+        ..spec_importing(&[])
+    };
+    let mut bad_entry = library(&with_entry);
+    put(
+        &mut bad_entry,
+        offsets(&with_entry).entry_point,
+        &0x100u32.to_le_bytes(),
+    );
+    let folder = fresh_folder("problem-order");
+    let _cleanup = RemoveFolder(folder.clone());
+    assert_refused(
+        &program_importing(&["standin.dll", "a.dll", "b.dll", "c.dll", "nowhere.dll"]),
+        &[
+            ("a.dll", not_a_dll),
+            ("b.dll", library(&spec_importing(&["gone.dll"]))),
+            ("c.dll", bad_entry),
+        ],
+        &folder,
+        &LoadError::Several(vec![
+            in_module("a.dll", refused("the file is not a DLL")),
+            in_module(
+                "c.dll",
+                refused("the entry point at 0x100 is not in executable memory"),
+            ),
+            in_module(
+                "b.dll",
+                LoadError::MissingImports(vec!["gone.dll F".to_string()]),
+            ),
+            LoadError::MissingImports(vec!["nowhere.dll F".to_string()]),
+        ]),
+    );
+}
+
+#[test]
+fn images_that_together_are_over_4_gib_are_refused_with_that_message() {
+    let _serial = serial();
+    // Five DLLs of 1 GiB each, which is the most that one image may be. Their files are small, so only their headers say how
+    // large they are, and a load that reserved them would ask Windows for 5 GiB.
+    let spec = spec_importing(&[]);
+    let mut big = library(&spec);
+    put(
+        &mut big,
+        offsets(&spec).size_of_image,
+        &0x4000_0000u32.to_le_bytes(),
+    );
+    let names = ["d1.dll", "d2.dll", "d3.dll", "d4.dll", "d5.dll"];
+    let mut imports = vec!["standin.dll"];
+    imports.extend(names);
+    let files: Vec<(&str, Vec<u8>)> = names.iter().map(|name| (*name, big.clone())).collect();
+    let folder = fresh_folder("images-total");
+    let _cleanup = RemoveFolder(folder.clone());
+    assert_refused(
+        &program_importing(&imports),
+        &files,
+        &folder,
+        &refused("the images of the program and its DLLs together are over 4 GiB"),
+    );
 }

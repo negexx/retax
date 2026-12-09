@@ -6,7 +6,7 @@ use core::ffi::c_void;
 use core::mem::MaybeUninit;
 use core::panic::PanicInfo;
 use core::ptr::{null, null_mut, read_volatile, with_exposed_provenance, write_volatile};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 // Public documentation for the names below. The first page is cited because it names
 // the DLL, xgameruntime.dll, not because this program imports XGameRuntimeInitializeWithOptions.
@@ -26,6 +26,26 @@ unsafe extern "system" {
     fn synthetic_1() -> u32;
     #[link_ordinal(7)]
     fn synthetic_7() -> u32;
+}
+
+// The test DLLs, which sit beside the program. `upper` imports `lower` too. These are the signatures they export.
+#[link(name = "retax_test_lower", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn lower_next_sequence() -> u32;
+    fn lower_tls_address() -> usize;
+    fn lower_tls_value() -> u64;
+    fn lower_relocated() -> u32;
+    fn lower_log(out: *mut [u32; 3], max: u32) -> u32;
+}
+
+#[link(name = "retax_test_upper", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn upper_named() -> u32;
+    // `upper` exports this function with no name.
+    #[link_ordinal(2)]
+    fn upper_by_ordinal() -> u32;
+    fn upper_sequence() -> u32;
+    fn upper_call(f: extern "system" fn() -> u32) -> u32;
 }
 
 // Windows functions from kernel32.dll. Each signature is the one in Microsoft's documentation of the function.
@@ -159,6 +179,14 @@ static SECOND_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static SECOND_DETACHED: AtomicBool = AtomicBool::new(false);
 /// The address of the second thread's copy of `TLS_VALUE`.
 static SECOND_BLOCK: AtomicUsize = AtomicUsize::new(0);
+/// The number that the program's thread routine took from the lower DLL at the process start.
+static PROGRAM_SEQUENCE: AtomicU32 = AtomicU32::new(0);
+/// The lower DLL's per-thread value as the second thread found it, and the address of that thread's copy.
+static SECOND_LOWER_VALUE: AtomicU64 = AtomicU64::new(0);
+static SECOND_LOWER_ADDRESS: AtomicUsize = AtomicUsize::new(0);
+
+/// The value that the lower DLL's per-thread data starts with on every thread.
+const LOWER_TLS_VALUE: u64 = 0x7E57_DA7A_0000_0001;
 
 // The code `start` returns when every check passes.
 const PASS: u32 = 0x600D;
@@ -274,7 +302,73 @@ pub extern "system" fn start() -> u32 {
     if !walk_outer() {
         return 14;
     }
+    // Checks 15 to 22 are for the DLLs beside the program.
+    let failed = check_dlls();
+    if failed != 0 {
+        return failed;
+    }
     PASS
+}
+
+/// Checks 15 to 22, in order. Returns the number of the first one that fails, or 0. It runs on the main thread, after the
+/// second thread has ended.
+fn check_dlls() -> u32 {
+    // Check 15: the import by name reached `upper`, and `upper` reached `lower`.
+    if unsafe { upper_named() } != 0x10E6 {
+        return 15;
+    }
+    // Check 16: the import by ordinal reached `upper`'s function.
+    if unsafe { upper_by_ordinal() } != 0x0D02 {
+        return 16;
+    }
+    // Check 17: each DLL started once, before the program, and `lower` first. `lower` took the number 1 when it started,
+    // `upper` took 2, and the program's thread routine took 3.
+    if unsafe { upper_sequence() } != 2 || PROGRAM_SEQUENCE.load(Ordering::SeqCst) != 3 {
+        return 17;
+    }
+    // Check 18: the stored pointers of `lower` read right, away from its preferred base.
+    if unsafe { lower_relocated() } != 1 {
+        return 18;
+    }
+    // Check 19: the main thread's copy of the per-thread data of `lower` starts right.
+    if unsafe { lower_tls_value() } != LOWER_TLS_VALUE {
+        return 19;
+    }
+    // Check 20: so does the second thread's copy, and it is not the main thread's.
+    if SECOND_LOWER_VALUE.load(Ordering::SeqCst) != LOWER_TLS_VALUE
+        || SECOND_LOWER_ADDRESS.load(Ordering::SeqCst) == unsafe { lower_tls_address() }
+    {
+        return 20;
+    }
+    // Check 21: the start and the exit of the second thread reached the routines of the DLLs.
+    if !second_thread_in_log() {
+        return 21;
+    }
+    // Check 22: the stack walk from a function that `upper` calls goes through `upper` and back, then reaches retax.
+    if unsafe { upper_call(walk_from_upper) } != 1 {
+        return 22;
+    }
+    0
+}
+
+/// Whether the log of the DLLs holds a thread start and a thread exit of the second thread from each of their routines:
+/// the thread routine of `lower` (1), the start routine of `lower` (2) and the start routine of `upper` (3).
+fn second_thread_in_log() -> bool {
+    // As many entries as the log holds. They are not zeroed, so the compiler does not call `memset`, which is not linked.
+    let mut log = [const { MaybeUninit::<[u32; 3]>::uninit() }; 64];
+    // SAFETY: `log` has room for 64 entries of three `u32`s each.
+    let count = unsafe { lower_log(log.as_mut_ptr().cast(), 64) } as usize;
+    let thread = SECOND_THREAD_ID.load(Ordering::SeqCst);
+    [1, 2, 3].iter().all(|&routine| {
+        [DLL_THREAD_ATTACH, DLL_THREAD_DETACH]
+            .iter()
+            .all(|&reason| {
+                log.iter().take(count).any(|entry| {
+                    // SAFETY: `lower_log` wrote the first `count` entries.
+                    unsafe { entry.assume_init() == [thread, routine, reason] }
+                })
+            })
+    })
 }
 
 /// The address, in this thread's copy of the per-thread data, of the item at `template` in the image. The item must lie in
@@ -309,7 +403,11 @@ unsafe extern "system" fn on_thread_event(
     _reserved: *mut c_void,
 ) {
     match reason {
-        DLL_PROCESS_ATTACH => PROCESS_ATTACH_MODULE.store(module as usize, Ordering::SeqCst),
+        DLL_PROCESS_ATTACH => {
+            PROCESS_ATTACH_MODULE.store(module as usize, Ordering::SeqCst);
+            // SAFETY: lower_next_sequence takes no arguments. The DLLs start before the program.
+            PROGRAM_SEQUENCE.store(unsafe { lower_next_sequence() }, Ordering::SeqCst);
+        }
         DLL_THREAD_ATTACH => {
             // SAFETY: the loader forwards this only for a thread that Windows gave a block for the slot, and `tls`
             // points into that block.
@@ -342,6 +440,10 @@ unsafe extern "system" fn second_thread(_parameter: *mut c_void) -> u32 {
     SECOND_BLOCK.store(value as usize, Ordering::SeqCst);
     // SAFETY: `value` is this thread's copy of TLS_VALUE, so no other thread reads or writes it.
     unsafe { write_volatile(value, 0xBBBB_BBBB_BBBB_BBBB) };
+    // Check 20 reads these on the main thread.
+    // SAFETY: both functions take no arguments and read only this thread's copy of the data of `lower`.
+    SECOND_LOWER_VALUE.store(unsafe { lower_tls_value() }, Ordering::SeqCst);
+    SECOND_LOWER_ADDRESS.store(unsafe { lower_tls_address() }, Ordering::SeqCst);
     0
 }
 
@@ -384,10 +486,8 @@ fn walk_inner() -> bool {
         // SAFETY: `context` points at the record that RtlCaptureContext wrote, and each unwind below leaves the caller's
         // state in it.
         let pc = unsafe { (*context).rip };
-        let mut image_base = MaybeUninit::<u64>::uninit();
-        // SAFETY: a null history table is allowed. The image base is written when the lookup finds an entry.
-        let entry = unsafe { RtlLookupFunctionEntry(pc, image_base.as_mut_ptr(), null_mut()) };
-        if entry.is_null() {
+        // SAFETY: as above.
+        if unsafe { unwind(context) }.is_none() {
             // No table covers this address, so the walk stops here. If it stopped inside the program, the check fails.
             break;
         }
@@ -398,24 +498,92 @@ fn walk_inner() -> bool {
                 outside = Some(pc);
             }
         }
-        let mut handler_data = MaybeUninit::<*mut c_void>::uninit();
-        let mut establisher_frame = MaybeUninit::<u64>::uninit();
-        // SAFETY: the lookup above wrote the image base for this entry, and the record is the one that RtlCaptureContext
-        // wrote. The call writes the caller's state into the record and into the two outputs.
-        unsafe {
-            RtlVirtualUnwind(
-                UNW_FLAG_NHANDLER,
-                image_base.assume_init(),
-                pc,
-                entry,
-                context,
-                handler_data.as_mut_ptr(),
-                establisher_frame.as_mut_ptr(),
-                null_mut(),
-            )
-        };
     }
     inside >= 3 && outside.is_some_and(|pc| in_range(pc, retax))
+}
+
+/// The function that `upper_call` calls for check 22. It returns 1 if the walk passes.
+extern "system" fn walk_from_upper() -> u32 {
+    u32::from(walk_through_dll())
+}
+
+/// Walks the stack from inside a call that `upper` made. Returns whether the walk finds frames of the program, then a
+/// frame in `upper`, then frames of the program again, and then reaches retax.
+#[inline(never)]
+fn walk_through_dll() -> bool {
+    // As in `walk_inner`.
+    let mut captured = MaybeUninit::<Context>::uninit();
+    // SAFETY: the record has the size and the 16-byte alignment that the call needs, and the call writes all of it.
+    unsafe { RtlCaptureContext(captured.as_mut_ptr()) };
+    let context = captured.as_mut_ptr();
+    let program = image_range(own_base());
+    // SAFETY: as in `walk_inner`.
+    let retax = image_range(unsafe { GetModuleHandleW(null()) } as usize);
+    // The address of a function of `upper`, as the import table gives it. It tells a frame of `upper` from any other.
+    let upper_function = upper_call as *const () as u64;
+    let mut seen_upper = false;
+    let mut program_after_upper = false;
+    for _ in 0..32 {
+        // SAFETY: as in `walk_inner`.
+        let pc = unsafe { (*context).rip };
+        // SAFETY: as in `walk_inner`.
+        let Some(image_base) = (unsafe { unwind(context) }) else {
+            break;
+        };
+        if in_range(pc, program) {
+            program_after_upper = seen_upper;
+        } else if seen_upper {
+            return program_after_upper && in_range(pc, retax);
+        } else {
+            // The first frame outside the program must be in `upper`.
+            let Ok(base) = usize::try_from(image_base) else {
+                return false;
+            };
+            if !in_range(upper_function, image_range(base)) {
+                return false;
+            }
+            seen_upper = true;
+        }
+    }
+    false
+}
+
+/// Replaces the state in `context` with the state of the caller, using the function table that covers its `Rip`. Returns
+/// the base of the image that the table belongs to, or `None` when no table covers the address, and then `context` is
+/// unchanged.
+///
+/// # Safety
+///
+/// `context` must point at a record that `RtlCaptureContext` wrote, or that this function updated, and the frames that it
+/// describes must still be on the stack.
+unsafe fn unwind(context: *mut Context) -> Option<u64> {
+    // SAFETY: the caller promises a written record.
+    let pc = unsafe { (*context).rip };
+    let mut image_base = MaybeUninit::<u64>::uninit();
+    // SAFETY: a null history table is allowed. The image base is written when the lookup finds an entry.
+    let entry = unsafe { RtlLookupFunctionEntry(pc, image_base.as_mut_ptr(), null_mut()) };
+    if entry.is_null() {
+        return None;
+    }
+    // SAFETY: the lookup found an entry, so it wrote the image base.
+    let image_base = unsafe { image_base.assume_init() };
+    let mut handler_data = MaybeUninit::<*mut c_void>::uninit();
+    let mut establisher_frame = MaybeUninit::<u64>::uninit();
+    // SAFETY: the entry and the image base are the ones for `pc`, and the caller promises the record. The call writes the
+    // caller's state into the record and into the two outputs.
+    unsafe {
+        RtlVirtualUnwind(
+            UNW_FLAG_NHANDLER,
+            image_base,
+            pc,
+            entry,
+            context,
+            handler_data.as_mut_ptr(),
+            establisher_frame.as_mut_ptr(),
+            null_mut(),
+        )
+    };
+    Some(image_base)
 }
 
 /// The address where Windows loaded this image.

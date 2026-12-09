@@ -1,6 +1,8 @@
 //! Runs a program in a child process and reports how it ended.
 
+use std::collections::HashMap;
 use std::env;
+use std::ffi::OsStr;
 use std::fmt::Display;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -9,7 +11,7 @@ use std::process::{self, Command, ExitCode};
 use std::thread;
 use std::time::Duration;
 
-use retax_loader::{LoadError, Loaded, load, quiet_crash_dialogs};
+use retax_loader::{LoadError, Loaded, load_with_libraries, quiet_crash_dialogs};
 
 use crate::inspect::{MAX_FILE_LEN, TOO_LARGE};
 use crate::stand_ins;
@@ -24,6 +26,36 @@ const STATUS_LIMIT: u64 = 4096;
 /// stay mapped for a moment after the child exits.
 const REMOVE_TRIES: u32 = 50;
 const REMOVE_WAIT: Duration = Duration::from_millis(100);
+
+// Why a library beside the program is refused. The loader prints a reason as given, so none holds a path.
+const MORE_THAN_ONE: &str = "more than one file in the program's folder has this name";
+const OWN_FILE: &str = "the name is the program's own file, which is a loop";
+const NOT_A_FILE: &str = "what has this name in the program's folder is not a file";
+const CANNOT_READ: &str = "cannot read the file";
+
+/// The names in the program's folder, each with whether it is a regular file, or `None` if its type cannot be read.
+type Listing = Vec<(String, Option<bool>)>;
+
+/// A listing with its names indexed once, so that looking a name up does not read the whole listing.
+struct IndexedListing {
+    entries: Listing,
+    /// Each name in ASCII lowercase, with the index in `entries` of the one entry that has it, or `None` if more than
+    /// one entry has it.
+    by_name: HashMap<String, Option<usize>>,
+}
+
+impl IndexedListing {
+    fn new(entries: Listing) -> Self {
+        let mut by_name = HashMap::with_capacity(entries.len());
+        for (index, (name, _)) in entries.iter().enumerate() {
+            by_name
+                .entry(name.to_ascii_lowercase())
+                .and_modify(|only| *only = None)
+                .or_insert(Some(index));
+        }
+        Self { entries, by_name }
+    }
+}
 
 /// How a program ended.
 #[derive(Debug, PartialEq, Eq)]
@@ -50,6 +82,10 @@ pub enum Outcome {
 /// of a line. Without a `returned` line, a `loaded` line means the program started and then ended, and its exit code
 /// decides as above. With neither line, the program never started: a crash code makes the outcome `ChildCrashed`,
 /// and any other code leaves it `NotLoaded`.
+///
+/// A `not started` line, which the child writes after `loaded` when running the program fails before its entry point,
+/// such as a DLL's start routine that reports failure, makes the outcome `NotLoaded` too. The program can write to the
+/// status file, so that line counts only with the child's exit code 3 and no `returned` line.
 pub fn classify(status: &str, exit_code: Option<i32>) -> Outcome {
     let code = exit_code.map_or(u32::MAX, i32::cast_unsigned);
     // The text up to the last newline. A line that the cap cut short has no newline after it, so it is left out.
@@ -59,6 +95,12 @@ pub fn classify(status: &str, exit_code: Option<i32>) -> Outcome {
         .find_map(|line| line.strip_prefix("returned ")?.parse::<u32>().ok());
     if let (Some(0), Some(value)) = (exit_code, returned) {
         return Outcome::Returned(value);
+    }
+    if returned.is_none()
+        && exit_code == Some(3)
+        && complete.lines().any(|line| line == "not started")
+    {
+        return Outcome::NotLoaded;
     }
     if returned.is_none() && !complete.lines().any(|line| line == "loaded") {
         return if is_crash_code(code) {
@@ -102,14 +144,18 @@ pub fn run_parent(program: &Path) -> ExitCode {
     }
 }
 
-/// Whether the program's folder is the temp folder, where retax makes its run folders. The two folders are
-/// compared as canonical paths. If either one cannot be canonicalized, both are compared as given. A bare file
-/// name is in the working folder.
-fn in_temp_folder(program: &Path) -> bool {
-    let folder = match program.parent() {
+/// The folder that holds `program`. A bare file name is in the working folder.
+fn program_folder(program: &Path) -> &Path {
+    match program.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
-    };
+    }
+}
+
+/// Whether the program's folder is the temp folder, where retax makes its run folders. The two folders are
+/// compared as canonical paths. If either one cannot be canonicalized, both are compared as given.
+fn in_temp_folder(program: &Path) -> bool {
+    let folder = program_folder(program);
     let temp = env::temp_dir();
     match (fs::canonicalize(folder), fs::canonicalize(&temp)) {
         (Ok(folder), Ok(temp)) => folder == temp,
@@ -205,7 +251,9 @@ fn report(outcome: &Outcome) -> ExitCode {
 
 /// The child half of `retax run`. It runs in its own process, so a crash or an exit of the program does not take the
 /// report with it. It writes `loaded` to the status file once the program is loaded, and `returned N` once the program
-/// has returned. It exits with 3 when the program cannot be read or loaded, and with 1 for any other failure.
+/// has returned. It exits with 3 when the program cannot be read or loaded, and when running it fails before its entry
+/// point, such as a DLL's start routine that reports failure; in the second case it first writes `not started`. It exits
+/// with 1 for any other failure.
 pub fn run_child(folder: &Path, program: &Path) -> ExitCode {
     quiet_crash_dialogs();
     match child_steps(folder, program) {
@@ -234,12 +282,26 @@ fn child_steps(folder: &Path, program: &Path) -> Result<(), Stop> {
     })?;
     let loaded = load_program(program, folder).map_err(|text| Stop { code: 3, text })?;
     record(&mut status, "loaded")?;
-    let returned = run_program(loaded).map_err(|err| Stop {
-        code: 1,
-        text: err.to_string(),
-    })?;
+    let returned = returned_or_not_started(&mut status, run_program(loaded))?;
     record(&mut status, format!("returned {returned}"))?;
     Ok(())
+}
+
+/// What the program returned, from the result of `run_program`. Every error is recorded as `not started`, with exit
+/// code 3. That is true of each of them: `Loaded::run` (`retax-loader/src/process.rs`) can fail only while it finds the
+/// function pointers, opens the forwarding of thread events and starts the DLLs, all before it calls the program's entry
+/// point, and after that call it returns only `Ok`.
+fn returned_or_not_started(status: &mut File, result: Result<u32, LoadError>) -> Result<u32, Stop> {
+    match result {
+        Ok(returned) => Ok(returned),
+        Err(err) => {
+            record(status, "not started")?;
+            Err(Stop {
+                code: 3,
+                text: err.to_string(),
+            })
+        }
+    }
 }
 
 /// Runs `loaded` and returns what its entry point returns. This is the one place in retax where a program's code is
@@ -250,29 +312,168 @@ fn child_steps(folder: &Path, program: &Path) -> Result<(), Stop> {
     reason = "the child process exists to run the program, and is expendable"
 )]
 fn run_program(loaded: Loaded) -> Result<u32, LoadError> {
-    // SAFETY: `loaded` came from `load`, which checked that the program's routines and entry point lie in executable memory
-    // of its image. retax cannot check what the program's code does, or that its routines meet the contract of
-    // `forward_thread_events`. That is accepted on purpose: `retax run` runs the program with the user's full rights, and
-    // this call runs only in the child process, which can be lost.
+    // SAFETY: `loaded` came from `load_with_libraries`, which checked that the routines and entry points of the program
+    // and of each DLL lie in executable memory of their own images. retax cannot check what their code does, or that it
+    // meets the contract that `run` states. That is accepted on purpose: `retax run` runs the program with the user's
+    // full rights, and this call runs only in the child process, which can be lost.
     unsafe { loaded.run() }
 }
 
-/// Reads the program and loads it with the stand-ins. The helper DLL, if the program needs one, goes into `folder`. The
-/// error is the text to print, which has one line for each problem.
+/// Reads the program and loads it with the stand-ins and the DLLs beside it. The helper DLLs of the modules that need
+/// one go into `folder`. The error is the text to print, which has one line for each problem.
 fn load_program(program: &Path, folder: &Path) -> Result<Loaded, String> {
     let file = File::open(program).map_err(|err| format!("cannot read the program: {err}"))?;
-    let bytes = read_limited(file, MAX_FILE_LEN)?;
-    load(&bytes, &stand_ins::table(), folder).map_err(|err| err.to_string())
+    let bytes = read_limited(file, 0, MAX_FILE_LEN, "program")?;
+    // A name that is not Unicode can equal no import name, so the empty name serves for it.
+    let name = program.file_name().and_then(OsStr::to_str);
+    let mut find = beside_finder(program_folder(program), name.unwrap_or_default());
+    load_with_libraries(&bytes, &stand_ins::table(), &mut find, folder)
+        .map_err(|err| err.to_string())
+}
+
+/// The library finder for the program with the file name `program` in `folder`. The folder is listed once, at the first
+/// call. The loader calls the finder for each plain import name, also one that a stand-in or Windows then answers, so
+/// only a program that imports no such name causes no listing. In a folder that cannot be listed, each name is looked up
+/// by its path instead, so that a DLL there is not passed over.
+fn beside_finder<'a>(
+    folder: &'a Path,
+    program: &'a str,
+) -> impl FnMut(&str) -> Result<Option<Vec<u8>>, String> + 'a {
+    let mut listed = None;
+    move |name: &str| {
+        let listed = listed.get_or_insert_with(|| list_folder(folder).map(IndexedListing::new));
+        find_in(folder, program, listed, name)
+    }
+}
+
+/// The library `name` from `folder`, which was `listed`.
+fn find_in(
+    folder: &Path,
+    program: &str,
+    listed: &io::Result<IndexedListing>,
+    name: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    match listed {
+        Ok(listed) => find_beside(folder, program, listed, name),
+        Err(_) => probe_beside(folder, program, name),
+    }
+}
+
+/// The library `name` from a folder that cannot be listed, looked up by its path: `None` if nothing is there. The
+/// refusals are those of `find_beside`, except the one for two matches, which needs a listing. So in a case-sensitive
+/// folder that cannot be listed, of two files whose names differ only in case one is read without a refusal, and a file
+/// whose name differs in case from `name` is not found.
+fn probe_beside(folder: &Path, program: &str, name: &str) -> Result<Option<Vec<u8>>, String> {
+    let path = folder.join(name);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(cannot_read(&err)),
+    };
+    if name.eq_ignore_ascii_case(program) {
+        Err(OWN_FILE.to_string())
+    } else if !metadata.is_file() {
+        Err(NOT_A_FILE.to_string())
+    } else {
+        read_beside(&path).map(Some)
+    }
+}
+
+/// The refusal for a library whose file cannot be read. The text of an `io::Error` names no path.
+fn cannot_read(err: &io::Error) -> String {
+    format!("{CANNOT_READ}: {err}")
+}
+
+/// The names in `folder`, each with whether it is a regular file, or `None` if its type cannot be read. A link is not
+/// followed, so it is not a regular file, whatever it leads to. A name that is not Unicode is left out, since it can
+/// equal no import name.
+fn list_folder(folder: &Path) -> io::Result<Listing> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        if let Ok(name) = entry.file_name().into_string() {
+            let is_file = entry.file_type().ok().map(|file_type| file_type.is_file());
+            entries.push((name, is_file));
+        }
+    }
+    Ok(entries)
+}
+
+/// The index in `listed.entries`, the listing of the program's folder, of the library `name`, ignoring ASCII case, or
+/// `None` if no entry has that name. Refused: more than one match, the program's own file, whose name is `program`, a
+/// match that is not a regular file, and a match whose type cannot be read.
+fn pick(listed: &IndexedListing, program: &str, name: &str) -> Result<Option<usize>, String> {
+    let Some(&only) = listed.by_name.get(&name.to_ascii_lowercase()) else {
+        return Ok(None);
+    };
+    let index = only.ok_or_else(|| MORE_THAN_ONE.to_string())?;
+    // The index holds positions in `entries`. If one did not, the name is refused and not passed over.
+    let (entry, is_file) = listed
+        .entries
+        .get(index)
+        .ok_or_else(|| CANNOT_READ.to_string())?;
+    if entry.eq_ignore_ascii_case(program) {
+        Err(OWN_FILE.to_string())
+    } else {
+        match is_file {
+            Some(true) => Ok(Some(index)),
+            Some(false) => Err(NOT_A_FILE.to_string()),
+            None => Err(CANNOT_READ.to_string()),
+        }
+    }
+}
+
+/// The bytes of the library `name` from `folder`, which was `listed`, or `None` if it is not there. The file is read
+/// by `read_beside`.
+fn find_beside(
+    folder: &Path,
+    program: &str,
+    listed: &IndexedListing,
+    name: &str,
+) -> Result<Option<Vec<u8>>, String> {
+    let Some(index) = pick(listed, program, name)? else {
+        return Ok(None);
+    };
+    // `pick` gives an index into `entries`. If it did not, the name is refused and not passed over.
+    let (file_name, _) = listed
+        .entries
+        .get(index)
+        .ok_or_else(|| NOT_A_FILE.to_string())?;
+    read_beside(&folder.join(file_name)).map(Some)
+}
+
+/// The bytes of the library at `path`. The type and the size are checked on the opened file, not by its path, and no
+/// more than `MAX_FILE_LEN` bytes are read.
+fn read_beside(path: &Path) -> Result<Vec<u8>, String> {
+    let file = File::open(path).map_err(|err| cannot_read(&err))?;
+    let metadata = file.metadata().map_err(|err| cannot_read(&err))?;
+    if !metadata.is_file() {
+        return Err(NOT_A_FILE.to_string());
+    }
+    if metadata.len() > MAX_FILE_LEN {
+        return Err(TOO_LARGE.to_string());
+    }
+    read_limited(file, metadata.len(), MAX_FILE_LEN, "file")
 }
 
 /// Reads at most `max_len` bytes from `reader`. Longer input is refused with `TOO_LARGE`. The read stops one byte past
-/// the limit, so an endless input is never read in full.
-fn read_limited(reader: impl Read, max_len: u64) -> Result<Vec<u8>, String> {
+/// the limit, so an endless input is never read in full. `len` is the length of the input if it is already known, and 0
+/// if not; the buffer is reserved for that many bytes and one more, so that input of that length does not make it grow.
+/// A read error names the input as `what`.
+fn read_limited(reader: impl Read, len: u64, max_len: u64, what: &str) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
+    if let Some(capacity) = usize::try_from(len.min(max_len))
+        .ok()
+        .and_then(|len| len.checked_add(1))
+    {
+        bytes
+            .try_reserve_exact(capacity)
+            .map_err(|err| format!("cannot read the {what}: {err}"))?;
+    }
     reader
         .take(max_len.saturating_add(1))
         .read_to_end(&mut bytes)
-        .map_err(|err| format!("cannot read the program: {err}"))?;
+        .map_err(|err| format!("cannot read the {what}: {err}"))?;
     let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     if len > max_len {
         return Err(TOO_LARGE.to_string());
@@ -300,6 +501,12 @@ fn record(status: &mut File, line: impl Display) -> Result<(), Stop> {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
+    use std::ops::Deref;
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::fs::symlink_file;
+    use std::time::Instant;
+
     use super::*;
 
     #[test]
@@ -441,6 +648,90 @@ mod tests {
     }
 
     #[test]
+    fn a_not_started_line_with_exit_code_3_is_not_loaded() {
+        assert_eq!(
+            classify("loaded\nnot started\n", Some(3)),
+            Outcome::NotLoaded
+        );
+    }
+
+    #[test]
+    fn a_not_started_line_with_another_exit_code_does_not_count() {
+        for code in [0, 1] {
+            assert_eq!(
+                classify("loaded\nnot started\n", Some(code)),
+                Outcome::EndedItself(code.cast_unsigned()),
+                "exit code {code}"
+            );
+        }
+        assert_eq!(
+            classify("loaded\nnot started\n", Some(0xC000_0005_u32.cast_signed())),
+            Outcome::Crashed(0xC000_0005)
+        );
+        assert_eq!(
+            classify("loaded\nnot started\n", None),
+            Outcome::Crashed(u32::MAX)
+        );
+    }
+
+    #[test]
+    fn a_not_started_line_beside_a_returned_line_does_not_count() {
+        assert_eq!(
+            classify("loaded\nreturned 7\nnot started\n", Some(3)),
+            Outcome::EndedItself(3)
+        );
+    }
+
+    #[test]
+    fn a_not_started_line_cut_short_does_not_count() {
+        assert_eq!(
+            classify("loaded\nnot started", Some(3)),
+            Outcome::EndedItself(3)
+        );
+    }
+
+    #[test]
+    fn every_error_from_the_run_is_recorded_as_not_started() {
+        let folder = scratch_dir("run_errors");
+        let errors = [
+            LoadError::StartFailed("a.dll".to_string()),
+            LoadError::OutOfBounds("code address"),
+            LoadError::Refused("a program has already been loaded in this process".to_string()),
+        ];
+
+        for (index, error) in errors.into_iter().enumerate() {
+            let path = folder.join(index.to_string());
+            let mut status = File::create_new(&path).unwrap();
+            let text = error.to_string();
+
+            let Err(stop) = returned_or_not_started(&mut status, Err(error)) else {
+                panic!("{text}: an error is not a result");
+            };
+
+            assert_eq!((stop.code, &stop.text), (3, &text));
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                "not started\n",
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_returned_value_records_nothing_yet() {
+        let folder = scratch_dir("run_returned");
+        let path = folder.join("status");
+        let mut status = File::create_new(&path).unwrap();
+
+        let returned = returned_or_not_started(&mut status, Ok(7));
+
+        drop(status);
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(matches!(returned, Ok(7)));
+        assert_eq!(written, "");
+    }
+
+    #[test]
     fn a_status_file_is_read_whole_when_it_is_small() {
         assert_eq!(
             read_status(&b"loaded\nreturned 7\n"[..]),
@@ -481,19 +772,322 @@ mod tests {
 
     #[test]
     fn input_of_exactly_the_limit_is_read_whole() {
-        assert_eq!(read_limited(&b"0123"[..], 4), Ok(b"0123".to_vec()));
+        assert_eq!(
+            read_limited(&b"0123"[..], 0, 4, "program"),
+            Ok(b"0123".to_vec())
+        );
     }
 
     #[test]
     fn input_one_byte_past_the_limit_is_refused() {
-        assert_eq!(read_limited(&b"01234"[..], 4), Err(TOO_LARGE.to_string()));
+        assert_eq!(
+            read_limited(&b"01234"[..], 0, 4, "program"),
+            Err(TOO_LARGE.to_string())
+        );
     }
 
     #[test]
     fn endless_input_is_cut_off_one_byte_past_the_limit() {
         assert_eq!(
-            read_limited(std::io::repeat(7), 4),
+            read_limited(std::io::repeat(7), 0, 4, "program"),
             Err(TOO_LARGE.to_string())
         );
+    }
+
+    /// A folder listing: each name, and whether it is a regular file.
+    fn listing(entries: &[(&str, bool)]) -> Listing {
+        entries
+            .iter()
+            .map(|&(name, is_file)| (name.to_string(), Some(is_file)))
+            .collect()
+    }
+
+    /// The indexed listing of a folder with these entries.
+    fn indexed(entries: &[(&str, bool)]) -> IndexedListing {
+        IndexedListing::new(listing(entries))
+    }
+
+    /// A test folder, removed when the test ends, also when an assertion failed.
+    struct Scratch(PathBuf);
+
+    impl Deref for Scratch {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A new, empty folder in the temp folder, unique to this test run.
+    fn scratch_dir(name: &str) -> Scratch {
+        let path = env::temp_dir().join(format!("retax-{}-run-test-{name}", process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir(&path).unwrap();
+        Scratch(path)
+    }
+
+    #[test]
+    fn pick_matches_a_name_ignoring_ascii_case() {
+        let entries = indexed(&[("game.exe", true), ("Lower.DLL", true)]);
+        assert_eq!(pick(&entries, "game.exe", "lower.dll"), Ok(Some(1)));
+    }
+
+    #[test]
+    fn pick_gives_nothing_when_no_name_matches() {
+        let entries = indexed(&[("game.exe", true), ("lower.dll.bak", true)]);
+        assert_eq!(pick(&entries, "game.exe", "lower.dll"), Ok(None));
+    }
+
+    #[test]
+    fn pick_refuses_two_matches() {
+        let entries = indexed(&[("a.dll", true), ("A.dll", true)]);
+        assert_eq!(
+            pick(&entries, "game.exe", "a.dll"),
+            Err("more than one file in the program's folder has this name".to_string())
+        );
+    }
+
+    #[test]
+    fn pick_refuses_the_programs_own_name_as_a_loop() {
+        let entries = indexed(&[("Game.exe", true)]);
+        assert_eq!(
+            pick(&entries, "game.exe", "GAME.EXE"),
+            Err("the name is the program's own file, which is a loop".to_string())
+        );
+    }
+
+    #[test]
+    fn pick_refuses_a_match_that_is_not_a_file() {
+        let entries = indexed(&[("a.dll", false)]);
+        assert_eq!(
+            pick(&entries, "game.exe", "a.dll"),
+            Err("what has this name in the program's folder is not a file".to_string())
+        );
+    }
+
+    #[test]
+    fn pick_refuses_a_match_whose_type_cannot_be_read() {
+        let entries = IndexedListing::new(vec![("a.dll".to_string(), None)]);
+        assert_eq!(
+            pick(&entries, "game.exe", "a.dll"),
+            Err("cannot read the file".to_string())
+        );
+    }
+
+    #[test]
+    fn many_names_are_looked_up_in_a_large_folder_without_reading_the_listing_for_each() {
+        // A folder of 100,000 files and as many names as one file may import libraries. Reading the whole listing for
+        // each name takes far longer than the limit below, and one index of it takes far less.
+        let file = |n: u32| format!("a-long-common-library-name-{n:06}.dll");
+        let entries: Listing = (0..100_000).map(|n| (file(n), Some(true))).collect();
+        let start = Instant::now();
+        let entries = IndexedListing::new(entries);
+
+        for n in 100_000..104_096 {
+            assert_eq!(pick(&entries, "game.exe", &file(n)), Ok(None));
+        }
+        assert_eq!(
+            pick(&entries, "game.exe", &file(99_999).to_uppercase()),
+            Ok(Some(99_999))
+        );
+
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(10), "{took:?}");
+    }
+
+    #[test]
+    fn the_matching_file_is_read_and_a_name_with_no_file_gives_nothing() {
+        let folder = scratch_dir("reads");
+        fs::write(folder.join("Lower.dll"), b"bytes").unwrap();
+        let entries = indexed(&[("Lower.dll", true)]);
+
+        let found = find_beside(&folder, "game.exe", &entries, "lower.DLL");
+        let absent = find_beside(&folder, "game.exe", &entries, "upper.dll");
+
+        assert_eq!(found, Ok(Some(b"bytes".to_vec())));
+        assert_eq!(absent, Ok(None));
+    }
+
+    #[test]
+    fn the_buffer_for_a_library_is_reserved_from_its_length() {
+        let folder = scratch_dir("reserved");
+        fs::write(folder.join("a.dll"), vec![7u8; 100_000]).unwrap();
+
+        let found = find_beside(&folder, "game.exe", &indexed(&[("a.dll", true)]), "a.dll");
+
+        let bytes = found.unwrap().unwrap();
+        assert_eq!((bytes.len(), bytes.capacity()), (100_000, 100_001));
+    }
+
+    #[test]
+    fn a_listed_name_that_cannot_be_opened_is_refused_and_not_passed_over() {
+        // The listing was made before the file was removed, or before a folder took its place.
+        let folder = scratch_dir("changed");
+        fs::create_dir(folder.join("dir.dll")).unwrap();
+        let entries = indexed(&[("dir.dll", true), ("gone.dll", true)]);
+
+        let results =
+            ["dir.dll", "gone.dll"].map(|name| find_beside(&folder, "game.exe", &entries, name));
+
+        for result in results {
+            assert!(
+                matches!(&result, Err(reason) if reason.starts_with("cannot read the file: ")),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_over_1_gib_is_refused_without_being_read() {
+        let folder = scratch_dir("too_large");
+        let file = File::create(folder.join("big.dll")).unwrap();
+        file.set_len(MAX_FILE_LEN + 1).unwrap();
+        // While this lock is held, Windows fails a read through any other handle, so a refusal that came after a read
+        // would be a read error and not `TOO_LARGE`.
+        file.lock().unwrap();
+
+        let entries = indexed(&[("big.dll", true)]);
+        let found = find_beside(&folder, "game.exe", &entries, "big.dll");
+
+        assert_eq!(found, Err(TOO_LARGE.to_string()));
+    }
+
+    #[test]
+    fn a_listing_does_not_follow_links_and_leaves_out_names_that_are_not_unicode() {
+        let folder = scratch_dir("listing");
+        fs::write(folder.join("file.dll"), b"x").unwrap();
+        fs::create_dir(folder.join("dir.dll")).unwrap();
+        symlink_file(folder.join("file.dll"), folder.join("link.dll")).unwrap();
+        // An unpaired surrogate, which a name on NTFS can hold and Unicode text cannot, then ".dll".
+        let odd = OsString::from_wide(&[0xD800, 0x2E, 0x64, 0x6C, 0x6C]);
+        fs::write(folder.join(odd), b"x").unwrap();
+
+        let entries = list_folder(&folder).map(|mut entries| {
+            entries.sort();
+            entries
+        });
+
+        assert_eq!(
+            entries.unwrap(),
+            listing(&[("dir.dll", false), ("file.dll", true), ("link.dll", false)])
+        );
+    }
+
+    #[test]
+    fn a_link_named_like_an_import_is_refused_and_not_followed() {
+        let folder = scratch_dir("link_refused");
+        fs::write(folder.join("target.bin"), b"x").unwrap();
+        symlink_file(folder.join("target.bin"), folder.join("link.dll")).unwrap();
+
+        let found = beside_finder(&folder, "game.exe")("link.dll");
+
+        assert_eq!(
+            found,
+            Err("what has this name in the program's folder is not a file".to_string())
+        );
+    }
+
+    #[test]
+    fn the_folder_is_listed_once_at_the_first_call() {
+        let folder = scratch_dir("listed_once");
+        let mut find = beside_finder(&folder, "game.exe");
+        // Written after the finder is made and before its first call, so it is listed.
+        fs::write(folder.join("a.dll"), b"a").unwrap();
+        let first = find("a.dll");
+        // Written after the first call, so it is not listed.
+        fs::write(folder.join("b.dll"), b"b").unwrap();
+        let second = find("b.dll");
+
+        assert_eq!(first, Ok(Some(b"a".to_vec())));
+        assert_eq!(second, Ok(None));
+    }
+
+    #[test]
+    fn a_folder_that_is_not_there_has_nothing_beside_the_program() {
+        let folder = scratch_dir("not_listed");
+        let missing = folder.join("missing");
+        let mut find = beside_finder(&missing, "game.exe");
+
+        let results = [find("a.dll"), find("b.dll")];
+
+        for result in results {
+            assert_eq!(result, Ok(None));
+        }
+    }
+
+    /// What `find_in` gives for `name` in `folder` when the folder could not be listed.
+    fn probed(folder: &Path, name: &str) -> Result<Option<Vec<u8>>, String> {
+        let listed = Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        find_in(folder, "game.exe", &listed, name)
+    }
+
+    #[test]
+    fn an_unlisted_folder_is_probed_for_each_name() {
+        let folder = scratch_dir("probed");
+        fs::write(folder.join("Lower.dll"), b"bytes").unwrap();
+
+        let found = probed(&folder, "lower.DLL");
+        let absent = probed(&folder, "upper.dll");
+
+        assert_eq!(found, Ok(Some(b"bytes".to_vec())));
+        assert_eq!(absent, Ok(None));
+    }
+
+    #[test]
+    fn a_probe_refuses_what_is_not_a_regular_file() {
+        let folder = scratch_dir("probed_not_file");
+        fs::create_dir(folder.join("dir.dll")).unwrap();
+        fs::write(folder.join("target.bin"), b"x").unwrap();
+        symlink_file(folder.join("target.bin"), folder.join("link.dll")).unwrap();
+
+        let results = ["dir.dll", "link.dll"].map(|name| probed(&folder, name));
+
+        for result in results {
+            assert_eq!(
+                result,
+                Err("what has this name in the program's folder is not a file".to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn a_probe_refuses_the_programs_own_file_and_a_file_that_is_too_large() {
+        let folder = scratch_dir("probed_refusals");
+        fs::write(folder.join("Game.exe"), b"x").unwrap();
+        File::create(folder.join("big.dll"))
+            .unwrap()
+            .set_len(MAX_FILE_LEN + 1)
+            .unwrap();
+
+        let own = probed(&folder, "GAME.EXE");
+        let big = probed(&folder, "big.dll");
+
+        assert_eq!(
+            own,
+            Err("the name is the program's own file, which is a loop".to_string())
+        );
+        assert_eq!(big, Err(TOO_LARGE.to_string()));
+    }
+
+    #[test]
+    fn a_probe_that_fails_refuses_that_name_only() {
+        let folder = scratch_dir("probe_error");
+        fs::write(folder.join("a.dll"), b"a").unwrap();
+
+        // Windows allows no `*` in a file name, so the probe fails with an error other than "not found".
+        let bad = probed(&folder, "bad*.dll");
+        let good = probed(&folder, "a.dll");
+
+        assert!(
+            matches!(&bad, Err(reason) if reason.starts_with("cannot read the file: ")),
+            "{bad:?}"
+        );
+        assert_eq!(good, Ok(Some(b"a".to_vec())));
     }
 }

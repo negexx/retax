@@ -1,0 +1,70 @@
+//! Builds the test titles under `test-titles`: the program `basic` and the DLLs `lower` and `upper`. Each title is a
+//! workspace of its own, so each gets its own cargo run. The loader's tests and the command's tests both include this
+//! file (the command's with `#[path]`), so it uses only the environment variables that cargo sets for every
+//! integration test.
+
+#![allow(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "building a test title is test setup, and a failure fails the test with a panic"
+)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+
+/// The target the titles are built for. It is named, so a `CARGO_BUILD_TARGET` or a build target in a config file does
+/// not move the output.
+const TARGET: &str = "x86_64-pc-windows-msvc";
+
+/// The crates under `test-titles` that `built` builds.
+const CRATES: [&str; 3] = ["basic", "lower", "upper"];
+
+/// The files that `copy_title` copies: the program, then the DLLs it imports.
+const FILES: [&str; 3] = ["basic.exe", "retax_test_lower.dll", "retax_test_upper.dll"];
+
+/// The folder that holds `basic.exe`, `retax_test_lower.dll` and `retax_test_upper.dll`. The three crates are built once
+/// per test process, with `--release --locked`, into one target folder.
+pub fn built() -> &'static Path {
+    static FOLDER: OnceLock<PathBuf> = OnceLock::new();
+    FOLDER
+        .get_or_init(|| {
+            let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("test-title-build");
+            for name in CRATES {
+                let manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../test-titles")
+                    .join(name)
+                    .join("Cargo.toml");
+                let output = Command::new(env!("CARGO"))
+                    .args([
+                        "build",
+                        "--release",
+                        "--locked",
+                        "--target",
+                        TARGET,
+                        "--manifest-path",
+                    ])
+                    .arg(&manifest)
+                    .arg("--target-dir")
+                    .arg(&target)
+                    .output()
+                    .expect("run cargo to build a test title");
+                assert!(
+                    output.status.success(),
+                    "building the test title {name} failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            target.join(TARGET).join("release")
+        })
+        .as_path()
+}
+
+/// Copies `basic.exe`, `retax_test_lower.dll` and `retax_test_upper.dll` into the folder `dest`, which must exist.
+pub fn copy_title(dest: &Path) {
+    let folder = built();
+    for file in FILES {
+        fs::copy(folder.join(file), dest.join(file)).expect("copy a built test title file");
+    }
+}

@@ -1,5 +1,5 @@
-//! The refusal checks: the programs the loader does not support, and the entry point check. These read
-//! the parsed headers only. Nothing here reserves memory or calls Windows.
+//! The refusal checks: the programs and the DLLs the loader does not support, and the entry point checks.
+//! These read the parsed headers only. Nothing here reserves memory or calls Windows.
 
 #![forbid(unsafe_code)]
 
@@ -14,6 +14,8 @@ pub const MAX_IMAGE_SIZE: u32 = 1 << 30;
 const IMAGE_FILE_RELOCS_STRIPPED: u16 = 0x0001;
 const IMAGE_FILE_EXECUTABLE_IMAGE: u16 = 0x0002;
 const IMAGE_FILE_DLL: u16 = 0x2000;
+/// The index of the export directory.
+const EXPORT_DIRECTORY: usize = 0;
 /// The index of the import directory.
 const IMPORT_DIRECTORY: usize = 1;
 /// The index of the exception directory.
@@ -66,6 +68,29 @@ pub fn check_supported(pe: &PeFile) -> Result<(), LoadError> {
     if pe.characteristics & IMAGE_FILE_DLL != 0 {
         return Err(refused("the program is a DLL"));
     }
+    check_shared(pe)
+}
+
+/// Checks that the loader supports a DLL that sits beside the program. The checks run in this order, and
+/// the first failure is returned: the file is a DLL; then checks 2 to 10 of `check_supported`, with the
+/// same reasons; then no export's RVA is at or past `SizeOfImage`, unless the RVA lies inside the export
+/// directory (a forwarder, whose name lies in the directory).
+///
+/// # Errors
+///
+/// Returns `Refused("the file is not a DLL")` when the DLL flag is not set, and the `Refused` reason of
+/// each failing check 2 to 10. Returns `OutOfBounds("export")` when an export's RVA is at or past
+/// `SizeOfImage` and lies outside the export directory.
+pub fn check_library(pe: &PeFile) -> Result<(), LoadError> {
+    if pe.characteristics & IMAGE_FILE_DLL == 0 {
+        return Err(refused("the file is not a DLL"));
+    }
+    check_shared(pe)?;
+    check_exports(pe)
+}
+
+/// Checks 2 to 10 of `check_supported`, which a program and a DLL both pass. The reasons are the same.
+fn check_shared(pe: &PeFile) -> Result<(), LoadError> {
     if pe.characteristics & IMAGE_FILE_EXECUTABLE_IMAGE == 0 {
         return Err(refused("the file is not an executable image"));
     }
@@ -136,6 +161,47 @@ pub fn entry_rva(pe: &PeFile) -> Result<u32, LoadError> {
         return Err(LoadError::OutOfBounds("entry point"));
     }
     Ok(pe.entry_point_rva)
+}
+
+/// The DLL's entry point RVA, or `None` if the DLL has none (RVA 0). Unlike `entry_rva`, this does not
+/// require the RVA to be executable: that is checked later, against the protection plan.
+///
+/// # Errors
+///
+/// Returns `OutOfBounds("entry point")` if the entry point RVA is at or past `SizeOfImage`.
+pub fn library_entry_rva(pe: &PeFile) -> Result<Option<u32>, LoadError> {
+    if pe.entry_point_rva == 0 {
+        return Ok(None);
+    }
+    if pe.entry_point_rva >= pe.size_of_image {
+        return Err(LoadError::OutOfBounds("entry point"));
+    }
+    Ok(Some(pe.entry_point_rva))
+}
+
+/// Refuses an export whose RVA is at or past `SizeOfImage`, unless the RVA lies inside the export directory.
+fn check_exports(pe: &PeFile) -> Result<(), LoadError> {
+    let Some(exports) = &pe.exports else {
+        return Ok(());
+    };
+    let directory = declared_directory(pe, EXPORT_DIRECTORY);
+    for export in &exports.functions {
+        if export.rva >= pe.size_of_image && !in_directory(export.rva, directory) {
+            return Err(LoadError::OutOfBounds("export"));
+        }
+    }
+    Ok(())
+}
+
+/// Whether the export at `rva` is a forwarder: its RVA lies inside the export directory, where a forwarder's text is.
+pub(crate) fn is_forwarder(pe: &PeFile, rva: u32) -> bool {
+    in_directory(rva, declared_directory(pe, EXPORT_DIRECTORY))
+}
+
+/// Whether `rva` lies inside `directory`: at or after its RVA, and less than its size past it.
+fn in_directory(rva: u32, directory: DataDirectory) -> bool {
+    rva.checked_sub(directory.rva)
+        .is_some_and(|offset| offset < directory.size)
 }
 
 /// Data directory `index` as the file declares it. A directory the file does not declare counts as zero.
