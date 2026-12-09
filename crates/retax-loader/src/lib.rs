@@ -8,11 +8,13 @@
 mod checks;
 mod error;
 mod image;
+mod imports;
 mod threads;
 mod tls;
 
 pub use checks::{MAX_IMAGE_SIZE, check_supported, entry_rva};
 pub use error::LoadError;
 pub use image::{layout, relocate};
+pub use imports::{Slot, StandIn, Symbol, resolve_imports, system_resolver, write_slots};
 pub use threads::{HelperTls, TlsRoutine, forward_thread_events, load_helper, run_stop_routines};
 pub use tls::{HELPER_IMAGE_BASE, HELPER_INDEX_RVA, MAX_TLS_TEMPLATE, helper_dll};
