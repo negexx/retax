@@ -1,5 +1,6 @@
 //! Runs a program in a child process and reports how it ended.
 
+use std::collections::HashMap;
 use std::env;
 use std::ffi::OsStr;
 use std::fmt::Display;
@@ -34,6 +35,27 @@ const CANNOT_READ: &str = "cannot read the file";
 
 /// The names in the program's folder, each with whether it is a regular file, or `None` if its type cannot be read.
 type Listing = Vec<(String, Option<bool>)>;
+
+/// A listing with its names indexed once, so that looking a name up does not read the whole listing.
+struct IndexedListing {
+    entries: Listing,
+    /// Each name in ASCII lowercase, with the index in `entries` of the one entry that has it, or `None` if more than
+    /// one entry has it.
+    by_name: HashMap<String, Option<usize>>,
+}
+
+impl IndexedListing {
+    fn new(entries: Listing) -> Self {
+        let mut by_name = HashMap::with_capacity(entries.len());
+        for (index, (name, _)) in entries.iter().enumerate() {
+            by_name
+                .entry(name.to_ascii_lowercase())
+                .and_modify(|only| *only = None)
+                .or_insert(Some(index));
+        }
+        Self { entries, by_name }
+    }
+}
 
 /// How a program ended.
 #[derive(Debug, PartialEq, Eq)]
@@ -319,7 +341,7 @@ fn beside_finder<'a>(
 ) -> impl FnMut(&str) -> Result<Option<Vec<u8>>, String> + 'a {
     let mut listed = None;
     move |name: &str| {
-        let listed = listed.get_or_insert_with(|| list_folder(folder));
+        let listed = listed.get_or_insert_with(|| list_folder(folder).map(IndexedListing::new));
         find_in(folder, program, listed, name)
     }
 }
@@ -328,11 +350,11 @@ fn beside_finder<'a>(
 fn find_in(
     folder: &Path,
     program: &str,
-    listed: &io::Result<Listing>,
+    listed: &io::Result<IndexedListing>,
     name: &str,
 ) -> Result<Option<Vec<u8>>, String> {
     match listed {
-        Ok(entries) => find_beside(folder, program, entries, name),
+        Ok(listed) => find_beside(folder, program, listed, name),
         Err(_) => probe_beside(folder, program, name),
     }
 }
@@ -377,24 +399,20 @@ fn list_folder(folder: &Path) -> io::Result<Listing> {
     Ok(entries)
 }
 
-/// The index in `entries`, the listing of the program's folder, of the library `name`, ignoring ASCII case, or `None` if
-/// no entry has that name. Refused: more than one match, the program's own file, whose name is `program`, a match that
-/// is not a regular file, and a match whose type cannot be read.
-fn pick(
-    entries: &[(String, Option<bool>)],
-    program: &str,
-    name: &str,
-) -> Result<Option<usize>, String> {
-    let mut matches = entries
-        .iter()
-        .enumerate()
-        .filter(|(_, (entry, _))| entry.eq_ignore_ascii_case(name));
-    let Some((index, (entry, is_file))) = matches.next() else {
+/// The index in `listed.entries`, the listing of the program's folder, of the library `name`, ignoring ASCII case, or
+/// `None` if no entry has that name. Refused: more than one match, the program's own file, whose name is `program`, a
+/// match that is not a regular file, and a match whose type cannot be read.
+fn pick(listed: &IndexedListing, program: &str, name: &str) -> Result<Option<usize>, String> {
+    let Some(&only) = listed.by_name.get(&name.to_ascii_lowercase()) else {
         return Ok(None);
     };
-    if matches.next().is_some() {
-        Err(MORE_THAN_ONE.to_string())
-    } else if entry.eq_ignore_ascii_case(program) {
+    let index = only.ok_or_else(|| MORE_THAN_ONE.to_string())?;
+    // The index holds positions in `entries`. If one did not, the name is refused and not passed over.
+    let (entry, is_file) = listed
+        .entries
+        .get(index)
+        .ok_or_else(|| CANNOT_READ.to_string())?;
+    if entry.eq_ignore_ascii_case(program) {
         Err(OWN_FILE.to_string())
     } else {
         match is_file {
@@ -405,19 +423,22 @@ fn pick(
     }
 }
 
-/// The bytes of the library `name` from `folder`, which holds `entries`, or `None` if it is not there. The file is read
+/// The bytes of the library `name` from `folder`, which was `listed`, or `None` if it is not there. The file is read
 /// by `read_beside`.
 fn find_beside(
     folder: &Path,
     program: &str,
-    entries: &[(String, Option<bool>)],
+    listed: &IndexedListing,
     name: &str,
 ) -> Result<Option<Vec<u8>>, String> {
-    let Some(index) = pick(entries, program, name)? else {
+    let Some(index) = pick(listed, program, name)? else {
         return Ok(None);
     };
     // `pick` gives an index into `entries`. If it did not, the name is refused and not passed over.
-    let (file_name, _) = entries.get(index).ok_or_else(|| NOT_A_FILE.to_string())?;
+    let (file_name, _) = listed
+        .entries
+        .get(index)
+        .ok_or_else(|| NOT_A_FILE.to_string())?;
     read_beside(&folder.join(file_name)).map(Some)
 }
 
@@ -484,6 +505,7 @@ mod tests {
     use std::ops::Deref;
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::fs::symlink_file;
+    use std::time::Instant;
 
     use super::*;
 
@@ -780,6 +802,11 @@ mod tests {
             .collect()
     }
 
+    /// The indexed listing of a folder with these entries.
+    fn indexed(entries: &[(&str, bool)]) -> IndexedListing {
+        IndexedListing::new(listing(entries))
+    }
+
     /// A test folder, removed when the test ends, also when an assertion failed.
     struct Scratch(PathBuf);
 
@@ -807,19 +834,19 @@ mod tests {
 
     #[test]
     fn pick_matches_a_name_ignoring_ascii_case() {
-        let entries = listing(&[("game.exe", true), ("Lower.DLL", true)]);
+        let entries = indexed(&[("game.exe", true), ("Lower.DLL", true)]);
         assert_eq!(pick(&entries, "game.exe", "lower.dll"), Ok(Some(1)));
     }
 
     #[test]
     fn pick_gives_nothing_when_no_name_matches() {
-        let entries = listing(&[("game.exe", true), ("lower.dll.bak", true)]);
+        let entries = indexed(&[("game.exe", true), ("lower.dll.bak", true)]);
         assert_eq!(pick(&entries, "game.exe", "lower.dll"), Ok(None));
     }
 
     #[test]
     fn pick_refuses_two_matches() {
-        let entries = listing(&[("a.dll", true), ("A.dll", true)]);
+        let entries = indexed(&[("a.dll", true), ("A.dll", true)]);
         assert_eq!(
             pick(&entries, "game.exe", "a.dll"),
             Err("more than one file in the program's folder has this name".to_string())
@@ -828,7 +855,7 @@ mod tests {
 
     #[test]
     fn pick_refuses_the_programs_own_name_as_a_loop() {
-        let entries = listing(&[("Game.exe", true)]);
+        let entries = indexed(&[("Game.exe", true)]);
         assert_eq!(
             pick(&entries, "game.exe", "GAME.EXE"),
             Err("the name is the program's own file, which is a loop".to_string())
@@ -837,7 +864,7 @@ mod tests {
 
     #[test]
     fn pick_refuses_a_match_that_is_not_a_file() {
-        let entries = listing(&[("a.dll", false)]);
+        let entries = indexed(&[("a.dll", false)]);
         assert_eq!(
             pick(&entries, "game.exe", "a.dll"),
             Err("what has this name in the program's folder is not a file".to_string())
@@ -846,7 +873,7 @@ mod tests {
 
     #[test]
     fn pick_refuses_a_match_whose_type_cannot_be_read() {
-        let entries = [("a.dll".to_string(), None)];
+        let entries = IndexedListing::new(vec![("a.dll".to_string(), None)]);
         assert_eq!(
             pick(&entries, "game.exe", "a.dll"),
             Err("cannot read the file".to_string())
@@ -854,10 +881,31 @@ mod tests {
     }
 
     #[test]
+    fn many_names_are_looked_up_in_a_large_folder_without_reading_the_listing_for_each() {
+        // A folder of 100,000 files and as many names as one file may import libraries. Reading the whole listing for
+        // each name takes far longer than the limit below, and one index of it takes far less.
+        let file = |n: u32| format!("a-long-common-library-name-{n:06}.dll");
+        let entries: Listing = (0..100_000).map(|n| (file(n), Some(true))).collect();
+        let start = Instant::now();
+        let entries = IndexedListing::new(entries);
+
+        for n in 100_000..104_096 {
+            assert_eq!(pick(&entries, "game.exe", &file(n)), Ok(None));
+        }
+        assert_eq!(
+            pick(&entries, "game.exe", &file(99_999).to_uppercase()),
+            Ok(Some(99_999))
+        );
+
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(10), "{took:?}");
+    }
+
+    #[test]
     fn the_matching_file_is_read_and_a_name_with_no_file_gives_nothing() {
         let folder = scratch_dir("reads");
         fs::write(folder.join("Lower.dll"), b"bytes").unwrap();
-        let entries = listing(&[("Lower.dll", true)]);
+        let entries = indexed(&[("Lower.dll", true)]);
 
         let found = find_beside(&folder, "game.exe", &entries, "lower.DLL");
         let absent = find_beside(&folder, "game.exe", &entries, "upper.dll");
@@ -871,7 +919,7 @@ mod tests {
         let folder = scratch_dir("reserved");
         fs::write(folder.join("a.dll"), vec![7u8; 100_000]).unwrap();
 
-        let found = find_beside(&folder, "game.exe", &listing(&[("a.dll", true)]), "a.dll");
+        let found = find_beside(&folder, "game.exe", &indexed(&[("a.dll", true)]), "a.dll");
 
         let bytes = found.unwrap().unwrap();
         assert_eq!((bytes.len(), bytes.capacity()), (100_000, 100_001));
@@ -882,7 +930,7 @@ mod tests {
         // The listing was made before the file was removed, or before a folder took its place.
         let folder = scratch_dir("changed");
         fs::create_dir(folder.join("dir.dll")).unwrap();
-        let entries = listing(&[("dir.dll", true), ("gone.dll", true)]);
+        let entries = indexed(&[("dir.dll", true), ("gone.dll", true)]);
 
         let results =
             ["dir.dll", "gone.dll"].map(|name| find_beside(&folder, "game.exe", &entries, name));
@@ -904,7 +952,7 @@ mod tests {
         // would be a read error and not `TOO_LARGE`.
         file.lock().unwrap();
 
-        let entries = listing(&[("big.dll", true)]);
+        let entries = indexed(&[("big.dll", true)]);
         let found = find_beside(&folder, "game.exe", &entries, "big.dll");
 
         assert_eq!(found, Err(TOO_LARGE.to_string()));
