@@ -1,8 +1,8 @@
 //! Puts a program and the DLLs beside it into memory and runs it. `load_with_libraries` finds and checks every module,
 //! resolves every import, reserves every module, lays each out, sets up its per-thread data, and only then protects the
 //! pages and registers the exception tables. Nothing from the program or a DLL runs in `load_with_libraries`. `load` is
-//! the same for a program with no DLLs. `Loaded::run` then forwards the thread events, runs the program's process-start
-//! routines, calls its entry point and runs the stop routines.
+//! the same for a program with no DLLs. `Loaded::run` then starts the DLLs, runs the program's process-start routines,
+//! opens the thread events, calls the program's entry point and runs the stop routines of every module.
 
 use std::ffi::c_void;
 use std::mem::{size_of, transmute};
@@ -29,13 +29,22 @@ use crate::imports::{
 use crate::memory::Reservation;
 use crate::modules::{FindLibrary, MAX_TOTAL_BYTES, Module, find_modules};
 use crate::threads::{
-    HelperTls, TlsRoutine, forward_thread_events, load_helper, run_stop_routines,
-    thread_events_open,
+    DllEntry, HelperTls, ModuleRoutines, TlsRoutine, forward_modules, load_helper, mark_started,
+    run_stop_routines, thread_events_open,
 };
 use crate::tls::tls_plan;
 
 /// The program's entry point: a function with no arguments that returns a `u32`.
 type Entry = unsafe extern "system" fn() -> u32;
+
+/// The size of an x64 `CONTEXT`. Windows gives a DLL that a program imports a pointer to one as the reserved argument of
+/// its start routine.
+const RESERVED_BLOCK_SIZE: usize = 1232;
+
+/// The block that stands for that reserved argument, aligned as a `CONTEXT` is. retax only hands out its address: the
+/// bytes are for the DLLs, which may read and write them.
+#[repr(C, align(16))]
+struct ReservedBlock([u8; RESERVED_BLOCK_SIZE]);
 
 /// The protections that make a page executable. A routine or the entry point must start in one of them.
 const EXECUTABLE: [u32; 3] = [PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE];
@@ -92,10 +101,6 @@ pub struct Loaded {
     modules: Vec<LoadedModule>,
     /// The indices into `modules` of the DLLs, in the order they were found, which is the order in which Windows was seen
     /// to give a new thread's attach event.
-    #[expect(
-        dead_code,
-        reason = "used by Loaded::run to start the DLLs, which a later step adds"
-    )]
     attach_order: Vec<usize>,
 }
 
@@ -408,23 +413,40 @@ fn make_slots(
 }
 
 impl Loaded {
-    /// Runs the program. Its thread routines are forwarded, and each gets the process-start call. Thread events open
-    /// once those calls have returned. Then the entry point is called, and the stop routines run. Returns what the
-    /// entry point returns. The DLLs that were loaded with the program are mapped and their imports are answered, but
-    /// their own start routines and thread routines are not called yet.
+    /// Starts the DLLs, runs the program and stops them all. Returns what the program's entry point returns. In order:
+    ///
+    /// 1. Each DLL, after the DLLs that it imports: its thread routines get the process-start call, and then its entry
+    ///    point does, if it has one. A DLL has started once its entry point has reported success.
+    /// 2. The program's thread routines get the process-start call.
+    /// 3. Thread events open, so that thread starts and exits reach the routines of every module from here on.
+    /// 4. The program's entry point is called.
+    /// 5. The stop routines run: the DLLs in reverse start order and then the program, each its thread routines and then
+    ///    its entry point.
+    ///
+    /// A DLL whose entry point reports failure ends the run: the DLLs that started before it are stopped, the failing one
+    /// is not called again, and neither a later DLL nor any code of the program runs. A routine that calls `ExitProcess`
+    /// ends the process, and the modules that have started by then are stopped. The program counts as started before its
+    /// own process-start calls. The run takes `self`, and a process loads one program, so it happens at most once.
     ///
     /// # Errors
     ///
-    /// Returns the error from forwarding the thread events if it is refused, and then nothing runs. Returns
-    /// `OutOfBounds` if an address of the program's code does not fit in an address, which `load_with_libraries` rules out.
+    /// Returns `StartFailed` with the DLL's import name if a DLL's entry point reports failure. The process stays taken,
+    /// so a later load is refused. Returns the error from forwarding the thread events if it is refused, and then nothing
+    /// runs. Returns `OutOfBounds` if an address of a module's code does not fit in an address, which
+    /// `load_with_libraries` rules out.
     ///
     /// # Safety
     ///
-    /// The program's code runs in this process, with the user's full rights, and it may do anything. That includes
-    /// corrupting this process, which the loader cannot prevent. The loader checks only that the program's thread
-    /// routines and its entry point lie in executable memory of the loaded image. It cannot check what their code does,
-    /// or whether their code meets the contract of `forward_thread_events`. Call this only in a process that can be
-    /// lost, such as a child process that exists to run the program.
+    /// The code of the program and of the DLLs beside it runs in this process, with the user's full rights, and it may do
+    /// anything. That includes corrupting this process, which the loader cannot prevent. The loader checks only that the
+    /// thread routines and the entry points of the program and of each DLL lie in executable memory of their own loaded
+    /// image. It cannot check what their code does, or whether it meets what these calls need:
+    ///
+    /// - The thread routines of every module meet the contract of `forward_thread_events`.
+    /// - The entry point of every DLL meets the same contract. Its reserved argument is null for a thread event, and the
+    ///   address of a zeroed block of 1232 bytes that is never freed for the process-start call and the process detach.
+    ///
+    /// Call this only in a process that can be lost, such as a child process that exists to run the program.
     ///
     /// # Examples
     ///
@@ -436,20 +458,30 @@ impl Loaded {
     /// }
     /// ```
     pub unsafe fn run(self) -> Result<u32, LoadError> {
-        let program = self.program()?;
-        let (routines, entry) = program.pointers()?;
-        // SAFETY: the caller of `run` has promised that the program's routines meet the contract of
-        // `forward_thread_events` (see `# Safety`). `self` can only be made by `load_with_libraries`, which checked each
-        // routine's address to lie in executable memory of this image, and the image is never unmapped.
-        unsafe { forward_thread_events(program.base, routines.clone()) }?;
-        let module = with_exposed_provenance_mut::<c_void>(program.base);
-        for &routine in &routines {
-            // SAFETY: the routine's address is the image base plus an RVA that `load_with_libraries` checked to lie in
-            // executable memory of this image, and the image is never unmapped. The caller of `run` has promised that the routine may run in
-            // this process (see `# Safety`). Calling it with DLL_PROCESS_ATTACH is the process-start call that the program's
-            // routines expect.
-            unsafe { routine(module, DLL_PROCESS_ATTACH, null_mut()) };
+        let (dlls, program, entry) = self.pointers()?;
+        let reserved = leak_reserved_block();
+        let mut modules = dlls.clone();
+        modules.push(program.clone());
+        // SAFETY: the caller of `run` has promised that the routines and entry points of every module meet the contract
+        // (see `# Safety`). `self` can only be made by `load_with_libraries`, which checked each of their addresses to lie
+        // in executable memory of its image, and the images are never unmapped. `reserved` is the address of a leaked
+        // block, so it stays valid for the rest of the process.
+        unsafe { forward_modules(modules, self.attach_order, reserved) }?;
+        for (index, (dll, routines)) in self.modules.iter().zip(&dlls).enumerate() {
+            // SAFETY: as for `forward_modules` above. The DLLs that this one imports come before it, so they have started.
+            if !unsafe { attach(routines, reserved) } {
+                // Only the DLLs before this one are marked as started, so only they are stopped.
+                let _stopped = run_stop_routines();
+                return Err(LoadError::StartFailed(dll.name.clone()));
+            }
+            mark_started(index.saturating_add(1));
         }
+        // The program counts as started before its own calls, so that a routine of it that calls `ExitProcess` in its
+        // process-start call still gets its stop call.
+        mark_started(self.modules.len());
+        // SAFETY: as for `forward_modules` above. The program has no entry point among these routines, so there is no
+        // result to look at.
+        let _no_entry = unsafe { attach(&program, reserved) };
         // Thread starts and exits are forwarded from here on. Those that came during the process-start calls were dropped,
         // so no routine sees a thread event until every process-start call has returned.
         thread_events_open();
@@ -461,15 +493,27 @@ impl Loaded {
         Ok(result)
     }
 
-    /// The program, which is the last module.
+    /// The routines of the DLLs in start order, those of the program, and the program's entry point, all as function
+    /// pointers.
     ///
     /// # Errors
     ///
-    /// Returns `Refused` if there is no module, which `load_with_libraries` rules out.
-    fn program(&self) -> Result<&LoadedModule, LoadError> {
-        self.modules
-            .last()
-            .ok_or_else(|| LoadError::Refused("no program is loaded".to_string()))
+    /// Returns `OutOfBounds` if one of the addresses does not fit in an address, which `load_with_libraries` rules out.
+    /// Returns `Refused` if there is no module, or the program has no entry point, which `load_with_libraries` rules out.
+    fn pointers(&self) -> Result<(Vec<ModuleRoutines>, ModuleRoutines, Entry), LoadError> {
+        let (program, dlls) = self
+            .modules
+            .split_last()
+            .ok_or_else(|| LoadError::Refused("no program is loaded".to_string()))?;
+        let dlls = dlls
+            .iter()
+            .map(|dll| dll.module_routines(dll.dll_entry()?))
+            .collect::<Result<Vec<_>, LoadError>>()?;
+        Ok((
+            dlls,
+            program.module_routines(None)?,
+            program.program_entry()?,
+        ))
     }
 
     /// The program's base and the DLLs' bases, each with the module's name, in start order: each DLL after the DLLs that it
@@ -485,15 +529,14 @@ impl Loaded {
 }
 
 impl LoadedModule {
-    /// The thread routines and the entry point as function pointers. Each address is `base` plus an RVA that
-    /// `load_with_libraries` checked.
+    /// The module's thread routines as function pointers, with its handle and `entry`. Each address is `base` plus an RVA
+    /// that `load_with_libraries` checked.
     ///
     /// # Errors
     ///
     /// Returns `OutOfBounds` if one of the addresses does not fit in an address, which `load_with_libraries` rules out.
-    /// Returns `Refused` if the module has no entry point, which a program always has.
-    fn pointers(&self) -> Result<(Vec<TlsRoutine>, Entry), LoadError> {
-        let routines = self
+    fn module_routines(&self, entry: Option<DllEntry>) -> Result<ModuleRoutines, LoadError> {
+        let tls = self
             .routines
             .iter()
             .map(|&rva| -> Result<TlsRoutine, LoadError> {
@@ -505,6 +548,38 @@ impl LoadedModule {
                 Ok(unsafe { transmute::<*const (), TlsRoutine>(with_exposed_provenance(address)) })
             })
             .collect::<Result<Vec<TlsRoutine>, LoadError>>()?;
+        Ok(ModuleRoutines {
+            module: self.base,
+            tls,
+            entry,
+        })
+    }
+
+    /// A DLL's entry point as a function pointer, or `None` if the DLL has none.
+    ///
+    /// # Errors
+    ///
+    /// Returns `OutOfBounds` if its address does not fit in an address, which `load_with_libraries` rules out.
+    fn dll_entry(&self) -> Result<Option<DllEntry>, LoadError> {
+        let Some(rva) = self.entry_rva else {
+            return Ok(None);
+        };
+        let address = self.code_address(rva)?;
+        // SAFETY: `address` is the DLL's entry point, the image base plus an RVA that `library_entry_rva` checked to lie
+        // inside the image and `load_with_libraries` checked to lie in executable memory of it. The image is never
+        // unmapped. A thin pointer and a function pointer have the same size, and the pointer keeps the image base's
+        // exposed provenance, so the transmute yields a callable pointer.
+        let entry = unsafe { transmute::<*const (), DllEntry>(with_exposed_provenance(address)) };
+        Ok(Some(entry))
+    }
+
+    /// The program's entry point as a function pointer.
+    ///
+    /// # Errors
+    ///
+    /// Returns `OutOfBounds` if its address does not fit in an address, which `load_with_libraries` rules out. Returns
+    /// `Refused` if the module has no entry point, which a program always has.
+    fn program_entry(&self) -> Result<Entry, LoadError> {
         let entry_rva = self
             .entry_rva
             .ok_or_else(|| LoadError::Refused("the program has no entry point".to_string()))?;
@@ -515,7 +590,7 @@ impl LoadedModule {
         // exposed provenance, so the transmute yields a callable pointer.
         let entry =
             unsafe { transmute::<*const (), Entry>(with_exposed_provenance(entry_address)) };
-        Ok((routines, entry))
+        Ok(entry)
     }
 
     /// The address of `rva` in the image.
@@ -529,6 +604,35 @@ impl LoadedModule {
             .and_then(|offset| self.base.checked_add(offset))
             .ok_or(LoadError::OutOfBounds("code address"))
     }
+}
+
+/// Leaks a zeroed `ReservedBlock` and gives its address.
+fn leak_reserved_block() -> usize {
+    let block = Box::leak(Box::new(ReservedBlock([0; RESERVED_BLOCK_SIZE])));
+    std::ptr::from_mut(block).expose_provenance()
+}
+
+/// Makes the process-start calls of one module: its thread routines in order, then its entry point, if it has one. A
+/// thread routine gets null as its reserved argument, and the entry point gets `reserved`. Gives false if the entry point
+/// reported failure.
+///
+/// # Safety
+///
+/// Each thread routine of `module` must be sound to call with `(module, DLL_PROCESS_ATTACH, null)` on this thread, and
+/// its entry point with `(module, DLL_PROCESS_ATTACH, reserved)`.
+unsafe fn attach(module: &ModuleRoutines, reserved: usize) -> bool {
+    let handle = with_exposed_provenance_mut::<c_void>(module.module);
+    for &routine in &module.tls {
+        // SAFETY: the routine is sound to call with these arguments on this thread (see `# Safety`).
+        unsafe { routine(handle, DLL_PROCESS_ATTACH, null_mut()) };
+    }
+    let Some(entry) = module.entry else {
+        return true;
+    };
+    let reserved = with_exposed_provenance_mut::<c_void>(reserved);
+    // SAFETY: the entry point is sound to call with these arguments on this thread (see `# Safety`).
+    let succeeded = unsafe { entry(handle, DLL_PROCESS_ATTACH, reserved) };
+    succeeded != 0
 }
 
 /// Stops Windows from showing an error dialog for this process, so that a crash ends the process at once rather than

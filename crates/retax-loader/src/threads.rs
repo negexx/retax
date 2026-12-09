@@ -251,6 +251,7 @@ pub type DllEntry = unsafe extern "system" fn(*mut c_void, u32, *mut c_void) -> 
 
 /// The routines of one module: the handle that they are given (the module's base address), its thread routines in order,
 /// and its entry point, if it has one. The program has no entry point here, because `run` calls the program's own.
+#[derive(Clone)]
 pub(crate) struct ModuleRoutines {
     pub(crate) module: usize,
     pub(crate) tls: Vec<TlsRoutine>,
@@ -401,13 +402,6 @@ pub unsafe fn forward_thread_events(
 ///
 /// The images of all the modules must stay mapped for the rest of the process, because a late call lands in their code.
 /// `detach_reserved` must be zero or the address of a block that stays valid for the rest of the process.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "used by run in step 12, which removes this attribute"
-    )
-)]
 pub(crate) unsafe fn forward_modules(
     modules: Vec<ModuleRoutines>,
     attach_order: Vec<usize>,
@@ -469,10 +463,6 @@ pub fn thread_events_open() {
 ///
 /// Only `Loaded::run` may call this, because it alone knows which modules have finished their process attach, and a call
 /// that is early would let a process detach reach a module that never started.
-#[expect(
-    dead_code,
-    reason = "used by run in step 12, which removes this attribute"
-)]
 pub(crate) fn mark_started(count: usize) {
     let stored = FORWARD.load(Ordering::Acquire);
     if !stored.is_null() {
