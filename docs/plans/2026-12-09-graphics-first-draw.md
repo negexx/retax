@@ -19,6 +19,7 @@ Still assumed from the PC, and the test program shares each assumption, so it ca
 | 2 | The other description structures and the blob's methods are as on the PC | The same |
 | 3 | PC interface IDs for the other objects. The game's command list is made by a console-only method with a non-PC ID, so position 12 is the least certain | The run stops and prints the ID, or names the position |
 | 4 | A title touches a graphics object only through its method table | retax's own fields are overwritten |
+| 5 | A null result pointer gets `S_FALSE` and creates nothing, as on the PC | A title that probes this way sees a different code |
 
 ## Approach
 
@@ -199,7 +200,8 @@ Check: `cargo test -p retax --test graphics`, both written first: (c) `retax run
 Unsafe: **no**. Blocked by: 6.
 
 Files:
-- Create `docs/decisions/0005-graphics-through-direct3d-12.md`, holding: Direct3D 12 and the conditions that reopen Vulkan; wrapped objects (layout, 512-entry static tables, positions, object-type and interface-ID checks, the console's return rule, unwrapped PC blob); sources and the one-line source notes, with what was observed and the four assumptions still open; AMD only, or WARP by `--software-device`; the stop protocol (`stopped` line and exit 4), which extends ADR 0003; shaders compiled at build time by `d3dcompiler_47.dll`; a new unsafe crate (ADR 0002 applies); `retax.exe` imports `d3d12.dll` and `dxgi.dll`; releasing an object too often is undefined; one command list used from two threads at once is the program's own mistake, as on the PC; a stop raised in a DLL's thread-detach routine ends as a crash, not as stopped (ADR 0004).
+- Modify `docs/decisions/0003-child-process-and-helper-dll.md`: its `windows-sys` bullet is about the loader only.
+- Create `docs/decisions/0005-graphics-through-direct3d-12.md`, holding: the `windows` crate for Direct3D's object methods and why (`windows-sys` has none); Direct3D 12 and the conditions that reopen Vulkan; wrapped objects (layout, 512-entry static tables, positions, object-type and interface-ID checks, the console's return rule, unwrapped PC blob); sources and the one-line source notes, with what was observed and the four assumptions still open; AMD only, or WARP by `--software-device`; the stop protocol (`stopped` line and exit 4), which extends ADR 0003; shaders compiled at build time by `d3dcompiler_47.dll`; a new unsafe crate (ADR 0002 applies); `retax.exe` imports `d3d12.dll` and `dxgi.dll`; releasing an object too often is undefined; one command list used from two threads at once is the program's own mistake, as on the PC; a stop raised in a DLL's thread-detach routine ends as a crash, not as stopped (ADR 0004).
 
 Check: every implemented position and both functions have a `Source:` note; full workspace test, clippy and fmt pass; CI is green.
 

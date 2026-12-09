@@ -5,3 +5,7 @@ Ruling: the implementer is Haiku, and Sonnet at effort high only for a step that
 Ruling: the spec's source table now says disassembly may not enter the repository, not that it is no source. — That is what the owner agreed to. — If wrong: the observed list has to be dropped and the plan's assumptions restored.
 Step 1: complete (commits 80859e7..e17834b, check: cargo test -p retax-gpu, clippy, fmt -> pass; review: no findings)
 Step 2: implementer sonnet — unsafe code
+Step 2: complete (commits 08d7048..a4c3df6, check: cargo test -p retax-gpu, clippy, fmt -> pass; review: 2 majors, AMD tests fixed in a4c3df6 with breakage proofs, the ADR one goes to step 7)
+Ruling: a null result pointer returns S_FALSE and creates nothing. — The PC does so and the plan was silent. — If wrong: a title that probes with null sees another code.
+Ruling: the review's ADR finding is fixed in step 7 (ADR 0005 names the windows crate, ADR 0003's windows-sys bullet is narrowed). — Step 7 writes the decision records. — If wrong: the branch review sees the gap.
+Minor (open): five device creation tests still call create_device in-process, so a broken interface check would end their test binary instead of failing one test.
