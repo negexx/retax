@@ -14,7 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use common::{file_bytes, fresh_dir, stderr};
+use common::{file_bytes, fresh_dir, stderr, test_program};
 
 /// The import that a hand-made program calls from its entry point.
 enum Import {
@@ -360,4 +360,27 @@ fn a_program_that_ends_itself_is_reported_with_its_exit_code() {
     );
     assert_eq!(stderr(&output), "");
     assert_eq!(entries(&tmp), 0, "a run folder was left behind");
+}
+
+#[test]
+fn the_test_program_returns_its_result_and_its_folder_is_not_written() {
+    // basic.exe is built by the test, copied into a folder of its own and run through `retax run`. Its checks pass
+    // when it returns 0x600D.
+    let root = fresh_dir("run", "test_program");
+    let tmp = temp_folder(&root);
+    let title = root.join("title");
+    fs::create_dir_all(&title).expect("create the title folder");
+    fs::copy(test_program(), title.join("basic.exe")).expect("copy the test program");
+    let before = file_bytes(&title);
+
+    let output = run(&root, &title.join("basic.exe"), &tmp);
+
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "program returned 24589\n"
+    );
+    assert_eq!(stderr(&output), "");
+    assert_eq!(entries(&tmp), 0, "a run folder was left behind");
+    assert_eq!(file_bytes(&title), before, "the program's folder changed");
 }
