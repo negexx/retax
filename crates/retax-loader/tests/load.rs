@@ -670,7 +670,7 @@ fn problems_are_listed_finding_first_then_checks_then_missing_imports_in_start_o
 }
 
 #[test]
-fn images_that_together_are_over_4_gib_are_refused_before_anything_is_reserved() {
+fn images_that_together_are_over_4_gib_are_refused_with_that_message() {
     let _serial = serial();
     // Five DLLs of 1 GiB each, which is the most that one image may be. Their files are small, so only their headers say how
     // large they are, and a load that reserved them would ask Windows for 5 GiB.

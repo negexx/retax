@@ -188,6 +188,59 @@ fn call(base: usize, rva: u32) -> u32 {
     function()
 }
 
+/// `IMAGE_REL_BASED_DIR64`.
+const REL_BASED_DIR64: u8 = 10;
+
+/// Checks that each DLL's first 64-bit fixup was applied with that DLL's own base: the live word must be the base plus the
+/// distance of the stored address from the DLL's preferred base. The stored address is read from the file laid out
+/// as it is before any fixup.
+fn check_relocations(files: &HashMap<String, Vec<u8>>, bases: &[(String, usize)]) {
+    for (name, bytes) in files {
+        let base = bases
+            .iter()
+            .find(|(candidate, _)| candidate == name)
+            .map(|(_, base)| *base)
+            .expect("the module is loaded");
+        let pe = retax_pe::parse(bytes).expect("the DLL parses");
+        let (block, entry) = pe
+            .relocations
+            .iter()
+            .find_map(|block| {
+                block
+                    .entries
+                    .iter()
+                    .find(|entry| entry.kind == REL_BASED_DIR64)
+                    .map(|entry| (block, entry))
+            })
+            .expect("the DLL has a 64-bit fixup");
+        let rva = usize::try_from(block.page_rva).expect("an RVA fits in usize")
+            + usize::from(entry.offset);
+        let mut image = vec![0u8; usize::try_from(pe.size_of_image).expect("a size fits")];
+        retax_loader::layout(&pe, bytes, &mut image).expect("the DLL lays out");
+        let stored = u64::from_le_bytes(
+            image[rva..rva + 8]
+                .try_into()
+                .expect("a slice of eight bytes"),
+        );
+        let moved = stored - pe.image_base;
+        assert_ne!(
+            moved, 0,
+            "{name}: the stored address is not the base itself"
+        );
+
+        let address = base + rva;
+        let live: *const u64 = with_exposed_provenance(address);
+        // SAFETY: `address` is inside the image of a DLL that `load_with_libraries` mapped and protected readable, at a
+        // fixup RVA that lies in the image and is eight-byte aligned, and the image stays mapped.
+        let live = unsafe { live.read() };
+        assert_eq!(
+            live,
+            u64::try_from(base).expect("a base fits in u64") + moved,
+            "{name}: the fixup was applied with the DLL's own base"
+        );
+    }
+}
+
 /// Checks the bases that `module_bases` gave, and calls the exports that the program does not call.
 fn check_bases_and_exports(files: &HashMap<String, Vec<u8>>, bases: &[(String, usize)]) {
     let base_of = |name: &str| {
@@ -304,6 +357,7 @@ fn a_program_and_its_dlls_are_mapped_together_and_each_import_reaches_the_right_
         ["one.dll", "two.dll", "standin.dll", "three.dll", ""]
     );
     check_bases_and_exports(&files, &bases);
+    check_relocations(&files, &bases);
 
     // SAFETY: the program and its DLLs are hand-made stubs. The program has no thread routines, and its entry point jumps
     // through an import slot to a stub in `two.dll` that jumps to a stub in `one.dll` that returns a number. The test

@@ -215,6 +215,13 @@ impl<'a> Found<'a> {
             ..
         } = self;
         let order = start_order(&modules, &edges, &mut problems);
+        // Every module is reached from the program, so the order has them all. A gap would leave a module out, so it is
+        // refused, and the load stops with the other problems.
+        if order.len() != modules.len() {
+            problems.push(LoadError::Refused(
+                "internal: the module order is incomplete".to_string(),
+            ));
+        }
         // Where each module, by its index in the order found, goes in the start order.
         let mut position = vec![0usize; modules.len()];
         for (new, &old) in order.iter().enumerate() {
@@ -396,7 +403,60 @@ fn checked_set<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_TOTAL_BYTES, over_total};
+    use std::borrow::Cow;
+    use std::collections::HashMap;
+
+    use retax_pe::PeFile;
+
+    use super::{Found, LoadError, MAX_TOTAL_BYTES, Module, over_total};
+
+    /// A module with no sections or tables.
+    fn module(name: &str) -> Module<'static> {
+        Module {
+            name: name.to_string(),
+            bytes: Cow::Borrowed(&[]),
+            pe: PeFile {
+                machine: 0x8664,
+                characteristics: 0x2022,
+                image_base: 0x1_8000_0000,
+                entry_point_rva: 0,
+                section_alignment: 0x1000,
+                file_alignment: 0x200,
+                size_of_image: 0x1000,
+                size_of_headers: 0x200,
+                subsystem: 3,
+                dll_characteristics: 0x160,
+                data_directories: Vec::new(),
+                sections: Vec::new(),
+                imports: Vec::new(),
+                delay_imports: Vec::new(),
+                exports: None,
+                tls: None,
+                relocations: Vec::new(),
+                exceptions: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn a_module_that_the_program_cannot_reach_is_an_internal_refusal() {
+        // The finder only adds a DLL that something imports, so this cannot happen. The second module has no edge to it.
+        let found = Found {
+            modules: vec![module(""), module("a.dll")],
+            edges: vec![Vec::new(), Vec::new()],
+            libraries: HashMap::new(),
+            problems: Vec::new(),
+            full: false,
+            total: 0,
+        };
+        let set = found.into_ordered();
+        assert_eq!(
+            set.problems,
+            [LoadError::Refused(
+                "internal: the module order is incomplete".to_string()
+            )]
+        );
+    }
 
     #[test]
     fn the_total_is_over_the_cap_only_past_it() {

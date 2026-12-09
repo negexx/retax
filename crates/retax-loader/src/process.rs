@@ -41,8 +41,8 @@ type Entry = unsafe extern "system" fn() -> u32;
 const EXECUTABLE: [u32; 3] = [PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE];
 
 /// The process's claim, in one of three states. A process holds one program, because thread events and per-thread data
-/// are shared by the whole process. `load` takes the claim before it does anything else, so a load that finds the process
-/// taken is refused before it reserves memory or writes a helper DLL. Only `Claim` changes this.
+/// are shared by the whole process. `load_with_libraries` takes the claim before it does anything else, so a load that
+/// finds the process taken is refused before it reserves memory or writes a helper DLL. Only `Claim` changes this.
 static CLAIM: AtomicU8 = AtomicU8::new(IDLE);
 
 /// No program is loaded, and no load is working.
@@ -54,8 +54,9 @@ const LOADING: u8 = 1;
 /// A program is loaded, and its claim is kept for the rest of the process.
 const LOADED: u8 = 2;
 
-/// The claim that `load` holds while it works. Dropping it returns the process to idle, so every early return from `load`
-/// gives the process back. `finish` keeps the claim for the program that `load` has made.
+/// The claim that `load_with_libraries` holds while it works. Dropping it returns the process to idle, so an early return
+/// gives the process back. `finish` keeps the claim for the program that the load has made, or for a load that Windows
+/// refused after it protected a module.
 struct Claim;
 
 impl Claim {
@@ -71,8 +72,7 @@ impl Claim {
             .map_err(|_| already_loaded())
     }
 
-    /// Keeps the claim for the program that `load` has made. Dropping the claim after this does not return the process to
-    /// idle.
+    /// Keeps the claim for the rest of the process. Dropping the claim after this does not return the process to idle.
     fn finish(self) {
         CLAIM.store(LOADED, Ordering::Release);
         std::mem::forget(self);
@@ -146,14 +146,18 @@ pub fn load(
 /// has per-thread data, its helper DLL is written into `helper_folder`. Nothing from any module runs. A process holds one
 /// program with its DLLs. The load takes the process first, so a load that starts while another is working, or after one has
 /// succeeded, is refused before it reserves memory or writes a helper DLL. A load that fails gives the process back, and
-/// unloads its helper DLLs, so a later load can succeed.
+/// unloads its helper DLLs, so a later load can succeed, except that a load that Windows refuses after it has protected a
+/// module keeps the process, so that a later load is refused.
 ///
 /// The phases are: take the process; find the DLLs; check every module; resolve every import; return every problem found
 /// so far, if there is one; reserve every module, so that every base is known; give each module its import addresses and
 /// lay it out, which includes the checks that need the laid-out image; return every problem of those, if there is one;
 /// protect every module and register every exception table; keep the helper DLLs. Until the protection starts, nothing is
 /// protected, registered or run, and dropping the reservations and the helper DLLs gives everything back. Windows refusing
-/// a protection or a table part-way leaves the modules before it mapped, as ADR 0003 records.
+/// a protection or a table part-way leaves the modules before it mapped, as ADR 0003 records. The first module's
+/// protection refused gives the process back, because nothing is protected yet. A refusal after that, of a later module's
+/// protection or of any table, keeps the process: the load fails, its helper DLLs are unloaded, and a later load is
+/// refused as after a success.
 ///
 /// The problems are returned together: first those of finding the DLLs, then each module's first refusal from the checks
 /// (a DLL's with its name in front), then each module's missing imports, then a refusal if the images are together over
@@ -168,7 +172,7 @@ pub fn load(
 /// loader does not support, for an entry point or thread routine that is not in executable memory, and for an exception
 /// table in memory that cannot be read, `OutOfBounds` for a table or address outside a module's memory, `MissingImports`
 /// listing each unresolved import, and `Windows` or `Helper` when Windows refuses a memory, module or table call. A load
-/// that fails gives the process back.
+/// that fails gives the process back, unless Windows refused a protection after the first module's or a table.
 pub fn load_with_libraries(
     program: &[u8],
     stand_ins: &[StandIn],
@@ -236,28 +240,10 @@ pub fn load_with_libraries(
     // A refusal here drops `written` and `reservations`: the helper DLLs are unloaded and the memory is released.
     combine(problems)?;
 
-    let mut mapped = Vec::with_capacity(set.modules.len());
-    let protecting = set
-        .modules
-        .iter()
-        .zip(&checked)
-        .zip(written)
-        .zip(reservations);
-    for (((module, check), done), reservation) in protecting {
-        let base = reservation
-            .protect(&check.plan)
-            .map_err(|error| in_module(&module.name, error))?;
-        mapped.push((base, done));
-    }
-    for (module, (base, done)) in set.modules.iter().zip(&mapped) {
-        if let Some((rva, count)) = done.exceptions {
-            // If Windows refuses a table, this returns with the images still in memory, because `protect` has kept them.
-            // The helper DLLs are unloaded, because `mapped` drops, and the claim is released, so a later load can
-            // succeed.
-            register_exception_table(*base, rva, count)
-                .map_err(|error| in_module(&module.name, error))?;
-        }
-    }
+    let mapped = match protect_and_register(&set.modules, &checked, written, reservations) {
+        Ok(mapped) => mapped,
+        Err((protected, error)) => return Err(refuse_late(claim, protected, error)),
+    };
     claim.finish();
     // The modules can run from here on, so their helper DLLs stay loaded for the rest of the process.
     let mut modules = Vec::with_capacity(mapped.len());
@@ -276,6 +262,48 @@ pub fn load_with_libraries(
         modules,
         attach_order: set.discovery,
     })
+}
+
+/// Protects every module, then registers every exception table. Gives each module's base with what its layout left.
+///
+/// # Errors
+///
+/// Returns the refusal of Windows, with its module's name in front, and how many modules were protected when it came. A
+/// protected module stays in memory, because `protect` has kept it. The helper DLLs of the load are unloaded, because
+/// what was written drops.
+fn protect_and_register(
+    modules: &[Module<'_>],
+    checked: &[Checked],
+    written: Vec<Written>,
+    reservations: Vec<Reservation>,
+) -> Result<Vec<(usize, Written)>, (usize, LoadError)> {
+    let mut mapped = Vec::with_capacity(modules.len());
+    let protecting = modules.iter().zip(checked).zip(written).zip(reservations);
+    for (((module, check), done), reservation) in protecting {
+        match reservation.protect(&check.plan) {
+            Ok(base) => mapped.push((base, done)),
+            Err(error) => return Err((mapped.len(), in_module(&module.name, error))),
+        }
+    }
+    for (module, (base, done)) in modules.iter().zip(&mapped) {
+        if let Some((rva, count)) = done.exceptions {
+            // Every module is protected by now, so the count is all of them.
+            register_exception_table(*base, rva, count)
+                .map_err(|error| (mapped.len(), in_module(&module.name, error)))?;
+        }
+    }
+    Ok(mapped)
+}
+
+/// Ends a load that Windows refused while it protected modules or registered tables, with `protected` modules protected
+/// so far. A protected module stays in memory and may be registered with Windows, so a later load must not run in this
+/// process: the claim is kept, as for a load that succeeded. If nothing is protected yet, dropping the claim gives the
+/// process back. Gives `error` back.
+fn refuse_late(claim: Claim, protected: usize, error: LoadError) -> LoadError {
+    if protected > 0 {
+        claim.finish();
+    }
+    error
 }
 
 /// `error`, with the name of the DLL `name` in front of each line, or unchanged for the program, whose name is empty.
@@ -388,7 +416,7 @@ impl Loaded {
     /// # Errors
     ///
     /// Returns the error from forwarding the thread events if it is refused, and then nothing runs. Returns
-    /// `OutOfBounds` if an address of the program's code does not fit in an address, which `load` rules out.
+    /// `OutOfBounds` if an address of the program's code does not fit in an address, which `load_with_libraries` rules out.
     ///
     /// # Safety
     ///
@@ -416,8 +444,8 @@ impl Loaded {
         unsafe { forward_thread_events(program.base, routines.clone()) }?;
         let module = with_exposed_provenance_mut::<c_void>(program.base);
         for &routine in &routines {
-            // SAFETY: the routine's address is the image base plus an RVA that `load` checked to lie in executable memory
-            // of this image, and the image is never unmapped. The caller of `run` has promised that the routine may run in
+            // SAFETY: the routine's address is the image base plus an RVA that `load_with_libraries` checked to lie in
+            // executable memory of this image, and the image is never unmapped. The caller of `run` has promised that the routine may run in
             // this process (see `# Safety`). Calling it with DLL_PROCESS_ATTACH is the process-start call that the program's
             // routines expect.
             unsafe { routine(module, DLL_PROCESS_ATTACH, null_mut()) };
@@ -426,7 +454,7 @@ impl Loaded {
         // so no routine sees a thread event until every process-start call has returned.
         thread_events_open();
         // SAFETY: the entry point's address is the image base plus an RVA that `entry_rva` checked to lie inside the image,
-        // and that `load` checked to lie in executable memory of it. The image stays mapped. The caller of `run` has
+        // and that `load_with_libraries` checked to lie in executable memory of it. The image stays mapped. The caller of `run` has
         // promised that the program may run in this process (see `# Safety`).
         let result = unsafe { entry() };
         let _stopped = run_stop_routines();
@@ -580,7 +608,7 @@ fn write_u32(image: &mut [u8], rva: u32, value: u32) -> Result<(), LoadError> {
     Ok(())
 }
 
-/// Registers the program's exception table with Windows, so that unwinding can find each function's unwind info.
+/// Registers a module's exception table with Windows, so that unwinding can find each function's unwind info.
 /// The table was sorted and checked by `exception_table`, and the image stays mapped for the rest of the process.
 ///
 /// # Errors
@@ -656,6 +684,32 @@ mod tests {
                 "RVA {rva:#x} is not in executable memory"
             );
         }
+    }
+
+    #[test]
+    fn a_refusal_keeps_the_claim_only_once_a_module_is_protected() {
+        // No other unit test in this crate touches the process's claim, so this test may take it.
+        let error = || LoadError::Windows {
+            call: "VirtualProtect",
+            code: 5,
+        };
+        let claim = Claim::take().expect("the process is idle");
+        assert_eq!(refuse_late(claim, 0, error()), error());
+        assert_eq!(
+            CLAIM.load(Ordering::Acquire),
+            IDLE,
+            "nothing was protected, so the process is given back"
+        );
+
+        let claim = Claim::take().expect("the claim was given back");
+        assert_eq!(refuse_late(claim, 1, error()), error());
+        assert_eq!(
+            CLAIM.load(Ordering::Acquire),
+            LOADED,
+            "a module was protected, so a later load is refused"
+        );
+        assert_eq!(Claim::take().err(), Some(already_loaded()));
+        CLAIM.store(IDLE, Ordering::Release);
     }
 
     #[test]
