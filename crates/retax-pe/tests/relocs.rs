@@ -7,8 +7,8 @@
 mod common;
 
 use common::{
-    RELOC_BLOCK, RUNTIME_FUNCTIONS, SECTION_TABLE, TestImage, full_image, write_exceptions,
-    write_relocs,
+    OPTIONAL, RELOC_BLOCK, RUNTIME_FUNCTIONS, SECTION_TABLE, TestImage, full_image,
+    write_exceptions, write_relocs,
 };
 use retax_pe::{
     MAX_EXCEPTION_ENTRIES, MAX_RELOCATIONS, PeError, Relocation, RelocationBlock, RuntimeFunction,
@@ -44,6 +44,16 @@ fn image_with_relocations(count: u32) -> TestImage {
 fn image_with_exceptions(count: u32) -> TestImage {
     let size = 12 * count;
     let mut image = image_of_len(RUNTIME_FUNCTIONS + size);
+    image.set_dir(3, RUNTIME_FUNCTIONS, size);
+    image
+}
+
+/// An image with the two runtime functions of `write_exceptions`, and a `size`-byte exception
+/// directory at them whose last 4 bytes are `tail`.
+fn image_with_exception_tail(size: u32, tail: u32) -> TestImage {
+    let mut image = TestImage::new();
+    write_exceptions(&mut image);
+    image.put_u32(RUNTIME_FUNCTIONS + size - 4, tail);
     image.set_dir(3, RUNTIME_FUNCTIONS, size);
     image
 }
@@ -218,6 +228,76 @@ fn exception_directory_size_not_a_multiple_of_12_is_malformed() {
         parse(&image.bytes),
         Err(PeError::Malformed {
             what: "exception directory",
+        })
+    );
+}
+
+#[test]
+fn exception_table_ending_in_a_terminator_gives_its_entries() {
+    // 12n+4 bytes: the two entries, then the 0xFFFFFFFF terminator, which is not an entry.
+    let pe = parse(&image_with_exception_tail(28, 0xFFFF_FFFF).bytes)
+        .expect("table with a terminator parses");
+    assert_eq!(
+        pe.exceptions,
+        vec![
+            RuntimeFunction {
+                begin_rva: 0x1000,
+                end_rva: 0x1040,
+                unwind_info_rva: 0x3500,
+            },
+            RuntimeFunction {
+                begin_rva: 0x1040,
+                end_rva: 0x1080,
+                unwind_info_rva: 0x3510,
+            },
+        ]
+    );
+}
+
+#[test]
+fn exception_directory_of_only_a_terminator_has_no_entries() {
+    // The directory is the terminator alone, so the two functions written before it are not read.
+    let pe = parse(&image_with_exception_tail(4, 0xFFFF_FFFF).bytes)
+        .expect("terminator-only table parses");
+    assert_eq!(pe.exceptions, Vec::new());
+}
+
+#[test]
+fn exception_table_ending_in_other_bytes_is_malformed() {
+    for tail in [0x0000_0000, 0xFFFF_FFFE, 0x0FFF_FFFF] {
+        assert_eq!(
+            parse(&image_with_exception_tail(28, tail).bytes),
+            Err(PeError::Malformed {
+                what: "exception directory",
+            }),
+            "tail {tail:#010x}"
+        );
+    }
+}
+
+#[test]
+fn exception_directory_of_another_remainder_ending_in_a_terminator_is_malformed() {
+    // 12n+8 with a terminator-shaped last word: only a size of 12n+4 may end in a terminator.
+    assert_eq!(
+        parse(&image_with_exception_tail(32, 0xFFFF_FFFF).bytes),
+        Err(PeError::Malformed {
+            what: "exception directory",
+        })
+    );
+}
+
+#[test]
+fn exception_terminator_past_the_end_of_the_file_is_truncated() {
+    // The header declares 0x5000 bytes, so the directory maps past the 0x4000-byte input. It is one
+    // entry and a terminator, and the terminator's bytes, 0x4004 to 0x4008, lie past the end.
+    let mut image = TestImage::new();
+    image.put_u32(OPTIONAL + 60, 0x5000);
+    image.set_dir(3, 0x3FF8, 16);
+    assert_eq!(
+        parse(&image.bytes),
+        Err(PeError::Truncated {
+            what: "exception directory",
+            offset: 0x3FF8,
         })
     );
 }
