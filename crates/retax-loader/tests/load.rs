@@ -1,6 +1,7 @@
 //! Refuses hand-made test programs, which `common::program` builds from the bytes that the plan describes. Every test
-//! here is refused, so none claims the process, and the tests cannot change what each other sees. The one successful
-//! load is in `load_once.rs`, which has a process of its own, because a process can hold one loaded program.
+//! here is refused, so none keeps the process. A load takes the process while it works, so the tests take turns on
+//! `SERIAL`, and no load meets another test's claim. The one successful load is in `load_once.rs`, which has a process
+//! of its own, because a process can hold one loaded program.
 
 #![allow(
     clippy::arithmetic_side_effects,
@@ -14,6 +15,7 @@ mod common;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use common::program::{program, program_with_thread_routine, put, put_directory, runtime_function};
 use retax_loader::{LoadError, Loaded, StandIn, Symbol, load};
@@ -46,6 +48,15 @@ fn refused(reason: &str) -> LoadError {
     LoadError::Refused(reason.to_string())
 }
 
+/// Held by each test while it loads. A load takes the process while it works, so two tests that load at once would refuse
+/// each other.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+/// Takes `SERIAL` for a test that loads a program.
+fn serial() -> MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// A new, empty folder under this test target's temp folder. The name carries the test's name and the process id.
 fn fresh_folder(name: &str) -> PathBuf {
     let folder =
@@ -66,6 +77,7 @@ impl Drop for RemoveFolder {
 
 #[test]
 fn a_program_without_relocation_information_is_refused() {
+    let _serial = serial();
     let mut bytes = program();
     put_directory(&mut bytes, 5, 0, 0);
     assert_eq!(
@@ -76,6 +88,7 @@ fn a_program_without_relocation_information_is_refused() {
 
 #[test]
 fn a_program_with_a_missing_import_is_not_started() {
+    let _serial = serial();
     assert_eq!(
         load_bytes(&program(), &[]).expect_err("a missing import is refused"),
         LoadError::MissingImports(vec!["standin.dll Answer".to_string()])
@@ -84,6 +97,7 @@ fn a_program_with_a_missing_import_is_not_started() {
 
 #[test]
 fn an_exception_table_past_the_image_is_refused() {
+    let _serial = serial();
     let mut bytes = program();
     put_directory(&mut bytes, 3, 0x2094, 12);
     put(&mut bytes, 0x494, &runtime_function(0x1000, 0x3001, 0x2FF0));
@@ -96,6 +110,7 @@ fn an_exception_table_past_the_image_is_refused() {
 
 #[test]
 fn an_entry_point_outside_executable_memory_is_refused() {
+    let _serial = serial();
     // RVA 0x2000 is in `.rdata`, which is read-only, so the entry point is not code.
     let mut bytes = program();
     put(&mut bytes, 0x68, &0x2000u32.to_le_bytes());
@@ -108,6 +123,7 @@ fn an_entry_point_outside_executable_memory_is_refused() {
 
 #[test]
 fn the_exception_table_is_read_after_the_import_slots_are_written() {
+    let _serial = serial();
     // The table's unwind info is the import address table's first slot. Before the slot is written, it holds the
     // name's RVA 0x2040, whose first byte sets no flags, so the table would pass. The stand-in's address is written
     // into the slot first. Its low byte sets the handler flag, and the handler address after the four-byte header is
@@ -128,6 +144,7 @@ fn the_exception_table_is_read_after_the_import_slots_are_written() {
 
 #[test]
 fn a_thread_routine_outside_executable_memory_is_refused_before_any_helper_is_written() {
+    let _serial = serial();
     // Its one callback, at RVA 0x2010, is read-only data.
     let bytes = program_with_thread_routine(0x1_4000_2010);
     let folder = fresh_folder("thread-routine");
@@ -148,6 +165,7 @@ fn a_thread_routine_outside_executable_memory_is_refused_before_any_helper_is_wr
 
 #[test]
 fn a_per_thread_index_that_overlaps_an_import_slot_is_refused_before_any_helper_is_written() {
+    let _serial = serial();
     // The program's one import slot is 8 bytes at RVA 0x2000. An index at 0x2000 has the slot's own RVA, and one at
     // 0x2004 lies inside the slot.
     for (index_va, case) in [(0x1_4000_2000u64, "equal"), (0x1_4000_2004, "inside")] {

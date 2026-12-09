@@ -7,7 +7,7 @@ use std::ffi::c_void;
 use std::mem::{size_of, transmute};
 use std::path::Path;
 use std::ptr::{null_mut, with_exposed_provenance, with_exposed_provenance_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use retax_pe::PeFile;
 use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -33,10 +33,50 @@ type Entry = unsafe extern "system" fn() -> u32;
 /// The protections that make a page executable. A routine or the entry point must start in one of them.
 const EXECUTABLE: [u32; 3] = [PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE];
 
-/// Set when a program is loaded. A process holds one program, because thread events and per-thread data are shared by
-/// the whole process. `load` reads it first, so a second load is refused before it reserves memory or writes a helper
-/// DLL. The atomic claim sets it last, so a refused load never sets it.
-static LOADED: AtomicBool = AtomicBool::new(false);
+/// The process's claim, in one of three states. A process holds one program, because thread events and per-thread data
+/// are shared by the whole process. `load` takes the claim before it does anything else, so a load that finds the process
+/// taken is refused before it reserves memory or writes a helper DLL. Only `Claim` changes this.
+static CLAIM: AtomicU8 = AtomicU8::new(IDLE);
+
+/// No program is loaded, and no load is working.
+const IDLE: u8 = 0;
+
+/// A load has the claim and is working. A second load is refused.
+const LOADING: u8 = 1;
+
+/// A program is loaded, and its claim is kept for the rest of the process.
+const LOADED: u8 = 2;
+
+/// The claim that `load` holds while it works. Dropping it returns the process to idle, so every early return from `load`
+/// gives the process back. `finish` keeps the claim for the program that `load` has made.
+struct Claim;
+
+impl Claim {
+    /// Takes the claim for a load that is starting.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Refused` if another load is working, or a program is loaded, in this process.
+    fn take() -> Result<Self, LoadError> {
+        CLAIM
+            .compare_exchange(IDLE, LOADING, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| Self)
+            .map_err(|_| already_loaded())
+    }
+
+    /// Keeps the claim for the program that `load` has made. Dropping the claim after this does not return the process to
+    /// idle.
+    fn finish(self) {
+        CLAIM.store(LOADED, Ordering::Release);
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        CLAIM.store(IDLE, Ordering::Release);
+    }
+}
 
 /// A program in memory, ready to run. Nothing from it has run yet. Its memory is never freed.
 #[derive(Debug)]
@@ -54,24 +94,23 @@ struct Written {
 
 /// Loads `program` into this process, with `stand_ins` answering the imports that name them. If the program has
 /// per-thread data, its helper DLL is written into `helper_folder`. Nothing from the program runs. A process holds one
-/// program, so a load after a successful one is refused before it reserves memory or writes a helper DLL.
+/// program. The load takes the process first, so a load that starts while another is working, or after one has
+/// succeeded, is refused before it reserves memory or writes a helper DLL. A load that fails gives the process back, so
+/// a later load can succeed.
 ///
 /// # Errors
 ///
-/// Returns `Refused` if a program has already been loaded in this process. Returns `Parse` if the bytes are not a
-/// supported PE image. Returns `Refused` for a program the loader does not support, and for an entry point or thread
-/// routine that is not in executable memory. Returns `OutOfBounds` for a table or address outside the program's memory,
-/// `MissingImports` listing each unresolved import, and `Windows` or `Helper` when Windows refuses a memory, module or
-/// table call. A refused load does not claim the process. The check at the top is not the claim: two loads that start
-/// together can both pass it, and the claim refuses the later one after it has written its helper DLL.
+/// Returns `Refused` if a program has already been loaded in this process, or another load is working. Returns `Parse`
+/// if the bytes are not a supported PE image. Returns `Refused` for a program the loader does not support, and for an
+/// entry point or thread routine that is not in executable memory. Returns `OutOfBounds` for a table or address outside
+/// the program's memory, `MissingImports` listing each unresolved import, and `Windows` or `Helper` when Windows refuses
+/// a memory, module or table call. A load that fails gives the process back.
 pub fn load(
     program: &[u8],
     stand_ins: &[StandIn],
     helper_folder: &Path,
 ) -> Result<Loaded, LoadError> {
-    if LOADED.load(Ordering::Acquire) {
-        return Err(already_loaded());
-    }
+    let claim = Claim::take()?;
     let pe = retax_pe::parse(program).map_err(LoadError::Parse)?;
     check_supported(&pe)?;
     let entry = entry_rva(&pe)?;
@@ -90,9 +129,11 @@ pub fn load(
     )?;
     let base = reservation.protect(&plan)?;
     if let Some((rva, count)) = written.exceptions {
+        // If Windows refuses the table, this returns with the image still in memory, because `protect` has kept it. The
+        // claim is released, so a later load can succeed.
         register_exception_table(base, rva, count)?;
     }
-    claim()?;
+    claim.finish();
     Ok(Loaded {
         base,
         entry_rva: entry,
@@ -278,16 +319,8 @@ fn register_exception_table(base: usize, rva: u32, count: u32) -> Result<(), Loa
     Ok(())
 }
 
-/// Claims the process for the program that `load` is finishing. Returns `Refused` if a program has already claimed it.
-fn claim() -> Result<(), LoadError> {
-    LOADED
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .map(|_| ())
-        .map_err(|_| already_loaded())
-}
-
-/// The refusal for a second program. `load` gives it at the top, before it reserves memory, and `claim` gives it when
-/// two loads have both passed that check.
+/// The refusal for a load that finds the process taken. `Claim::take` gives it, so such a load reserves nothing and writes
+/// no helper DLL.
 fn already_loaded() -> LoadError {
     LoadError::Refused("a program has already been loaded in this process".to_string())
 }
@@ -386,6 +419,9 @@ mod tests {
 
     #[test]
     fn a_registered_table_is_found_for_the_code_it_covers_and_nowhere_else() {
+        let _reserving = crate::memory::RESERVING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut reservation = Reservation::new(0x1000).expect("Windows reserves a page");
         let base = reservation.address();
         let image = reservation.bytes_mut();
@@ -413,11 +449,13 @@ mod tests {
             let pc = base.checked_add(rva).expect("the address fits");
             let mut image_base = 0u64;
             let mut history = UNWIND_HISTORY_TABLE::default();
-            // SAFETY: `pc` is an address in the reservation, which is never freed. `image_base` and `history` are
-            // places that Windows may write, and they live until the call returns.
+            // SAFETY: `pc` is an address in the reservation, which lives until the end of this test. `image_base` and
+            // `history` are places that Windows may write, and they live until the call returns.
             let found =
                 unsafe { RtlLookupFunctionEntry(pc as u64, &raw mut image_base, &raw mut history) };
             assert_eq!(!found.is_null(), covered, "the lookup at RVA {rva:#x}");
         }
+        // Windows keeps the table registered, so the memory must outlive this test. It is kept, as a loaded program's is.
+        std::mem::forget(reservation);
     }
 }

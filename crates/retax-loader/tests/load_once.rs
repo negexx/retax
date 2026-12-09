@@ -1,7 +1,7 @@
 //! Loads a hand-made test program successfully, and runs it. A process can hold one loaded program, and a load that
 //! succeeds claims the process, so this file has one test, and it is the only test in its process that loads a program
-//! successfully. Its refused loads come first, which shows that a refused load does not claim the process. The refusal
-//! tests are in `load.rs`, which has a process of its own.
+//! successfully. Its failed loads come first, each after it has taken the process, which shows that a failed load gives
+//! the process back. The refusal tests are in `load.rs`, which has a process of its own.
 
 #![allow(
     clippy::arithmetic_side_effects,
@@ -74,8 +74,8 @@ impl Drop for RemoveFolder {
 fn a_program_runs_only_when_run_is_called_and_returns_what_its_entry_point_returns() {
     let stand_ins = [answer_stand_in()];
 
-    // Each program below is refused before the claim, at a different step. The load after them must still succeed,
-    // which shows that a refused load does not claim the process.
+    // Each program below fails at a different step, after the load has taken the process. The load after them must
+    // still succeed, which shows that a failed load gives the process back.
     let mut without_relocations = program();
     put_directory(&mut without_relocations, 5, 0, 0);
     assert_eq!(
