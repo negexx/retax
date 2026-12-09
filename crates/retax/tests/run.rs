@@ -16,8 +16,18 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use common::library::{EntrySpec, ExportSpec, LibrarySpec, library};
-use common::{file_bytes, fresh_dir, stderr, test_program};
+use common::{file_bytes, fresh_dir, stderr, test_program, titles};
 use retax_pe::PeFile;
+
+/// The lines that the test program's DLLs print before the program runs, in the order that Windows uses.
+const DLL_START_LINES: &str = "retax_test_lower: tls start\n\
+    retax_test_lower: start\n\
+    retax_test_upper: start\n";
+
+/// The lines that the test program's DLLs print after the program returns, in reverse start order.
+const DLL_STOP_LINES: &str = "retax_test_upper: stop\n\
+    retax_test_lower: tls stop\n\
+    retax_test_lower: stop\n";
 
 /// The import that a hand-made program calls from its entry point.
 enum Import {
@@ -504,13 +514,13 @@ fn a_program_that_ends_itself_is_reported_with_its_exit_code() {
 
 #[test]
 fn the_test_program_returns_its_result_and_its_folder_is_not_written() {
-    // basic.exe is built by the test, copied into a folder of its own and run through `retax run`. Its checks pass
-    // when it returns 0x600D.
+    // basic.exe and its DLLs are built by the test, copied into a folder of their own and run through `retax run`.
+    // The program's checks pass when it returns 0x600D.
     let root = fresh_dir("run", "test_program");
     let tmp = temp_folder(&root);
     let title = root.join("title");
     fs::create_dir_all(&title).expect("create the title folder");
-    fs::copy(test_program(), title.join("basic.exe")).expect("copy the test program");
+    titles::copy_title(&title);
     let before = file_bytes(&title);
 
     let output = run(&root, &title.join("basic.exe"), &tmp);
@@ -518,7 +528,7 @@ fn the_test_program_returns_its_result_and_its_folder_is_not_written() {
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        "program returned 24589\n"
+        format!("{DLL_START_LINES}{DLL_STOP_LINES}program returned 24589\n")
     );
     assert_eq!(stderr(&output), "");
     assert_eq!(entries(&tmp), 0, "a run folder was left behind");
@@ -543,6 +553,7 @@ fn missing_imports_are_listed_for_libraries_that_are_not_beside_the_program() {
             (function_name, b"CloseHandlX\0"),
         ],
     );
+    titles::copy_title(&title);
     write_file(&title, "basic.exe", &program);
     let before = file_bytes(&title);
 
@@ -577,6 +588,7 @@ fn the_test_program_that_crashes_on_entry_is_reported_with_its_exception_code() 
     let pe = retax_pe::parse(&original).expect("parse the test program");
     // `ud2` is the two bytes 0F 0B. Written over the entry point, they make its first instruction an illegal one.
     let entry = file_offset(&pe, pe.entry_point_rva);
+    titles::copy_title(&title);
     write_file(
         &title,
         "basic.exe",
@@ -591,7 +603,8 @@ fn the_test_program_that_crashes_on_entry_is_reported_with_its_exception_code() 
         stderr(&output),
         "error: program crashed with exception 0xc000001d\n"
     );
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+    // The DLLs started before the program's first instruction, and a crash gives no end calls.
+    assert_eq!(String::from_utf8_lossy(&output.stdout), DLL_START_LINES);
     assert_eq!(entries(&tmp), 0, "a run folder was left behind");
     assert_eq!(file_bytes(&title), before, "the program's folder changed");
 }
@@ -605,6 +618,7 @@ fn the_test_program_without_an_exception_table_returns_14() {
     let original = test_program_bytes();
     // Data directory 3 is the exception table. Without it the loader registers no unwind data, so the stack walk finds
     // no function at its first frame, and check 14 returns 14.
+    titles::copy_title(&title);
     write_file(
         &title,
         "basic.exe",
@@ -617,7 +631,7 @@ fn the_test_program_without_an_exception_table_returns_14() {
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        "program returned 14\n"
+        format!("{DLL_START_LINES}{DLL_STOP_LINES}program returned 14\n")
     );
     assert_eq!(stderr(&output), "");
     assert_eq!(entries(&tmp), 0, "a run folder was left behind");
@@ -658,6 +672,8 @@ fn refused_programs_are_not_started_and_leave_nothing_behind() {
         let tmp = temp_folder(&root);
         let title = root.join("title");
         fs::create_dir_all(&title).expect("create the title folder");
+        // The DLLs sit beside the file, so an empty stdout shows that none of them started.
+        titles::copy_title(&title);
         write_file(&title, "refused.exe", &bytes);
         let before = file_bytes(&title);
 
