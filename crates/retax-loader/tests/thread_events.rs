@@ -99,6 +99,16 @@ fn routines_see_thread_starts_and_exits_once_forwarding_starts() {
     );
     assert!(!run_stop_routines(), "a second stop finds nothing to run");
     assert_eq!(events(), after_stop, "a second stop adds no event");
+
+    // A start after the last stop is accepted, and the stop after it reaches the routines again.
+    // SAFETY: `record` is sound to call on any thread until the process ends, which is what forwarding needs.
+    // The module value is passed on and never read.
+    unsafe { forward_thread_events(0x9abc, vec![record as TlsRoutine]) }
+        .expect("a start after a stop is accepted");
+    assert!(
+        run_stop_routines(),
+        "the stop after the restart runs the routines once"
+    );
 }
 
 /// The events that `record` has stored so far, as `(reason, thread id)` pairs, in the order they were stored.
@@ -117,9 +127,14 @@ fn pack(reason: u32, thread: u32) -> u64 {
 }
 
 /// Splits an event back into its reason and its thread id.
+#[allow(
+    clippy::expect_used,
+    reason = "pack puts one u32 in each half of the event, so neither conversion can fail"
+)]
 fn unpack(event: u64) -> (u32, u32) {
-    let reason = u32::try_from(event >> 32).unwrap_or(u32::MAX);
-    let thread = u32::try_from(event & u64::from(u32::MAX)).unwrap_or(u32::MAX);
+    let reason = u32::try_from(event >> 32).expect("the high 32 bits hold the reason");
+    let thread =
+        u32::try_from(event & u64::from(u32::MAX)).expect("the low 32 bits hold the thread id");
     (reason, thread)
 }
 

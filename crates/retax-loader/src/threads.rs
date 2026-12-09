@@ -244,7 +244,17 @@ static THREAD_CALLBACK: TlsRoutine = on_thread_event;
 ///
 /// # Safety
 ///
-/// Each routine must be sound to call with `(module, reason, null)` on any thread, until the process ends.
+/// Each routine must be sound to call with `(module, reason, null)` on any thread, until the process ends. It must
+/// also tolerate these calls:
+///
+/// - A call that arrives after `run_stop_routines` has returned. A callback that was already running on another
+///   thread can still reach a routine after the stop.
+/// - A call that overlaps a call on another thread, so the two run at the same time.
+/// - A call that re-enters the routine on the same thread. For example, a routine that calls `ExitProcess` makes
+///   Windows call the process-detach path again, and that calls the routine again.
+/// - A thread-detach that arrives after the process-detach call.
+///
+/// The program's image must stay mapped for the rest of the process, because a late call lands in its code.
 pub unsafe fn forward_thread_events(
     module: usize,
     routines: Vec<TlsRoutine>,
@@ -265,7 +275,10 @@ pub unsafe fn forward_thread_events(
 
 /// Calls the stored routines with `DLL_PROCESS_DETACH` and stops forwarding. Returns `false` if forwarding is
 /// not active, so only the first stop does any work. A callback that was already running on another thread may
-/// still call a routine after this returns.
+/// still call a routine after this returns. A routine must tolerate a call that arrives late, a call that overlaps
+/// a call on another thread, a call that re-enters it on the same thread, and a thread-detach that arrives after
+/// this process-detach call. The program's image must stay mapped for the rest of the process, because a late call
+/// lands in its code.
 #[must_use]
 pub fn run_stop_routines() -> bool {
     stop_forwarding()
@@ -299,8 +312,9 @@ unsafe fn call_all(stored: *const Routines, reason: u32) {
     }
 }
 
-/// The TLS callback for the process and for every thread. Windows calls it under its loader lock, so it does
-/// not panic, allocate or block. It forwards thread starts and exits, and the process detach.
+/// The TLS callback for the process and for every thread. Windows calls it under the loader lock. retax's own code
+/// here does not panic, allocate or block. It forwards thread starts and exits, and the process detach. The
+/// program's routines run inside this call, so they must not block under the loader lock either.
 ///
 /// # Safety
 ///
@@ -384,6 +398,120 @@ mod tests {
         assert_eq!(
             err,
             LoadError::Helper("the helper folder is not an absolute path".to_string())
+        );
+    }
+}
+
+/// Tests the callback itself, by calling `on_thread_event` on the test thread. Forwarding is process-wide, so this
+/// module's one test is the only test in this process that starts it.
+#[cfg(test)]
+mod callback_tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+
+    use super::*;
+
+    /// The reason that the Windows SDK defines as `DLL_PROCESS_VERIFIER`. windows-sys 0.101 does not export it.
+    const DLL_PROCESS_VERIFIER: u32 = 4;
+
+    /// The most reasons that `record` keeps. Later ones are dropped.
+    const CAPACITY: usize = 16;
+
+    /// The reasons that `record` stored, in the order it stored them.
+    static REASONS: [AtomicU32; CAPACITY] = [const { AtomicU32::new(0) }; CAPACITY];
+
+    /// How many calls `record` has stored. This can be more than `CAPACITY`.
+    static CURSOR: AtomicUsize = AtomicUsize::new(0);
+
+    /// The id of the test thread. The test harness starts and stops other threads while forwarding is active,
+    /// so `record` ignores the calls from every other thread.
+    static TEST_THREAD: AtomicU32 = AtomicU32::new(0);
+
+    /// The routine under test. It stores the reason of each call that comes from the test thread. It only uses
+    /// atomics, so it does not panic, allocate or block.
+    ///
+    /// # Safety
+    ///
+    /// Forwarding calls this with the arguments that `forward_thread_events` documents. It reads neither pointer.
+    unsafe extern "system" fn record(_module: *mut c_void, reason: u32, _reserved: *mut c_void) {
+        if current_thread() != TEST_THREAD.load(Ordering::Acquire) {
+            return;
+        }
+        let slot = CURSOR.fetch_add(1, Ordering::AcqRel);
+        if let Some(stored) = REASONS.get(slot) {
+            stored.store(reason, Ordering::Release);
+        }
+    }
+
+    /// The id of the calling thread.
+    fn current_thread() -> u32 {
+        // SAFETY: GetCurrentThreadId takes no arguments and only reads the calling thread's id.
+        unsafe { GetCurrentThreadId() }
+    }
+
+    /// Calls the callback on the calling thread with `reason`, as Windows calls it for a thread or process event.
+    fn deliver(reason: u32) {
+        // SAFETY: the callback reads neither pointer argument, and `reason` is one of the reason codes that Windows
+        // defines. The call runs on the test thread, and forwarding, if it is active, calls `record`, which is sound
+        // on any thread.
+        unsafe { on_thread_event(null_mut(), reason, null_mut()) };
+    }
+
+    /// The reasons that `record` has stored so far, in order.
+    fn recorded() -> Vec<u32> {
+        let count = CURSOR.load(Ordering::Acquire).min(CAPACITY);
+        REASONS
+            .iter()
+            .take(count)
+            .map(|stored| stored.load(Ordering::Acquire))
+            .collect()
+    }
+
+    #[test]
+    fn the_callback_forwards_thread_starts_and_exits_and_only_the_first_process_detach() {
+        TEST_THREAD.store(current_thread(), Ordering::Release);
+        // SAFETY: `record` is sound to call on any thread until the process ends, which is what forwarding needs.
+        // The module value is passed on and never read.
+        unsafe { forward_thread_events(0x1234, vec![record as TlsRoutine]) }
+            .expect("forwarding starts");
+
+        deliver(DLL_THREAD_ATTACH);
+        assert_eq!(
+            recorded(),
+            [DLL_THREAD_ATTACH],
+            "a thread start reaches the routine once"
+        );
+
+        deliver(DLL_THREAD_DETACH);
+        assert_eq!(
+            recorded(),
+            [DLL_THREAD_ATTACH, DLL_THREAD_DETACH],
+            "a thread exit reaches the routine once"
+        );
+
+        deliver(DLL_PROCESS_ATTACH);
+        deliver(DLL_PROCESS_VERIFIER);
+        assert_eq!(
+            recorded(),
+            [DLL_THREAD_ATTACH, DLL_THREAD_DETACH],
+            "process attach and the verifier reason reach no routine"
+        );
+
+        deliver(DLL_PROCESS_DETACH);
+        assert_eq!(
+            recorded(),
+            [DLL_THREAD_ATTACH, DLL_THREAD_DETACH, DLL_PROCESS_DETACH],
+            "the first process detach reaches the routine once"
+        );
+
+        // The stop has cleared forwarding, so a second process detach reaches no routine.
+        deliver(DLL_PROCESS_DETACH);
+        assert_eq!(
+            recorded(),
+            [DLL_THREAD_ATTACH, DLL_THREAD_DETACH, DLL_PROCESS_DETACH],
+            "a second process detach reaches no routine"
         );
     }
 }
