@@ -96,6 +96,62 @@ fn per_thread_data_reaches_threads_before_and_after_the_load() {
     assert_eq!(dll_count(&folder), 3, "each load wrote one DLL");
 }
 
+#[test]
+fn two_helper_dlls_keep_their_own_per_thread_data() {
+    let first_template: Vec<u8> = (1..=48).collect();
+    let second_template = vec![0x77u8; 16];
+
+    let folder = fresh_dir();
+    let first = load_helper(&folder, &first_template, 0).expect("the first helper DLL loads");
+    let second = load_helper(&folder, &second_template, 0).expect("the second helper DLL loads");
+    assert_ne!(
+        first.slot(),
+        second.slot(),
+        "the two helper DLLs have different slots"
+    );
+
+    // SAFETY: the test body runs on a thread that Rust's test harness started, a normal thread start.
+    let first_on_loader = unsafe { first.data_on_this_thread() };
+    assert_eq!(
+        first_on_loader,
+        Some(first_template.clone()),
+        "the loading thread has the first DLL's data"
+    );
+    // SAFETY: the test body runs on a thread that Rust's test harness started, a normal thread start.
+    let second_on_loader = unsafe { second.data_on_this_thread() };
+    assert_eq!(
+        second_on_loader,
+        Some(second_template.clone()),
+        "the loading thread has the second DLL's data"
+    );
+
+    // Thread C is created after both loads. Both handles move into it and come back, so both modules
+    // stay loaded until the test ends.
+    let thread_c = thread::spawn(move || {
+        // SAFETY: thread C was started by `thread::spawn` after both loads, a normal thread start.
+        let first_data = unsafe { first.data_on_this_thread() };
+        // SAFETY: thread C was started by `thread::spawn` after both loads, a normal thread start.
+        let second_data = unsafe { second.data_on_this_thread() };
+        (first_data, second_data, first, second)
+    });
+    let (first_on_thread, second_on_thread, _first, _second) =
+        thread_c.join().expect("thread C does not panic");
+    assert_eq!(
+        first_on_thread,
+        Some(first_template.clone()),
+        "a thread created after the loads has the first DLL's data"
+    );
+    assert_eq!(
+        second_on_thread,
+        Some(second_template.clone()),
+        "a thread created after the loads has the second DLL's data"
+    );
+    assert_ne!(
+        first_on_thread, second_on_thread,
+        "the two DLLs do not share data"
+    );
+}
+
 /// A new, empty folder under this test target's temp folder, which Cargo sets for integration tests.
 /// The DLLs are unloaded when the test's handles drop, after the checks, so this test does not remove the folder.
 fn fresh_dir() -> PathBuf {

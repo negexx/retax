@@ -27,8 +27,8 @@ const FIXUP_LEN: u64 = 8;
 const PAGE_SIZE: u64 = 0x1000;
 /// The index of the exception directory.
 const EXCEPTION_DIRECTORY: usize = 3;
-/// The protections that let Windows read a table: read-only, read-write, and the two that also execute. `PAGE_EXECUTE`
-/// alone and `PAGE_NOACCESS` do not let it read.
+/// The protections that count as readable for a table or an unwind info: read-only, read-write, and the two that also
+/// execute. `PAGE_EXECUTE` alone and `PAGE_NOACCESS` do not count.
 const READABLE: [u32; 4] = [
     PAGE_READONLY,
     PAGE_READWRITE,
@@ -209,6 +209,11 @@ pub fn protection_plan(pe: &PeFile) -> Result<Vec<Protection>, LoadError> {
 /// but the handler's own exception data after that address is not checked. A chain of chained entries is followed, up
 /// to 32 of them: each chained entry's code range and its unwind info are checked the same way as the entry's own.
 ///
+/// `plan` is the module's protection plan, from `protection_plan`. Windows reads the unwind infos once the pages have
+/// these protections, so each header, its codes with their padding and the handler address or chained entry after them, of
+/// every unwind info in a chain too, must lie in memory that the plan lets it read. The handler's own exception data is not
+/// checked for this either. Whether the table itself can be read is `check_table_readable`'s check.
+///
 /// # Errors
 ///
 /// Returns `OutOfBounds("image")` if `image` is not `SizeOfImage` bytes long. Returns `OutOfBounds("exception table")`
@@ -219,10 +224,22 @@ pub fn protection_plan(pe: &PeFile) -> Result<Vec<Protection>, LoadError> {
 /// multiple of 12, if the table's RVA is not a multiple of 4, if an unwind info's RVA is not a multiple of 4, if an
 /// unwind info's version is not 1 or 2, if a code has an opcode that the loader does not know for its version or an
 /// operation info that its opcode does not allow, if an unwind info has both a handler and a chained entry, if a chain
-/// has more than 32 chained entries or comes back to an unwind info it already reached, or if the entries are not
-/// sorted by begin address or two of them overlap. The loader refuses disorder because a lookup over the table would
-/// miss entries.
-pub fn exception_table(pe: &PeFile, image: &[u8]) -> Result<Option<(u32, u32)>, LoadError> {
+/// has more than 32 chained entries or comes back to an unwind info it already reached, if a byte of an unwind info's
+/// header, codes with their padding, handler address or chained entry does not count as readable, or if the entries are not
+/// sorted by begin address or two of them overlap. The loader refuses disorder because a lookup over the table would miss
+/// entries.
+///
+/// A byte counts as readable only if a range of `plan` covers it with a protection that allows a read, so a byte that no
+/// range covers, such as one in a page between or after the sections, does not. The ranges of `plan` must not overlap, as
+/// `protection_plan` guarantees. Each part of an unwind info is checked for this before its bytes are used: the header
+/// before the version and flag checks, the codes before the opcode checks, and the handler address or chained entry before
+/// the handler address and chain checks. The alignment check and the checks against the image's end still come first. A
+/// part that passes those and does not count as readable is refused for that, even if its bytes are malformed too.
+pub fn exception_table(
+    pe: &PeFile,
+    image: &[u8],
+    plan: &[Protection],
+) -> Result<Option<(u32, u32)>, LoadError> {
     // The bounds are measured against the image's length, which must be `SizeOfImage`. A length that does not fit in
     // `u64` is refused too.
     let size = u64::try_from(image.len()).map_err(|_| LoadError::OutOfBounds("image"))?;
@@ -262,7 +279,7 @@ pub fn exception_table(pe: &PeFile, image: &[u8]) -> Result<Option<(u32, u32)>, 
     for bytes in table.chunks_exact(entry_len) {
         let function = runtime_function(bytes).ok_or_else(outside)?;
         check_code_range(&function, size)?;
-        check_chain(image, size, &function)?;
+        check_chain(image, size, plan, &function)?;
         // An entry that begins before the previous entry ends either overlaps it or is out of order, because
         // each entry's begin is below its end.
         if previous_end.is_some_and(|end| function.begin_rva < end) {
@@ -300,19 +317,32 @@ pub(crate) fn check_table_readable(pe: &PeFile, plan: &[Protection]) -> Result<(
         return Ok(());
     };
     let end = end.min(pe.size_of_image);
-    let mut at = directory.rva;
+    if is_readable(plan, u64::from(directory.rva), u64::from(end)) {
+        Ok(())
+    } else {
+        Err(unreadable())
+    }
+}
+
+/// Whether every byte of `[start, end)` counts as readable. A byte does only if a range of `plan` covers it with a
+/// protection that allows a read. So a byte that no range covers does not, although `Reservation` commits it read-write and
+/// `protect` leaves it so. The bytes may cross from one readable range into another. A range with `start >= end` is true.
+fn is_readable(plan: &[Protection], start: u64, end: u64) -> bool {
+    let mut at = start;
     while at < end {
         let covering = plan.iter().find(|range| {
             READABLE.contains(&range.flags)
                 && at
-                    .checked_sub(range.rva)
-                    .is_some_and(|offset| offset < range.size)
+                    .checked_sub(u64::from(range.rva))
+                    .is_some_and(|offset| offset < u64::from(range.size))
         });
-        let range = covering.ok_or_else(unreadable)?;
-        // `range` holds `at`, so its end is past `at`. The walk goes on from there, and ends at the end of the table.
-        at = range.rva.saturating_add(range.size);
+        let Some(range) = covering else {
+            return false;
+        };
+        // `range` holds `at`, so its end is past `at`. The walk goes on from there.
+        at = u64::from(range.rva).saturating_add(u64::from(range.size));
     }
-    Ok(())
+    true
 }
 
 /// The `RUNTIME_FUNCTION` at the start of `bytes`: its begin RVA, its end RVA and the RVA of its unwind info.
@@ -347,13 +377,18 @@ fn check_code_range(function: &RuntimeFunction, size: u64) -> Result<(), LoadErr
 /// Returns the errors of `check_unwind_info` and `check_code_range` for each link. Returns `Refused` with
 /// `the unwind info chain is too long or loops` if a link would be past `MAX_CHAIN_LINKS` or would reach an unwind info
 /// the chain has already reached.
-fn check_chain(image: &[u8], size: u64, function: &RuntimeFunction) -> Result<(), LoadError> {
+fn check_chain(
+    image: &[u8],
+    size: u64,
+    plan: &[Protection],
+    function: &RuntimeFunction,
+) -> Result<(), LoadError> {
     // The unwind infos that the chain has reached so far. The entry's own is `function.unwind_info_rva`, which is not
     // listed, so a chain that reaches it is caught by its own test. `Vec::new` does not allocate, so an entry without a
     // chain costs nothing here.
     let mut reached: Vec<u32> = Vec::new();
     let mut rva = function.unwind_info_rva;
-    while let Some(chained) = check_unwind_info(image, size, rva)? {
+    while let Some(chained) = check_unwind_info(image, size, plan, rva)? {
         check_code_range(&chained, size)?;
         if reached.len() >= MAX_CHAIN_LINKS
             || chained.unwind_info_rva == function.unwind_info_rva
@@ -370,12 +405,14 @@ fn check_chain(image: &[u8], size: u64, function: &RuntimeFunction) -> Result<()
 }
 
 /// Checks the unwind info at `rva` in an image of `size` bytes: its header and version, the codes that the header
-/// counts, and the handler address or chained entry that its flags announce. A handler address must be below `size`,
-/// but the handler's own exception data is not checked. Returns the chained entry if the flags set
-/// `UNW_FLAG_CHAININFO`, so that `check_chain` can follow it, and `None` otherwise.
+/// counts, and the handler address or chained entry that its flags announce. Each of these is refused if `plan` does not
+/// let Windows read it, before its bytes are used. A handler address must be below `size`, but the handler's own
+/// exception data is not checked. Returns the chained entry if the flags set `UNW_FLAG_CHAININFO`, so that `check_chain`
+/// can follow it, and `None` otherwise.
 fn check_unwind_info(
     image: &[u8],
     size: u64,
+    plan: &[Protection],
     rva: u32,
 ) -> Result<Option<RuntimeFunction>, LoadError> {
     if !rva.is_multiple_of(4) {
@@ -384,7 +421,16 @@ fn check_unwind_info(
         ));
     }
     let outside = || LoadError::OutOfBounds("exception table");
+    let unreadable =
+        || LoadError::Refused("an unwind info is in memory that cannot be read".to_string());
     let header = bytes_at(image, u64::from(rva), UNWIND_INFO_HEADER_LEN).ok_or_else(outside)?;
+    // The codes start after the header.
+    let code_start = u64::from(rva)
+        .checked_add(UNWIND_INFO_HEADER_LEN)
+        .ok_or_else(outside)?;
+    if !is_readable(plan, u64::from(rva), code_start) {
+        return Err(unreadable());
+    }
     let [first, _, codes, _] = <[u8; 4]>::try_from(header).map_err(|_| outside())?;
     // The version is in the low three bits of the first byte, and the flags are in the high five.
     let version = first & 0x07;
@@ -415,22 +461,32 @@ fn check_unwind_info(
     if tail > size {
         return Err(outside());
     }
-    // The codes start after the header and take `codes` slots, which the tail check has shown lie inside the image.
-    let code_start = u64::from(rva)
-        .checked_add(UNWIND_INFO_HEADER_LEN)
-        .ok_or_else(outside)?;
+    // The codes take `codes` slots from `code_start`, which the tail check has shown lie inside the image.
     let code_len = u64::from(codes).checked_mul(2).ok_or_else(outside)?;
     let unwind_codes = bytes_at(image, code_start, code_len).ok_or_else(outside)?;
+    // The read runs to `tail`, so it covers the padding slot after an odd count of codes.
+    if !is_readable(plan, code_start, tail) {
+        return Err(unreadable());
+    }
     check_unwind_codes(unwind_codes, codes, version)?;
+    // What follows the codes: a chained entry, a handler address or nothing.
+    let tail_len = if has_chain {
+        u64::from(RUNTIME_FUNCTION_LEN)
+    } else if has_handler {
+        HANDLER_ADDRESS_LEN
+    } else {
+        return Ok(None);
+    };
+    let bytes = bytes_at(image, tail, tail_len).ok_or_else(outside)?;
+    let tail_end = tail.checked_add(tail_len).ok_or_else(outside)?;
+    if !is_readable(plan, tail, tail_end) {
+        return Err(unreadable());
+    }
     if has_chain {
-        let bytes = bytes_at(image, tail, u64::from(RUNTIME_FUNCTION_LEN)).ok_or_else(outside)?;
         return Ok(Some(runtime_function(bytes).ok_or_else(outside)?));
     }
-    if has_handler {
-        let bytes = bytes_at(image, tail, HANDLER_ADDRESS_LEN).ok_or_else(outside)?;
-        if u64::from(le_u32(bytes, 0).ok_or_else(outside)?) >= size {
-            return Err(outside());
-        }
+    if u64::from(le_u32(bytes, 0).ok_or_else(outside)?) >= size {
+        return Err(outside());
     }
     Ok(None)
 }

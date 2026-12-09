@@ -11,17 +11,21 @@ mod error;
 mod image;
 mod imports;
 mod memory;
+mod modules;
 mod process;
 mod threads;
 mod tls;
 
-pub use checks::{MAX_IMAGE_SIZE, check_supported, entry_rva};
+pub use checks::{MAX_IMAGE_SIZE, check_library, check_supported, entry_rva, library_entry_rva};
 pub use error::LoadError;
 pub use image::{Protection, exception_table, layout, protection_plan, relocate};
-pub use imports::{Slot, StandIn, Symbol, resolve_imports, system_resolver, write_slots};
-pub use process::{Loaded, load, quiet_crash_dialogs};
+pub use imports::{
+    Slot, StandIn, Symbol, resolve_imports, resolve_libraries, system_resolver, write_slots,
+};
+pub use modules::{FindLibrary, MAX_MODULES, discovery_names, module_names};
+pub use process::{Loaded, load, load_with_libraries, quiet_crash_dialogs};
 pub use threads::{
-    HelperTls, TlsRoutine, forward_thread_events, load_helper, run_stop_routines,
+    DllEntry, HelperTls, TlsRoutine, forward_thread_events, load_helper, run_stop_routines,
     thread_events_open,
 };
 pub use tls::{
