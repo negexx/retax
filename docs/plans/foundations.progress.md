@@ -56,3 +56,18 @@ Ruling (branch review): import and delay-import tables are read to their null de
 Ruling (branch review): library and symbol names are reported exactly as stored in the file, even if one holds a path; "no absolute paths" means paths on this machine — a title whose import name embeds a build path would show it in the report.
 Branch review fixes: 96b7fe6 (check: cargo check, test (117 tests), clippy -D warnings, fmt --check -> pass; fix diff read by orchestrator, not sent back to the branch reviewer).
 Minor (branch review fix): a junction swapped in between the second --out check and the rename could still send the report into the folder.
+Note: the user asked to add all four lint rule sets (pedantic; unwrap/expect/indexing/panic; arithmetic_side_effects; allow_attributes_without_reason) before the PR. Done after the parallel minor fixes are merged, to avoid conflicts.
+Ruling: Export keeps every name that selects a function (names: Vec<String>) instead of the first one — a loader must resolve each — the parser's public type changed.
+Minors fixed (user request): parser d03223f..0729488 merged in 05bf717; command 623bd6e..4f7b581; lint rules 36e510c, f033a33 (check: test (140), clippy -D warnings, fmt, test-program fmt and clippy -> pass).
+Still open, noticed while fixing and not changed: a name whose function has RVA 0 is dropped; forwarder exports are returned as plain RVAs; SizeOfHeaders is not checked against the input length; a data directory with size 0 and a non-zero RVA counts as absent; the explicit symlink skip in collect is redundant on Windows; the "output path changed during the run" branch has no test.
+Command minors review: 2 majors (the folder hold needs list permission; nothing tests the guard where it is used) and 3 minors, all being fixed.
+Command review findings fixed: 986c49e, 4c679d8, ea8ebb3, 4422643 (check: test (145), clippy -D warnings, fmt -> pass). Minor left: two tests expect a Vec capacity of exactly 4, which the pinned toolchain gives.
+Parser minors review: pass. Its coverage major is closed by the separate command review. Its minors are accepted as designed.
+Found by that review, from the slice itself: 196 of 4,453 binaries under Program Files are rejected for their exception directory. All are .NET images whose table ends with a 4-byte 0xFFFFFFFF terminator.
+Ruling: accept a size of 12n+4 only when those 4 bytes are 0xFFFFFFFF; other remainders stay Malformed — it covers every real case seen and keeps corruption detection — a file with another kind of padding would still be rejected.
+Lint review: pass. Minors accepted: test files also allow arithmetic_side_effects, each with a reason; the lint table is repeated in test-titles/basic, which is its own workspace.
+Open for the owner: the enabled rules do not catch assert!, unreachable!, todo!, split_at, shifts, pow or string slicing. No library or command code has such a panic today.
+Exception terminator fixed: 7fa65c3 (check: test, clippy -D warnings, fmt -> pass). Each Program Files folder inspected: 4,507 files, no exception directory errors.
+Noticed, not changed: one subfolder that cannot be read stops the whole inspection with no report; a UPX-packed program is reported as "export directory RVA is outside the image" although the RVA only lacks file data.
+Exception fix review: pass. Its spec and plan point and its three test points are done (bbb9599).
+Folder guard re-review: no blockers. Ruling: the write-only-folder case (add files allowed, attributes not) is minor, not major — it needs a hand-built permission list and fails with an error, as before — fixed by naming the failing step and stating the requirement. Its two test points are fixed. Left: a folder without SYNCHRONIZE is refused before the scan, as before.

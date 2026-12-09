@@ -83,6 +83,10 @@ Dependencies: `serde` and `serde_json` only.
 - `inspect` writes the report to a temporary file beside `--out` and renames it, so a link at `--out` cannot lead the write into the inspected folder.
 - If the folder or `--out` is on a network path, both must be on the same server and share.
 - A file over 1 GiB is not read. It appears in the report with an error.
+- `inspect` picks files by the text after the last dot, ignoring case and trailing dots and spaces, so `a.DLL`, `a.dll.` and `.dll` are all reported.
+- `inspect` says "folder not found" only for a missing folder or a file. Any other problem with the folder is reported as "cannot check folder".
+- The folder `--out` is in must let you add files and read their attributes. If only the final rename fails, the error says "cannot replace the report".
+- An exception directory may end with the 4-byte `0xFFFFFFFF` marker that .NET compiled images add. It is not counted as an entry. Any other size that is not a multiple of 12 is still an error.
 - Library and symbol names are reported as the file stores them, even if one holds a path. "No absolute paths" means paths on the machine that runs `inspect`.
 
 ## Open questions
