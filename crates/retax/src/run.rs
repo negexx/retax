@@ -17,6 +17,9 @@ use crate::stand_ins;
 /// The file in the run folder where the child records what it did.
 const STATUS_FILE: &str = "status";
 
+/// The most of the status file that is read. The child writes two short lines, so a longer file is cut here.
+const STATUS_LIMIT: u64 = 4096;
+
 /// The removal of the run folder is tried this many times, with `REMOVE_WAIT` between tries. A child's helper DLL can
 /// stay mapped for a moment after the child exits.
 const REMOVE_TRIES: u32 = 50;
@@ -37,33 +40,47 @@ pub enum Outcome {
 
 /// Decides how a program ended, from the child's status file and its exit code.
 ///
-/// The first `returned N` line whose `N` is a u32 is the program's result. A `loaded` line without
-/// one means the program started and then ended. Its exit code is a crash when it is `0xC000_0000`
-/// or more (an NTSTATUS exception), or `0x8000_0003` (a breakpoint). A missing exit code is a crash
-/// too. With no `loaded` line, the program never started.
+/// The first `returned N` line whose `N` is a u32 is the program's result, but only when the child exits with
+/// 0. With any other exit code, a crash code makes the outcome `Crashed`, and any other code means the program
+/// ended itself. A crash code is `0xC000_0000` or more (an NTSTATUS exception), or one of `0x8000_0001` to
+/// `0x8000_0004` (a guard page, a misalignment, a breakpoint or a single step). A missing exit code is a crash
+/// too. Without a `returned` line, a `loaded` line means the program started and then ended, and its exit code
+/// decides as above. With neither line, the program never started.
 pub fn classify(status: &str, exit_code: Option<i32>) -> Outcome {
+    let code = exit_code.map_or(u32::MAX, i32::cast_unsigned);
     let returned = status
         .lines()
         .find_map(|line| line.strip_prefix("returned ")?.parse::<u32>().ok());
-    if let Some(value) = returned {
+    if let (Some(0), Some(value)) = (exit_code, returned) {
         return Outcome::Returned(value);
     }
-    if !status.lines().any(|line| line == "loaded") {
+    if returned.is_none() && !status.lines().any(|line| line == "loaded") {
         return Outcome::NotLoaded;
     }
-    let code = exit_code.map_or(u32::MAX, i32::cast_unsigned);
-    if code >= 0xC000_0000 || code == 0x8000_0003 {
+    if is_crash_code(code) {
         Outcome::Crashed(code)
     } else {
         Outcome::EndedItself(code)
     }
 }
 
-/// Runs `program` in a child process and reports how it ended. A program that is not a file is reported before any
-/// child starts.
+/// Whether an exit code is a crash: an NTSTATUS exception (`0xC000_0000` or more), or one of `0x8000_0001` to
+/// `0x8000_0004`, which are the guard page, misalignment, breakpoint and single step.
+fn is_crash_code(code: u32) -> bool {
+    code >= 0xC000_0000 || (0x8000_0001..=0x8000_0004).contains(&code)
+}
+
+/// Runs `program` in a child process and reports how it ended. A program that is not a file, or that is in the temp
+/// folder, is reported before any child starts.
 pub fn run_parent(program: &Path) -> ExitCode {
     if !program.is_file() {
         eprintln!("error: program not found");
+        return ExitCode::from(1);
+    }
+    if in_temp_folder(program) {
+        eprintln!(
+            "error: the program is in the temp folder, which retax uses for its own files; move it"
+        );
         return ExitCode::from(1);
     }
     match run_in_folder(program) {
@@ -75,12 +92,27 @@ pub fn run_parent(program: &Path) -> ExitCode {
     }
 }
 
+/// Whether the program's folder is the temp folder, where retax makes its run folders. The two folders are
+/// compared as canonical paths. If either one cannot be canonicalized, both are compared as given. A bare file
+/// name is in the working folder.
+fn in_temp_folder(program: &Path) -> bool {
+    let folder = match program.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let temp = env::temp_dir();
+    match (fs::canonicalize(folder), fs::canonicalize(&temp)) {
+        (Ok(folder), Ok(temp)) => folder == temp,
+        _ => folder == temp.as_path(),
+    }
+}
+
 /// Creates a run folder, runs the child in it, reads what the child recorded and removes the folder. The folder is
 /// removed even when the child cannot start, so no run leaves one behind.
 fn run_in_folder(program: &Path) -> Result<Outcome, String> {
     let folder = create_run_folder()?;
     let child = run_child_process(&folder, program);
-    let status = fs::read_to_string(folder.join(STATUS_FILE)).unwrap_or_default();
+    let status = File::open(folder.join(STATUS_FILE)).map_or_default(read_status);
     let removed = remove_run_folder(&folder);
     let code = child.map_err(|err| format!("cannot start the program: {err}"))?;
     if !removed {
@@ -219,6 +251,16 @@ fn read_limited(reader: impl Read, max_len: u64) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// Reads the first `STATUS_LIMIT` bytes of the status file, which the program can write to as well. A read error gives
+/// the empty text, which has no lines. Bytes that are not UTF-8 are replaced.
+fn read_status(reader: impl Read) -> String {
+    let mut bytes = Vec::new();
+    if reader.take(STATUS_LIMIT).read_to_end(&mut bytes).is_err() {
+        return String::new();
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 /// Writes one line to the status file. A failed write stops the child with exit code 1.
 fn record(status: &mut File, line: impl Display) -> Result<(), Stop> {
     writeln!(status, "{line}").map_err(|err| Stop {
@@ -241,7 +283,7 @@ mod tests {
 
     #[test]
     fn returned_line_counts_even_without_a_loaded_line() {
-        assert_eq!(classify("returned 7\n", None), Outcome::Returned(7));
+        assert_eq!(classify("returned 7\n", Some(0)), Outcome::Returned(7));
     }
 
     #[test]
@@ -281,6 +323,96 @@ mod tests {
     #[test]
     fn a_missing_exit_code_is_a_crash() {
         assert_eq!(classify("loaded\n", None), Outcome::Crashed(u32::MAX));
+    }
+
+    #[test]
+    fn returned_line_with_a_nonzero_exit_code_ended_itself() {
+        assert_eq!(
+            classify("loaded\nreturned 7\n", Some(3)),
+            Outcome::EndedItself(3)
+        );
+    }
+
+    #[test]
+    fn returned_line_with_a_crash_code_is_a_crash() {
+        assert_eq!(
+            classify("loaded\nreturned 7\n", Some(0xC000_0005_u32.cast_signed())),
+            Outcome::Crashed(0xC000_0005)
+        );
+    }
+
+    #[test]
+    fn returned_line_with_a_guard_page_code_is_a_crash() {
+        assert_eq!(
+            classify("loaded\nreturned 7\n", Some(0x8000_0001_u32.cast_signed())),
+            Outcome::Crashed(0x8000_0001)
+        );
+    }
+
+    #[test]
+    fn returned_line_with_no_exit_code_is_a_crash() {
+        assert_eq!(
+            classify("loaded\nreturned 7\n", None),
+            Outcome::Crashed(u32::MAX)
+        );
+    }
+
+    #[test]
+    fn guard_page_misalignment_breakpoint_and_single_step_are_crashes() {
+        for code in [0x8000_0001_u32, 0x8000_0002, 0x8000_0003, 0x8000_0004] {
+            assert_eq!(
+                classify("loaded\n", Some(code.cast_signed())),
+                Outcome::Crashed(code),
+                "exit code {code:#010x}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_codes_in_the_0x8000_range_ended_the_program_itself() {
+        assert_eq!(
+            classify("loaded\n", Some(0x8000_0005_u32.cast_signed())),
+            Outcome::EndedItself(0x8000_0005)
+        );
+    }
+
+    #[test]
+    fn a_status_file_is_read_whole_when_it_is_small() {
+        assert_eq!(
+            read_status(&b"loaded\nreturned 7\n"[..]),
+            "loaded\nreturned 7\n"
+        );
+    }
+
+    #[test]
+    fn a_status_file_past_the_cap_is_read_as_its_first_bytes() {
+        let file = (&b"loaded\n"[..]).chain(io::repeat(b'x').take(1024 * 1024));
+        let text = read_status(file);
+        assert_eq!(text.len(), 4096);
+        assert!(text.starts_with("loaded\n"));
+    }
+
+    #[test]
+    fn a_returned_line_past_the_cap_is_not_read() {
+        // The first 4096 bytes are "loaded" and 4089 x's, so the returned line after them is not read.
+        let mut file = String::from("loaded\n");
+        file.push_str(&"x".repeat(4089));
+        file.push_str("\nreturned 7\n");
+        assert_eq!(
+            classify(&read_status(file.as_bytes()), Some(0)),
+            Outcome::EndedItself(0)
+        );
+    }
+
+    #[test]
+    fn a_read_error_gives_no_status() {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("broken"))
+            }
+        }
+        assert_eq!(read_status(Broken), "");
     }
 
     #[test]

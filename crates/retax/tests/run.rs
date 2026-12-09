@@ -655,3 +655,30 @@ fn refused_programs_are_not_started_and_leave_nothing_behind() {
         );
     }
 }
+
+#[test]
+fn a_program_in_the_temp_folder_is_refused_before_anything_is_created() {
+    let root = fresh_dir("run", "in_temp_folder");
+    let folder = root.join("title");
+    fs::create_dir_all(&folder).expect("create the folder");
+    let bytes = program("retax_synthetic_ordinals.dll", &Import::Ordinal(1));
+    let path = write_file(&folder, "game.exe", &bytes);
+    let message =
+        "error: the program is in the temp folder, which retax uses for its own files; move it\n";
+
+    // TMP and TEMP name the program's own folder, so the run folder would be made beside the program.
+    let output = run(&root, &path, &folder);
+
+    assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+    assert_eq!(stderr(&output), message);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+    let contents = file_bytes(&folder);
+    assert_eq!(contents.len(), 1, "the folder holds {:?}", contents.keys());
+    assert_eq!(contents["game.exe"], bytes);
+
+    // A bare file name is in the working folder, so the same check applies from inside the folder.
+    let output = run(&folder, Path::new("game.exe"), &folder);
+    assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+    assert_eq!(stderr(&output), message);
+    assert_eq!(entries(&folder), 1, "a run folder was left behind");
+}
