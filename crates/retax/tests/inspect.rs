@@ -301,6 +301,45 @@ fn symlink_out_inside_the_folder_to_a_file_outside_is_refused() {
 }
 
 #[test]
+fn file_and_directory_links_and_junctions_in_the_folder_are_skipped() {
+    let root = fresh_dir("links_skipped");
+    let folder = root.join("title");
+    let outside = root.join("outside");
+    fs::create_dir_all(&folder).unwrap();
+    fs::create_dir_all(outside.join("pack")).unwrap();
+    fs::write(folder.join("real.dll"), b"x").unwrap();
+    fs::write(outside.join("file.dll"), b"x").unwrap();
+    fs::write(outside.join("pack").join("pack.dll"), b"x").unwrap();
+    std::os::windows::fs::symlink_file(outside.join("file.dll"), folder.join("file_link.dll"))
+        .unwrap();
+    std::os::windows::fs::symlink_dir(outside.join("pack"), folder.join("dir_link")).unwrap();
+    let junction = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(folder.join("junction"))
+        .arg(outside.join("pack"))
+        .output()
+        .expect("run mklink");
+    assert!(junction.status.success(), "stderr: {}", stderr(&junction));
+    let out = root.join("report.json");
+
+    let output = inspect(&root, &[path_str(&folder), "--out", path_str(&out)]);
+
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "inspected 1 files\n"
+    );
+    let report = read_report(&out);
+    let paths: Vec<&str> = report["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| file["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, ["real.dll"]);
+}
+
+#[test]
 fn existing_report_at_out_is_replaced_and_no_temporary_file_is_left() {
     let root = fresh_dir("replace_report");
     let folder = root.join("title");
