@@ -1,7 +1,7 @@
 # Plan: DLLs beside the program (`retax run` slice 3)
 
 Spec: `docs/specs/2026-12-09-sibling-dlls.md`, approved 2026-12-09. Issue #5. Mode: critical (unsafe loader code). Branch `ultraflow/sibling-dlls`.
-Status: draft, awaiting approval. Written by the planner (Opus 5.5); the orchestrator amended step 5 and step 9 to check every export of a DLL (spec criterion), and marked the two places where the plan reads the spec more narrowly (see "Notes").
+Status: approved by the owner on 2026-12-09. Written by the planner (Opus 5.5); the orchestrator amended step 5 and step 9 to check every export of a DLL (spec criterion), and marked the two places where the plan reads the spec more narrowly (see "Notes").
 
 ## Open questions
 
