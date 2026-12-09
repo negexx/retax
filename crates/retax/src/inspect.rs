@@ -215,7 +215,9 @@ fn is_pe_file(path: &Path) -> bool {
 }
 
 fn inspect_file(path: &Path, relative_path: String, max_len: u64) -> FileReport {
-    let too_large = fs::metadata(path).is_ok_and(|metadata| metadata.len() > max_len);
+    // Zero when the metadata cannot be read. Then nothing is reserved, and the file is read as before.
+    let len = fs::metadata(path).map_or(0, |metadata| metadata.len());
+    let too_large = len > max_len;
     if too_large {
         return FileReport {
             path: relative_path,
@@ -223,7 +225,7 @@ fn inspect_file(path: &Path, relative_path: String, max_len: u64) -> FileReport 
             error: Some(TOO_LARGE.to_string()),
         };
     }
-    match fs::File::open(path).and_then(|file| read_capped(file, max_len)) {
+    match fs::File::open(path).and_then(|file| read_capped(file, len, max_len)) {
         Err(err) => FileReport {
             path: relative_path,
             pe: None,
@@ -252,8 +254,14 @@ fn inspect_file(path: &Path, relative_path: String, max_len: u64) -> FileReport 
 
 /// Reads `reader` to its end, but no more than `max_len` bytes. Returns `None` when it holds more.
 /// It reads at most one byte past the limit, so an endless or growing input is never read in full.
-fn read_capped(reader: impl Read, max_len: u64) -> io::Result<Option<Vec<u8>>> {
+/// The buffer first reserves `size_hint`, the length the file reported, capped at `max_len`, so a
+/// large file is not read into a buffer that doubles as it grows.
+fn read_capped(reader: impl Read, size_hint: u64, max_len: u64) -> io::Result<Option<Vec<u8>>> {
     let mut bytes = Vec::new();
+    let capacity = usize::try_from(size_hint.min(max_len)).unwrap_or(0);
+    // The reservation is only a hint. If it fails, the read still runs, and read_to_end reports any
+    // allocation failure itself.
+    let _ = bytes.try_reserve_exact(capacity);
     reader
         .take(max_len.saturating_add(1))
         .read_to_end(&mut bytes)?;
@@ -296,20 +304,32 @@ mod tests {
 
     #[test]
     fn endless_input_is_cut_off_one_byte_past_the_limit() {
-        assert_eq!(read_capped(io::repeat(7), 4).unwrap(), None);
+        assert_eq!(read_capped(io::repeat(7), 0, 4).unwrap(), None);
     }
 
     #[test]
     fn input_of_exactly_the_limit_is_returned_whole() {
         assert_eq!(
-            read_capped(&b"0123"[..], 4).unwrap(),
+            read_capped(&b"0123"[..], 4, 4).unwrap(),
             Some(b"0123".to_vec())
         );
     }
 
     #[test]
     fn input_one_byte_past_the_limit_is_refused() {
-        assert_eq!(read_capped(&b"01234"[..], 4).unwrap(), None);
+        assert_eq!(read_capped(&b"01234"[..], 5, 4).unwrap(), None);
+    }
+
+    #[test]
+    fn buffer_is_sized_to_the_length_the_file_reported() {
+        let bytes = read_capped(&b"0123"[..], 4, 1024).unwrap().unwrap();
+        assert_eq!(bytes.capacity(), 4);
+    }
+
+    #[test]
+    fn buffer_is_never_sized_past_the_limit() {
+        let bytes = read_capped(&b"0123"[..], u64::MAX, 4).unwrap().unwrap();
+        assert_eq!(bytes.capacity(), 4);
     }
 
     #[test]
