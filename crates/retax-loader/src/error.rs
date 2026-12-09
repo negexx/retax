@@ -75,13 +75,6 @@ impl std::error::Error for LoadError {}
 
 /// Gives `Ok(())` for no errors, the error itself, unchanged, for exactly one, and `Err(Several(errors))`, with all
 /// of them in order, for more.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "called from modules.rs in step 8, which removes this attribute"
-    )
-)]
 pub(crate) fn combine(mut errors: Vec<LoadError>) -> Result<(), LoadError> {
     if errors.len() > 1 {
         return Err(LoadError::Several(errors));

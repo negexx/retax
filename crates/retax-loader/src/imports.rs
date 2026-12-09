@@ -241,11 +241,15 @@ pub(crate) fn escape_control(text: &str) -> String {
     escaped
 }
 
-/// Whether `name` may be given to Windows as a library name. A path separator or a colon can name a file
-/// anywhere, a NUL would end the name early, and a name over `MAX_LIBRARY_NAME_UNITS` is longer than a file
-/// name may be.
-fn is_plain_library_name(name: &str) -> bool {
-    !name.contains(['\\', '/', ':', '\0']) && name.encode_utf16().count() <= MAX_LIBRARY_NAME_UNITS
+/// Whether `name` may be given to Windows, or to a library finder, as a library name. A path separator or a colon can
+/// name a file anywhere, a NUL would end the name early, `.` and `..` name folders, the empty name names nothing, and a
+/// name over `MAX_LIBRARY_NAME_UNITS` is longer than a file name may be.
+pub(crate) fn is_plain_library_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(['\\', '/', ':', '\0'])
+        && name.encode_utf16().count() <= MAX_LIBRARY_NAME_UNITS
 }
 
 /// The bytes of `image` that a slot at `rva` occupies, or `None` if they do not all lie inside `image`.
@@ -382,9 +386,39 @@ fn proc_address(module: *mut c_void, name: *const u8) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Slot, address_is_in_folder, escape_control, in_folder, shares_a_slot, system_folder,
+        Slot, address_is_in_folder, escape_control, in_folder, is_plain_library_name,
+        shares_a_slot, system_folder,
     };
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+
+    #[test]
+    fn a_library_name_is_plain_only_when_it_cannot_name_a_path_or_end_early() {
+        let long = "a".repeat(255);
+        let too_long = "a".repeat(256);
+        // 255 units, of which one is a surrogate pair, is 256 units long.
+        let pair_too_long = format!("{}\u{1F600}", "a".repeat(254));
+        let pair_fits = format!("{}\u{1F600}", "a".repeat(253));
+        for (name, plain) in [
+            ("a.dll", true),
+            ("A.DLL", true),
+            ("x.y.z", true),
+            ("...", true),
+            (long.as_str(), true),
+            (pair_fits.as_str(), true),
+            ("", false),
+            (".", false),
+            ("..", false),
+            ("a\\b.dll", false),
+            ("..\\x.dll", false),
+            ("a/b.dll", false),
+            ("c:x.dll", false),
+            ("x\0.dll", false),
+            (too_long.as_str(), false),
+            (pair_too_long.as_str(), false),
+        ] {
+            assert_eq!(is_plain_library_name(name), plain, "the name {name:?}");
+        }
+    }
 
     #[test]
     fn an_address_is_in_the_system_folder_only_when_the_module_that_holds_it_is() {
