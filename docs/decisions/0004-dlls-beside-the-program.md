@@ -68,8 +68,8 @@ Step 1 of the plan read the reserved-argument rules from Microsoft's documentati
 - The end calls follow Windows. The DLLs run in reverse start order, then the program. Each module runs its thread routines, then its entry point.
 - Process detach reaches only the modules that have started.
 - When the run stops, no new thread event reaches a module. The stop then waits for the thread events that are running on other threads, and only then makes the end calls. So a DLL does not get both at once.
-- The wait ends after five seconds. Then the end calls are made anyway, so a thread event that never returns cannot hang the run. A stop made from inside a thread event does not wait for that event.
-- The detach that `ExitProcess` makes never waits. Windows holds the loader lock there, and the other threads have ended.
+- The wait ends after five seconds. Then the end calls are made anyway, so a thread event that never returns cannot hang the run. A stop made from inside a thread event does not wait for that event. A thread that ends inside a thread event stays counted, so the stop then waits the full five seconds.
+- The detach that `ExitProcess` makes never waits. Windows holds the loader lock there.
 - The stop keeps the routines until its wait is over. So if `ExitProcess` is called while it waits, the detach that `ExitProcess` makes gives the end calls. The test is `crates/retax-loader/tests/stop_exit.rs`, with the call made from a thread attach. A call from another thread is not tested with a real `ExitProcess`.
 - On build 26300, `ExitProcess` called from a thread detach routine ended the process with `0xC0000409` inside `ntdll`, before any process detach, with or without a stop. No module gets an end call then.
 - A thread that starts before the events open, and exits after they open, gives a DLL's entry point a thread detach. That entry point never saw the attach. The program's routines get the same call (ADR 0003).
@@ -103,7 +103,7 @@ Step 1 of the plan read the reserved-argument rules from Microsoft's documentati
 - At most 256 modules, counting the program. So at most 255 DLLs.
 - Each image is at most 1 GiB in `SizeOfImage`. The images together are at most 4 GiB, and the program counts.
 - Each DLL file is at most 1 GiB. The command checks the size before it reads the file. The loader has no per-file limit.
-- The DLL files together are at most 4 GiB. The program's file does not count. A DLL file that is rejected counts too.
+- The DLL files together are at most 4 GiB. The program's file does not count. A DLL file that is rejected counts too. The file that goes over a limit is read before it is refused.
 - The program and its DLLs import at most 1,048,576 functions together. That is also the parser's limit for one file. A DLL that would pass it is not admitted, and the search stops.
 - An import name is plain only if it has no `\`, `/`, `:` or NUL. It is at most 255 UTF-16 units. It is not empty, `.` or `..`. It does not end in `.` or a space, because Windows drops those and would open another file. The check is `is_plain_library_name`.
 - The spec gives a shorter rule. This ADR records the rule the code uses.
@@ -143,5 +143,5 @@ What we will revisit:
 
 - The thread-attach order for three or more DLLs. Add a test with three DLLs.
 - The TLS call at process detach on a return from the entry point, once its cause is known.
-- `ExitProcess` called from a thread routine of a DLL or of the program. No test covers it yet.
+- `ExitProcess` called from a thread routine of a DLL or of the program. Only a call from a thread attach is tested.
 - The limits, and the plain-name rule, if a real program needs more or the spec changes.

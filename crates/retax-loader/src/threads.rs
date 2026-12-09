@@ -507,11 +507,11 @@ pub fn thread_events_open() {
         // live `Routines`. Only its atomic `events` value is written through this reference.
         let events = &unsafe { &*stored }.events;
         // The routines stay stored while a stop waits, so this must not reopen what the stop closed. The exchange
-        // fails unless the events were never open.
+        // fails unless the events were never open. SeqCst: see `on_thread_event`.
         let _already_open_or_closed = events.compare_exchange(
             EVENTS_NOT_OPEN,
             EVENTS_OPEN,
-            Ordering::AcqRel,
+            Ordering::SeqCst,
             Ordering::Acquire,
         );
     }
@@ -542,9 +542,10 @@ pub(crate) fn mark_started(count: usize) {
 /// five seconds: then the calls are made anyway, and a notification that is still running overlaps them and may call a
 /// routine after this returns. So a caller must not hold a lock that a routine takes in a thread start or exit.
 ///
-/// The routines stay stored during the wait. If `ExitProcess` is called then, by one of those notifications or by
-/// another thread, the process detach that it causes makes the calls at once and this does not return, so the started
-/// modules are still stopped. Once this call has taken the routines, an `ExitProcess` on another thread can end this one
+/// The routines stay stored during the wait. If `ExitProcess` is called then, from a thread start or by another
+/// thread, the process detach that it causes makes the calls at once and this does not return, so the started
+/// modules are still stopped. A thread that ends inside a notification stays counted, so a later stop waits the full
+/// five seconds. Once this call has taken the routines, an `ExitProcess` on another thread can end this one
 /// before every call is made. Inside a thread exit, `ExitProcess` was seen to end the process in Windows itself, before
 /// any process detach, with or without a stop (build 26300, ADR 0004).
 ///
@@ -740,8 +741,8 @@ fn thread_events_are_open(stored: *const Routines) -> bool {
 /// call until it is taken off. Otherwise the load finds them not open, and no routine is called.
 ///
 /// The process detach here takes the routines at once, even while a stop is waiting, and never waits itself. Windows
-/// holds the loader lock, which a running notification may need, and at `ExitProcess` it has ended the other threads,
-/// which can leave the count above zero for good.
+/// holds the loader lock, which a running notification may need, and a thread that ended inside a notification leaves
+/// the count above zero for good.
 ///
 /// # Safety
 ///

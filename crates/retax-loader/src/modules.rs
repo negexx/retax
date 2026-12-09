@@ -19,16 +19,17 @@ use crate::imports::{escape_control, is_plain_library_name};
 
 /// Gives the bytes of the library with the given import name. `Ok(None)` says that the library is not beside the program,
 /// and `Err(reason)` says that it is refused. The loader calls it with a plain library name only, at most once for each
-/// name, ignoring ASCII case. The finder is not called once `MAX_MODULES`, `MAX_TOTAL_BYTES` or the cap on imported
-/// functions, `retax_pe::MAX_TOTAL_IMPORTS` for the program and its DLLs together, has been reached.
+/// name, ignoring ASCII case. The finder is not called after a cap has been reported: `MAX_MODULES`,
+/// `MAX_TOTAL_BYTES` or the cap on imported functions, `retax_pe::MAX_TOTAL_IMPORTS` for the program and its DLLs
+/// together.
 pub type FindLibrary<'a> = dyn FnMut(&str) -> Result<Option<Vec<u8>>, String> + 'a;
 
 /// The most modules in one run, which counts the program: the program and 255 DLLs. `MAX_TOTAL_BYTES` and the cap on
 /// imported functions are the other caps of a run, and the search stops at whichever is reached first.
 pub const MAX_MODULES: usize = 256;
 
-/// The most bytes of DLL files in one run, summed over every file that the finder gives, also one that is then
-/// rejected. The program is not counted. Like the other caps of a run, it is reported once, and then the search stops.
+/// The most bytes of DLL files in one run, summed over the files that the finder gives, also one that is then
+/// rejected. The file that goes over a cap is read before it is refused. The program is not counted. Like the other caps of a run, it is reported once, and then the search stops.
 pub(crate) const MAX_TOTAL_BYTES: u64 = 4 << 30;
 
 /// The program or one DLL.
