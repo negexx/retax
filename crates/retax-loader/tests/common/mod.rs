@@ -2,11 +2,11 @@
 
 #![allow(dead_code, reason = "each test file uses only some of these helpers")]
 
-use retax_pe::{DataDirectory, PeFile, Section};
+use retax_pe::{DataDirectory, PeFile, Relocation, RelocationBlock, Section};
 
 /// A small, valid x64 executable. It has `.text` at RVA 0x1000 and `.data` at RVA 0x2000, and one
-/// data directory: the base relocation table at RVA 0x2800. Its imports, relocations and exceptions
-/// are empty.
+/// data directory: the base relocation table at RVA 0x2800. Its imports and exceptions are empty, and
+/// its one relocation block holds a single DIR64 fixup on the page at RVA 0x1000.
 pub fn pe() -> PeFile {
     let data_directories = (0..16)
         .map(|index| {
@@ -54,7 +54,13 @@ pub fn pe() -> PeFile {
         delay_imports: Vec::new(),
         exports: None,
         tls: None,
-        relocations: Vec::new(),
+        relocations: vec![RelocationBlock {
+            page_rva: 0x1000,
+            entries: vec![Relocation {
+                kind: 10,
+                offset: 0,
+            }],
+        }],
         exceptions: Vec::new(),
     }
 }

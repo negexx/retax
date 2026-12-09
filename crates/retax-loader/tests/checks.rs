@@ -3,8 +3,8 @@
 mod common;
 
 use common::pe;
-use retax_loader::{LoadError, MAX_IMAGE_SIZE, check_supported, entry_rva};
-use retax_pe::{DataDirectory, ImportLibrary, PeFile, Relocation, RelocationBlock};
+use retax_loader::{LoadError, MAX_IMAGE_SIZE, check_supported, entry_rva, helper_dll};
+use retax_pe::{DataDirectory, ImportLibrary, PeFile, Relocation, RelocationBlock, parse};
 
 /// Changes one thing in a `PeFile`.
 type Change = fn(&mut PeFile);
@@ -53,12 +53,18 @@ fn each_refusal_gives_its_exact_message() {
         ("the program has no relocation information", |pe| {
             pe.data_directories.truncate(5);
         }),
-        ("the program has no relocation information", |pe| {
-            pe.data_directories[5].rva = 0;
-        }),
-        ("the program has no relocation information", |pe| {
-            pe.data_directories[5].size = 0;
-        }),
+        (
+            "data directory 5 has an address or a size but not both",
+            |pe| {
+                pe.data_directories[5].rva = 0;
+            },
+        ),
+        (
+            "data directory 5 has an address or a size but not both",
+            |pe| {
+                pe.data_directories[5].size = 0;
+            },
+        ),
         ("unsupported relocation type 3", |pe| {
             pe.relocations = fixup(3);
         }),
@@ -167,4 +173,87 @@ fn the_entry_point_must_be_inside_the_image() {
 
     pe.entry_point_rva = 0x2FFF;
     assert_eq!(entry_rva(&pe), Ok(0x2FFF));
+}
+
+#[test]
+fn a_delay_import_directory_is_refused_even_when_no_delay_import_is_listed() {
+    // A zero first descriptor lists no delay imports, but the directory still has an RVA and a size.
+    let mut pe = pe();
+    pe.data_directories[13] = DataDirectory {
+        rva: 0x2900,
+        size: 32,
+    };
+    assert_eq!(
+        check_supported(&pe),
+        refused("the program has delay-loaded imports")
+    );
+}
+
+#[test]
+fn a_table_with_only_an_rva_or_only_a_size_is_refused() {
+    let rva_only = DataDirectory {
+        rva: 0x2800,
+        size: 0,
+    };
+    let size_only = DataDirectory { rva: 0, size: 12 };
+    for index in [1, 3, 5, 9, 13] {
+        for dir in [rva_only, size_only] {
+            let mut pe = pe();
+            pe.data_directories[index] = dir;
+            assert_eq!(
+                check_supported(&pe),
+                refused(&format!(
+                    "data directory {index} has an address or a size but not both"
+                )),
+                "directory {index} set to {dir:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_program_whose_other_tables_are_complete_is_accepted() {
+    let mut pe = pe();
+    pe.data_directories[1] = DataDirectory {
+        rva: 0x2100,
+        size: 40,
+    };
+    pe.data_directories[3] = DataDirectory {
+        rva: 0x2400,
+        size: 24,
+    };
+    pe.data_directories[9] = DataDirectory {
+        rva: 0x2600,
+        size: 40,
+    };
+    assert_eq!(check_supported(&pe), Ok(()));
+}
+
+#[test]
+fn a_relocation_directory_with_no_fixups_is_refused() {
+    // The parser drops padding entries and empty blocks, so a directory that holds only those has no
+    // fixups to list.
+    let mut pe = pe();
+    pe.relocations = Vec::new();
+    assert_eq!(
+        check_supported(&pe),
+        refused("the program has no relocation information")
+    );
+}
+
+#[test]
+fn a_parsed_delay_directory_with_a_zero_first_descriptor_is_refused() {
+    // The helper DLL sets the DLL bit, so the test clears it (Characteristics at 0x56) for the check to
+    // reach the delay-import test. Data directory 13 is at 0x130. Its RVA 0x1040 is the helper's empty
+    // import descriptor, which is all zero.
+    let mut bytes = helper_dll(&[], 0).expect("an empty template is accepted");
+    bytes[0x56..0x58].copy_from_slice(&0x0022u16.to_le_bytes());
+    bytes[0x130..0x134].copy_from_slice(&0x1040u32.to_le_bytes());
+    bytes[0x134..0x138].copy_from_slice(&20u32.to_le_bytes());
+    let pe = parse(&bytes).expect("the patched helper DLL parses");
+    assert!(pe.delay_imports.is_empty(), "the first descriptor is zero");
+    assert_eq!(
+        check_supported(&pe),
+        refused("the program has delay-loaded imports")
+    );
 }
