@@ -11,15 +11,25 @@
 
 mod common;
 
-use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::thread;
-use std::time::Duration;
 
-use common::{file_bytes, fresh_dir, stderr, test_program};
+use common::library::{EntrySpec, ExportSpec, ImportSpec, LibrarySpec, library, offsets};
+use common::{file_bytes, fresh_dir, path_str, stderr, test_program, titles};
 use retax_pe::PeFile;
+
+/// The lines that the test program's DLLs print before the program runs, in the order that Windows uses.
+const DLL_START_LINES: &str = "retax_test_lower: tls start\n\
+    retax_test_lower: start\n\
+    retax_test_upper: start\n";
+
+/// The lines that the test program's DLLs print after the program returns, in reverse start order. The `tls stop` line on
+/// this path is retax's choice: native Windows was seen not to make that call when the program returns from its entry
+/// point. See `docs/decisions/0004-dlls-beside-the-program.md`.
+const DLL_STOP_LINES: &str = "retax_test_upper: stop\n\
+    retax_test_lower: tls stop\n\
+    retax_test_lower: stop\n";
 
 /// The import that a hand-made program calls from its entry point.
 enum Import {
@@ -402,6 +412,486 @@ fn a_program_that_returns_has_its_result_reported_and_its_folder_is_not_written(
     assert_eq!(file_bytes(&title), before, "the program's folder changed");
 }
 
+/// A DLL built by hand, with `entry` as its start routine and one export, `value`, which returns 0x5151.
+fn dll(entry: EntrySpec) -> Vec<u8> {
+    library(&LibrarySpec {
+        exports: vec![ExportSpec::Returns {
+            name: Some("value".to_string()),
+            ordinal: 1,
+            value: 0x5151,
+        }],
+        imports: Vec::new(),
+        entry,
+        tls: None,
+        exceptions: false,
+    })
+}
+
+#[test]
+fn a_dll_beside_the_program_answers_its_import() {
+    // The DLL's file name differs from the import name in case only.
+    let root = fresh_dir("run", "beside");
+    let tmp = temp_folder(&root);
+    let title = root.join("title");
+    fs::create_dir_all(&title).expect("create the title folder");
+    let bytes = program("retax_beside.dll", &Import::Name("value"));
+    let path = write_file(&title, "beside.exe", &bytes);
+    write_file(&title, "Retax_Beside.DLL", &dll(EntrySpec::None));
+    let before = file_bytes(&title);
+
+    let output = run(&root, &path, &tmp);
+
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "program returned 20817\n"
+    );
+    assert_eq!(stderr(&output), "");
+    assert_eq!(entries(&tmp), 0, "a run folder was left behind");
+    assert_eq!(file_bytes(&title), before, "the program's folder changed");
+}
+
+#[test]
+fn a_dll_whose_start_routine_fails_is_named_and_the_program_is_not_started() {
+    let root = fresh_dir("run", "start_failure");
+    let tmp = temp_folder(&root);
+    let title = root.join("title");
+    fs::create_dir_all(&title).expect("create the title folder");
+    let bytes = program("retax_fail.dll", &Import::Name("value"));
+    let path = write_file(&title, "fails.exe", &bytes);
+    write_file(&title, "retax_fail.dll", &dll(EntrySpec::ReturnsZero));
+    let before = file_bytes(&title);
+
+    let output = run(&root, &path, &tmp);
+
+    assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+    assert_eq!(
+        stderr(&output),
+        "error: the start routine of retax_fail.dll reported failure\nerror: program was not started\n"
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+    assert_eq!(entries(&tmp), 0, "a run folder was left behind");
+    assert_eq!(file_bytes(&title), before, "the program's folder changed");
+}
+
+/// A hand-made DLL with `exports`, the imports `imports`, and no start routine.
+fn dll_spec(exports: Vec<ExportSpec>, imports: Vec<(String, Vec<ImportSpec>)>) -> LibrarySpec {
+    LibrarySpec {
+        exports,
+        imports,
+        entry: EntrySpec::None,
+        tls: None,
+        exceptions: false,
+    }
+}
+
+/// An export that returns `result`, by `name` if it has one, and always by `ordinal`.
+fn export(name: Option<&str>, ordinal: u16, result: u32) -> ExportSpec {
+    ExportSpec::Returns {
+        name: name.map(str::to_string),
+        ordinal,
+        value: result,
+    }
+}
+
+/// The imports `names`, by name, from `from`.
+fn names(from: &str, names: &[&str]) -> (String, Vec<ImportSpec>) {
+    let imports = names
+        .iter()
+        .map(|name| ImportSpec::Name((*name).to_string()))
+        .collect();
+    (from.to_string(), imports)
+}
+
+/// An empty `title` folder inside `root`, for a program and the DLLs beside it.
+fn title_folder(root: &Path) -> PathBuf {
+    let title = root.join("title");
+    fs::create_dir_all(&title).expect("create the title folder");
+    title
+}
+
+/// Copies the two test DLLs, without the test program, into `title`.
+fn copy_test_dlls(title: &Path) {
+    for name in ["retax_test_lower.dll", "retax_test_upper.dll"] {
+        fs::copy(titles::built().join(name), title.join(name)).expect("copy a test DLL");
+    }
+}
+
+/// Runs `retax run` on `program` in `title`, then checks that the run left nothing in `tmp` and did not change `title`.
+fn run_title(root: &Path, title: &Path, program: &str, tmp: &Path) -> Output {
+    let before = file_bytes(title);
+    let output = run(root, &title.join(program), tmp);
+    assert_eq!(entries(tmp), 0, "a run folder was left behind");
+    assert_eq!(file_bytes(title), before, "the program's folder changed");
+    output
+}
+
+/// Checks that the run printed exactly `lines` as its errors, then said that the program was not started, exited with 1
+/// and printed nothing else. So no start routine that prints a line ran.
+fn assert_not_started(output: &Output, lines: &[&str]) {
+    let expected: Vec<String> = lines
+        .iter()
+        .copied()
+        .chain(Some("program was not started"))
+        .map(|line| format!("error: {line}"))
+        .collect();
+    assert_eq!(stderr(output), expected.join("\n") + "\n");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+    assert_eq!(output.status.code(), Some(1));
+}
+
+#[test]
+fn a_dll_beside_the_program_wins_over_a_windows_library_of_the_same_name() {
+    let root = fresh_dir("run", "beats_windows");
+    let tmp = temp_folder(&root);
+    let title = title_folder(&root);
+    let bytes = program("winmm.dll", &Import::Name("timeGetTime"));
+    write_file(&title, "game.exe", &bytes);
+    // Windows' own `timeGetTime` returns the milliseconds since the PC started.
+    let spec = dll_spec(vec![export(Some("timeGetTime"), 1, 0x5151)], Vec::new());
+    write_file(&title, "winmm.dll", &library(&spec));
+
+    let output = run_title(&root, &title, "game.exe", &tmp);
+
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "program returned 20817\n"
+    );
+    assert_eq!(stderr(&output), "");
+}
+
+#[test]
+fn a_dll_beside_the_program_wins_over_a_stand_in_of_the_same_name() {
+    // The stand-in for ordinal 1 returns 4097, and the DLL's export returns 9.
+    let root = fresh_dir("run", "beats_stand_in");
+    let tmp = temp_folder(&root);
+    let title = title_folder(&root);
+    let bytes = program("retax_synthetic_ordinals.dll", &Import::Ordinal(1));
+    write_file(&title, "game.exe", &bytes);
+    let spec = dll_spec(vec![export(None, 1, 9), export(None, 7, 9)], Vec::new());
+    write_file(&title, "retax_synthetic_ordinals.dll", &library(&spec));
+
+    let output = run_title(&root, &title, "game.exe", &tmp);
+
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "program returned 9\n"
+    );
+    assert_eq!(stderr(&output), "");
+}
+
+/// Writes into `title` a program that imports from `retax_hub.dll`, the two test DLLs, and the hub. The hub imports from
+/// both test DLLs, which print a line when they start, and then makes the imports `broken`. So a start line on stdout
+/// would show that a start routine ran.
+fn write_hub_title(title: &Path, broken: Vec<(String, Vec<ImportSpec>)>) {
+    copy_test_dlls(title);
+    let bytes = program("retax_hub.dll", &Import::Name("value"));
+    write_file(title, "game.exe", &bytes);
+    let mut imports = vec![
+        names("retax_test_upper.dll", &["upper_named"]),
+        names("retax_test_lower.dll", &["lower_value"]),
+    ];
+    imports.extend(broken);
+    let spec = dll_spec(vec![export(Some("value"), 1, 0x5151)], imports);
+    write_file(title, "retax_hub.dll", &library(&spec));
+}
+
+#[test]
+fn the_hub_with_nothing_broken_starts_the_test_dlls() {
+    // The control for the three tests of broken DLLs: without the broken ones, the same title prints the start lines.
+    let root = fresh_dir("run", "hub");
+    let tmp = temp_folder(&root);
+    let title = title_folder(&root);
+    write_hub_title(&title, Vec::new());
+
+    let output = run_title(&root, &title, "game.exe", &tmp);
+
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("{DLL_START_LINES}{DLL_STOP_LINES}program returned 20817\n")
+    );
+    assert_eq!(stderr(&output), "");
+}
+
+#[test]
+fn a_missing_file_a_file_that_is_not_a_dll_and_a_wrong_machine_are_listed_together() {
+    let root = fresh_dir("run", "broken_files");
+    let tmp = temp_folder(&root);
+    let title = title_folder(&root);
+    write_hub_title(
+        &title,
+        vec![
+            names("retax_absent.dll", &["value"]),
+            names("retax_notdll.dll", &["value"]),
+            names("retax_x86.dll", &["value"]),
+        ],
+    );
+    let spec = dll_spec(vec![export(Some("value"), 1, 1)], Vec::new());
+    let good = library(&spec);
+    let at = offsets(&spec);
+    // `Characteristics` without IMAGE_FILE_DLL.
+    let not_a_dll = patched(&good, &[(at.characteristics, &0x0022u16.to_le_bytes())]);
+    write_file(&title, "retax_notdll.dll", &not_a_dll);
+    let x86 = patched(&good, &[(at.machine, &0x014Cu16.to_le_bytes())]);
+    write_file(&title, "retax_x86.dll", &x86);
+
+    let output = run_title(&root, &title, "game.exe", &tmp);
+
+    assert_not_started(
+        &output,
+        &[
+            "retax_notdll.dll: refused: the file is not a DLL",
+            "retax_x86.dll: not a supported program: unsupported machine 0x014c",
+            "retax_hub.dll: missing import retax_absent.dll value",
+        ],
+    );
+}
+
+#[test]
+fn dlls_without_relocations_with_delay_imports_and_with_another_fixup_type_are_listed_together() {
+    let root = fresh_dir("run", "broken_images");
+    let tmp = temp_folder(&root);
+    let title = title_folder(&root);
+    write_hub_title(
+        &title,
+        vec![
+            names("retax_fixed.dll", &["value"]),
+            names("retax_delay.dll", &["value"]),
+            names("retax_type3.dll", &["value"]),
+        ],
+    );
+    let spec = dll_spec(vec![export(Some("value"), 1, 1)], Vec::new());
+    let good = library(&spec);
+    let at = offsets(&spec);
+    let fixed = patched(&good, &[(directory_offset(&good, 5), &[0; 8])]);
+    write_file(&title, "retax_fixed.dll", &fixed);
+    // Directory 13 at RVA 0x1E0, in the zero padding of the headers, so the table parses and lists nothing.
+    let delay = patched(
+        &good,
+        &[
+            (at.directory_13_rva, &0x1E0u32.to_le_bytes()),
+            (at.directory_13_size, &32u32.to_le_bytes()),
+        ],
+    );
+    write_file(&title, "retax_delay.dll", &delay);
+    let fixup = read_u16(&good, at.relocation_entry);
+    let type_3 = ((3 << 12) | (fixup & 0x0FFF)).to_le_bytes();
+    write_file(
+        &title,
+        "retax_type3.dll",
+        &patched(&good, &[(at.relocation_entry, &type_3)]),
+    );
+
+    let output = run_title(&root, &title, "game.exe", &tmp);
+
+    assert_not_started(
+        &output,
+        &[
+            "retax_fixed.dll: refused: the program has no relocation information",
+            "retax_delay.dll: refused: the program has delay-loaded imports",
+            "retax_type3.dll: refused: unsupported relocation type 3",
+        ],
+    );
+}
+
+#[test]
+fn missing_and_forwarded_exports_and_a_loop_are_listed_together() {
+    // Windows has `timeGetTime` and `timeBeginPeriod`, and retax has a stand-in for ordinal 1. None of them may answer,
+    // because DLLs of those names are beside the program.
+    let root = fresh_dir("run", "broken_exports");
+    let tmp = temp_folder(&root);
+    let title = title_folder(&root);
+    write_hub_title(
+        &title,
+        vec![
+            names("winmm.dll", &["timeGetTime", "timeBeginPeriod"]),
+            (
+                "retax_synthetic_ordinals.dll".to_string(),
+                vec![ImportSpec::Ordinal(1)],
+            ),
+            names("retax_loop_a.dll", &["value"]),
+        ],
+    );
+    let winmm = dll_spec(
+        vec![
+            export(Some("other"), 1, 1),
+            ExportSpec::Forwarder {
+                name: "timeBeginPeriod".to_string(),
+                ordinal: 2,
+                target: "kernel32.Sleep".to_string(),
+            },
+        ],
+        Vec::new(),
+    );
+    write_file(&title, "winmm.dll", &library(&winmm));
+    let ordinals = dll_spec(vec![export(None, 2, 9)], Vec::new());
+    write_file(&title, "retax_synthetic_ordinals.dll", &library(&ordinals));
+    for (name, other) in [
+        ("retax_loop_a.dll", "retax_loop_b.dll"),
+        ("retax_loop_b.dll", "retax_loop_a.dll"),
+    ] {
+        let spec = dll_spec(
+            vec![export(Some("value"), 1, 1)],
+            vec![names(other, &["value"])],
+        );
+        write_file(&title, name, &library(&spec));
+    }
+
+    let output = run_title(&root, &title, "game.exe", &tmp);
+
+    assert_not_started(
+        &output,
+        &[
+            "refused: DLLs import each other in a loop: retax_loop_a.dll -> retax_loop_b.dll -> retax_loop_a.dll",
+            "retax_hub.dll: missing import winmm.dll timeGetTime",
+            "retax_hub.dll: missing import winmm.dll timeBeginPeriod (forwarded export)",
+            "retax_hub.dll: missing import retax_synthetic_ordinals.dll ordinal 1",
+        ],
+    );
+}
+
+#[test]
+fn a_failed_start_stops_the_dlls_that_started_and_does_not_run_the_program() {
+    let root = fresh_dir("run", "start_failure_after_dlls");
+    let tmp = temp_folder(&root);
+    let title = title_folder(&root);
+    copy_test_dlls(&title);
+    let bytes = program("fail.dll", &Import::Name("value"));
+    write_file(&title, "game.exe", &bytes);
+    let mut spec = dll_spec(
+        vec![export(Some("value"), 1, 0x5151)],
+        vec![names("retax_test_upper.dll", &["upper_named"])],
+    );
+    spec.entry = EntrySpec::ReturnsZero;
+    write_file(&title, "fail.dll", &library(&spec));
+
+    let output = run_title(&root, &title, "game.exe", &tmp);
+
+    assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+    assert_eq!(
+        stderr(&output),
+        "error: the start routine of fail.dll reported failure\nerror: program was not started\n"
+    );
+    // No "program returned" line: the program did not run.
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("{DLL_START_LINES}{DLL_STOP_LINES}")
+    );
+}
+
+#[test]
+fn a_crash_inside_a_dll_is_reported_with_its_exception_code() {
+    // The DLL's export is `ud2`. An import that was not written would give an access violation, 0xc0000005, instead.
+    let root = fresh_dir("run", "dll_crashes");
+    let tmp = temp_folder(&root);
+    let title = title_folder(&root);
+    let bytes = program("retax_fault.dll", &Import::Name("fault"));
+    write_file(&title, "game.exe", &bytes);
+    let spec = dll_spec(
+        vec![ExportSpec::Faults {
+            name: "fault".to_string(),
+            ordinal: 1,
+        }],
+        Vec::new(),
+    );
+    write_file(&title, "retax_fault.dll", &library(&spec));
+
+    let output = run_title(&root, &title, "game.exe", &tmp);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stderr(&output),
+        "error: program crashed with exception 0xc000001d\n"
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+}
+
+#[test]
+fn an_import_name_with_a_path_is_missing_and_opens_no_file() {
+    // Each planted file is the lower test DLL, which prints a line when it starts and exports `lower_value`. So a retax
+    // that followed a name to its file would not print what this test expects.
+    let root = fresh_dir("run", "path_names");
+    let tmp = temp_folder(&root);
+    let title = title_folder(&root);
+    let current = root.join("cwd");
+    fs::create_dir_all(title.join("sub")).expect("create the sub-folder");
+    fs::create_dir_all(&current).expect("create the working folder");
+    let lower = fs::read(titles::built().join("retax_test_lower.dll")).expect("read the lower DLL");
+    write_file(&root, "x.dll", &lower);
+    write_file(&title.join("sub"), "x.dll", &lower);
+    write_file(&current, "x.dll", &lower);
+    assert!(title.join(r"..\x.dll").is_file(), "one level up");
+    assert!(title.join("sub/x.dll").is_file(), "in the sub-folder");
+    // A name with a drive and no `\` is relative to the working folder of that drive, which is `current` here.
+    let (drive, _) = path_str(&current)
+        .split_once(':')
+        .expect("the test folder is on a drive");
+    let on_drive = format!("{drive}:x.dll");
+    for (name, printed) in [
+        (r"..\x.dll", r"..\\x.dll"),
+        ("sub/x.dll", "sub/x.dll"),
+        (on_drive.as_str(), on_drive.as_str()),
+    ] {
+        let bytes = program(name, &Import::Name("lower_value"));
+        write_file(&title, "game.exe", &bytes);
+        let before = file_bytes(&root);
+
+        let output = run(&current, &title.join("game.exe"), &tmp);
+
+        assert_not_started(&output, &[&format!("missing import {printed} lower_value")]);
+        assert_eq!(entries(&tmp), 0, "{name}: a run folder was left behind");
+        assert_eq!(file_bytes(&root), before, "{name}: a file changed");
+    }
+
+    // The control: under a plain name beside the program, the same file is loaded, starts and answers the import.
+    let bytes = program("x.dll", &Import::Name("lower_value"));
+    write_file(&title, "game.exe", &bytes);
+    write_file(&title, "x.dll", &lower);
+
+    let output = run_title(&current, &title, "game.exe", &tmp);
+
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "retax_test_lower: tls start\nretax_test_lower: start\nretax_test_lower: tls stop\n\
+         retax_test_lower: stop\nprogram returned 4325\n"
+    );
+}
+
+#[test]
+fn a_dll_file_over_1_gib_is_refused() {
+    let root = fresh_dir("run", "dll_too_large");
+    let tmp = temp_folder(&root);
+    let title = title_folder(&root);
+    let bytes = program("retax_big.dll", &Import::Name("value"));
+    let path = write_file(&title, "game.exe", &bytes);
+    // One byte over 1 GiB. The file is removed after the run, and its contents are not read here.
+    let big = title.join("retax_big.dll");
+    let length = (1u64 << 30) + 1;
+    fs::File::create(&big)
+        .and_then(|file| file.set_len(length))
+        .expect("create the large file");
+
+    let output = run(&root, &path, &tmp);
+
+    let left = fs::metadata(&big);
+    let files = entries(&title);
+    fs::remove_file(&big).expect("remove the large file");
+    assert_not_started(
+        &output,
+        &["retax_big.dll: refused: file is larger than 1 GiB"],
+    );
+    assert_eq!(entries(&tmp), 0, "a run folder was left behind");
+    let left = left.expect("read the large file's metadata");
+    assert_eq!(left.len(), length, "the large file changed");
+    assert_eq!(files, 2, "the program's folder changed");
+    let program = fs::read(&path).expect("read the program");
+    assert_eq!(program, bytes, "the program changed");
+}
+
 #[test]
 fn a_program_that_crashes_is_reported_with_its_exception_code() {
     // The entry point executes `ud2`, an illegal instruction, so Windows ends the process with its exception code.
@@ -444,13 +934,13 @@ fn a_program_that_ends_itself_is_reported_with_its_exit_code() {
 
 #[test]
 fn the_test_program_returns_its_result_and_its_folder_is_not_written() {
-    // basic.exe is built by the test, copied into a folder of its own and run through `retax run`. Its checks pass
-    // when it returns 0x600D.
+    // basic.exe and its DLLs are built by the test, copied into a folder of their own and run through `retax run`.
+    // The program's checks pass when it returns 0x600D.
     let root = fresh_dir("run", "test_program");
     let tmp = temp_folder(&root);
     let title = root.join("title");
     fs::create_dir_all(&title).expect("create the title folder");
-    fs::copy(test_program(), title.join("basic.exe")).expect("copy the test program");
+    titles::copy_title(&title);
     let before = file_bytes(&title);
 
     let output = run(&root, &title.join("basic.exe"), &tmp);
@@ -458,7 +948,7 @@ fn the_test_program_returns_its_result_and_its_folder_is_not_written() {
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        "program returned 24589\n"
+        format!("{DLL_START_LINES}{DLL_STOP_LINES}program returned 24589\n")
     );
     assert_eq!(stderr(&output), "");
     assert_eq!(entries(&tmp), 0, "a run folder was left behind");
@@ -466,10 +956,8 @@ fn the_test_program_returns_its_result_and_its_folder_is_not_written() {
 }
 
 #[test]
-fn missing_imports_are_listed_and_a_dll_beside_the_program_is_not_loaded() {
-    // The program imports from a library that no stand-in or system DLL has. A copy of ws2_32.dll beside the program,
-    // under that library's name, exports the two ordinals the program imports. The loader must not load it, so both
-    // imports are still listed as missing.
+fn missing_imports_are_listed_for_libraries_that_are_not_beside_the_program() {
+    // The program imports from a library that is not beside it, and that no stand-in or system DLL has.
     let root = fresh_dir("run", "missing_imports");
     let tmp = temp_folder(&root);
     let title = root.join("title");
@@ -485,24 +973,8 @@ fn missing_imports_are_listed_and_a_dll_beside_the_program_is_not_loaded() {
             (function_name, b"CloseHandlX\0"),
         ],
     );
+    titles::copy_title(&title);
     write_file(&title, "basic.exe", &program);
-    let system_root = env::var_os("SystemRoot").expect("SystemRoot is set on Windows");
-    let ws2 = fs::read(Path::new(&system_root).join("System32").join("ws2_32.dll"))
-        .expect("read ws2_32.dll");
-    let exports = retax_pe::parse(&ws2)
-        .expect("parse ws2_32.dll")
-        .exports
-        .expect("ws2_32.dll has an export directory");
-    for ordinal in [1, 7] {
-        assert!(
-            exports
-                .functions
-                .iter()
-                .any(|export| export.ordinal == ordinal),
-            "ws2_32.dll does not export ordinal {ordinal}"
-        );
-    }
-    let copy = write_file(&title, "retax_nosuchlib_ordinals.dll", &ws2);
     let before = file_bytes(&title);
 
     let output = run(&title, &title.join("basic.exe"), &tmp);
@@ -524,15 +996,6 @@ fn missing_imports_are_listed_and_a_dll_beside_the_program_is_not_loaded() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "");
     assert_eq!(entries(&tmp), 0, "a run folder was left behind");
     assert_eq!(file_bytes(&title), before, "the program's folder changed");
-    // Deleting the copy shows that no process still holds it. A virus scanner can hold a new file for a moment, so the
-    // deletion is retried for up to five seconds, as the run folder's removal is.
-    let deleted = (0..50).any(|attempt| {
-        if attempt > 0 {
-            thread::sleep(Duration::from_millis(100));
-        }
-        fs::remove_file(&copy).is_ok()
-    });
-    assert!(deleted, "the copy beside the program is still held");
 }
 
 #[test]
@@ -545,6 +1008,7 @@ fn the_test_program_that_crashes_on_entry_is_reported_with_its_exception_code() 
     let pe = retax_pe::parse(&original).expect("parse the test program");
     // `ud2` is the two bytes 0F 0B. Written over the entry point, they make its first instruction an illegal one.
     let entry = file_offset(&pe, pe.entry_point_rva);
+    titles::copy_title(&title);
     write_file(
         &title,
         "basic.exe",
@@ -559,7 +1023,8 @@ fn the_test_program_that_crashes_on_entry_is_reported_with_its_exception_code() 
         stderr(&output),
         "error: program crashed with exception 0xc000001d\n"
     );
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+    // The DLLs started before the program's first instruction, and a crash gives no end calls.
+    assert_eq!(String::from_utf8_lossy(&output.stdout), DLL_START_LINES);
     assert_eq!(entries(&tmp), 0, "a run folder was left behind");
     assert_eq!(file_bytes(&title), before, "the program's folder changed");
 }
@@ -573,6 +1038,7 @@ fn the_test_program_without_an_exception_table_returns_14() {
     let original = test_program_bytes();
     // Data directory 3 is the exception table. Without it the loader registers no unwind data, so the stack walk finds
     // no function at its first frame, and check 14 returns 14.
+    titles::copy_title(&title);
     write_file(
         &title,
         "basic.exe",
@@ -585,7 +1051,7 @@ fn the_test_program_without_an_exception_table_returns_14() {
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        "program returned 14\n"
+        format!("{DLL_START_LINES}{DLL_STOP_LINES}program returned 14\n")
     );
     assert_eq!(stderr(&output), "");
     assert_eq!(entries(&tmp), 0, "a run folder was left behind");
@@ -626,6 +1092,8 @@ fn refused_programs_are_not_started_and_leave_nothing_behind() {
         let tmp = temp_folder(&root);
         let title = root.join("title");
         fs::create_dir_all(&title).expect("create the title folder");
+        // The DLLs sit beside the file, so an empty stdout shows that none of them started.
+        titles::copy_title(&title);
         write_file(&title, "refused.exe", &bytes);
         let before = file_bytes(&title);
 

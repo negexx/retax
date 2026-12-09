@@ -14,7 +14,7 @@ use std::ptr::{
     null_mut, with_exposed_provenance, with_exposed_provenance_mut, without_provenance,
 };
 
-use retax_pe::{ImportEntry, ImportLibrary, PeFile};
+use retax_pe::{ImportEntry, ImportLibrary, PeFile, parse};
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -23,7 +23,9 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
-use crate::error::LoadError;
+use crate::checks::{check_supported, is_forwarder};
+use crate::error::{LoadError, combine};
+use crate::modules::{FindLibrary, Library, ModuleSet, find_modules};
 
 /// The bytes of one import address table entry, which holds a 64-bit address.
 const SLOT_LEN: usize = size_of::<u64>();
@@ -61,7 +63,7 @@ pub struct Slot {
 
 /// Finds an address for each import in `pe`, and the slot that holds it. Entry `i` of a library goes to the
 /// slot at `address_table_rva + 8 * i`. A stand-in answers an import first. Otherwise `system` is asked, but
-/// only about a plain library name: one with no `\`, `/`, `:` or NUL, and at most 255 UTF-16 units. Writing
+/// only about a plain library name (see `is_plain_library_name`). Writing
 /// the slots is left to `write_slots`.
 ///
 /// # Errors
@@ -74,19 +76,177 @@ pub fn resolve_imports(
     stand_ins: &[StandIn],
     mut system: impl FnMut(&str, &ImportEntry) -> Option<u64>,
 ) -> Result<Vec<Slot>, LoadError> {
+    // No DLL is beside the program, so every import goes to a stand-in or to `system`, and every target is an address.
+    let none = ModuleSet {
+        modules: Vec::new(),
+        libraries: HashMap::new(),
+        problems: Vec::new(),
+        discovery: Vec::new(),
+    };
+    resolve_module(pe, &none, &[], stand_ins, &mut system)?
+        .into_iter()
+        .map(|slot| match slot.target {
+            Target::Address(address) => Some(Slot {
+                rva: slot.rva,
+                address,
+            }),
+            Target::Export { .. } => None,
+        })
+        .collect::<Option<Vec<Slot>>>()
+        .ok_or_else(missing_module)
+}
+
+/// What an import is answered with, before any module has a base address: a fixed address, or an export of a module in
+/// the set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Target {
+    /// A stand-in's or a Windows library's function, at this address.
+    Address(u64),
+    /// The export at `rva` of the module at index `module` of `ModuleSet::modules`, whose address is its base plus `rva`.
+    Export { module: usize, rva: u32 },
+}
+
+/// An import address to write, once the modules have bases: the RVA of its slot in the importing module's image, and
+/// what it holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PendingSlot {
+    pub(crate) rva: u32,
+    pub(crate) target: Target,
+}
+
+/// Whether, and where, a module exports what an import asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExportTarget {
+    /// The export's code lies at this RVA.
+    Found(u32),
+    /// The export is a forwarder: its RVA lies inside the export directory, and it names a function of another library.
+    Forwarded,
+    /// The module has no such export.
+    Absent,
+}
+
+/// The exports of one module, by name and by ordinal, so that each import is looked up once instead of scanning the table.
+/// A name matches a name of an export exactly, and an ordinal matches the export's ordinal, which is the table's ordinal
+/// base plus its index. Ordinal 0 is never an export. If two exports share a name or an ordinal, the first one counts.
+pub(crate) struct ExportMap<'a> {
+    by_name: HashMap<&'a str, ExportTarget>,
+    by_ordinal: HashMap<u32, ExportTarget>,
+}
+
+impl<'a> ExportMap<'a> {
+    /// The map of the exports of `pe`, which is empty if `pe` has no export directory.
+    pub(crate) fn new(pe: &'a PeFile) -> Self {
+        let mut by_name = HashMap::new();
+        let mut by_ordinal = HashMap::new();
+        for function in pe.exports.iter().flat_map(|table| &table.functions) {
+            let target = if is_forwarder(pe, function.rva) {
+                ExportTarget::Forwarded
+            } else {
+                ExportTarget::Found(function.rva)
+            };
+            by_ordinal.entry(function.ordinal).or_insert(target);
+            for name in &function.names {
+                by_name.entry(name.as_str()).or_insert(target);
+            }
+        }
+        Self {
+            by_name,
+            by_ordinal,
+        }
+    }
+
+    /// What the module gives for the import `entry`.
+    pub(crate) fn target(&self, entry: &ImportEntry) -> ExportTarget {
+        let found = match entry {
+            ImportEntry::Name { name, .. } => self.by_name.get(name.as_str()),
+            ImportEntry::Ordinal(0) => None,
+            ImportEntry::Ordinal(ordinal) => self.by_ordinal.get(&u32::from(*ordinal)),
+        };
+        found.copied().unwrap_or(ExportTarget::Absent)
+    }
+}
+
+/// The error for a target that names a module that the set does not have, which the code cannot make.
+fn missing_module() -> LoadError {
+    LoadError::Refused("an import resolved to a module that is not there".to_string())
+}
+
+/// How `resolve_module` answers one import.
+enum Answer {
+    /// The import has this target.
+    Found(Target),
+    /// Nothing answers the import. The text goes after its line: it is empty, or says why.
+    Missing(&'static str),
+    /// The import is from a broken library, whose own problem is already reported, so this adds nothing.
+    Skipped,
+}
+
+/// Finds a target for each import of the module with the parse `pe`, and the slot that holds it. Entry `i` of a library
+/// goes to the slot at `address_table_rva + 8 * i`. A library that is beside the program (`Beside` in `set`) answers
+/// every import from it, and nothing else does: an import that it does not export, or that is a forwarder, is missing,
+/// and goes to no stand-in and not to `system`. An import from a broken library is skipped without a line. Any other
+/// import goes to a stand-in first, then to `system`, which is asked only about a plain library name.
+///
+/// # Errors
+///
+/// Returns `OutOfBounds("import slot")` at the first import whose address table is at RVA 0, or whose slot does not fit
+/// in `SizeOfImage`. Returns `MissingImports`, with one line for each import that nothing answered in file order, if
+/// any import is unanswered. A line is `{library} {name}` or `{library} ordinal {n}`, with ` (forwarded export)` after
+/// it for a forwarder. The lines carry no module name: the caller adds it. Returns `Refused` if an import names a module
+/// that `exports` does not have.
+///
+/// `exports` holds the `ExportMap` of each module of `set`, in the same order.
+pub(crate) fn resolve_module(
+    pe: &PeFile,
+    set: &ModuleSet<'_>,
+    exports: &[ExportMap<'_>],
+    stand_ins: &[StandIn],
+    system: &mut impl FnMut(&str, &ImportEntry) -> Option<u64>,
+) -> Result<Vec<PendingSlot>, LoadError> {
     let mut slots = Vec::new();
     let mut missing = Vec::new();
     for library in &pe.imports {
+        let plain = is_plain_library_name(&library.name);
+        // A name that is not plain is not in `set.libraries`, and is answered by a stand-in only.
+        let known = if plain {
+            set.libraries
+                .get(&library.name.to_ascii_lowercase())
+                .copied()
+        } else {
+            None
+        };
         for (index, entry) in library.entries.iter().enumerate() {
             let rva = slot_rva(pe, library, index).ok_or(LoadError::OutOfBounds("import slot"))?;
-            let address = match stand_in_address(stand_ins, &library.name, entry) {
-                Some(address) => Some(address),
-                None if is_plain_library_name(&library.name) => system(&library.name, entry),
-                None => None,
+            let answer = match known {
+                Some(Library::Beside(module)) => {
+                    let beside = exports.get(module).ok_or_else(missing_module)?;
+                    match beside.target(entry) {
+                        ExportTarget::Found(export) => Answer::Found(Target::Export {
+                            module,
+                            rva: export,
+                        }),
+                        ExportTarget::Forwarded => Answer::Missing(" (forwarded export)"),
+                        ExportTarget::Absent => Answer::Missing(""),
+                    }
+                }
+                Some(Library::Broken) => Answer::Skipped,
+                Some(Library::Elsewhere) | None => {
+                    let address = match stand_in_address(stand_ins, &library.name, entry) {
+                        Some(address) => Some(address),
+                        None if plain => system(&library.name, entry),
+                        None => None,
+                    };
+                    address.map_or(Answer::Missing(""), |address| {
+                        Answer::Found(Target::Address(address))
+                    })
+                }
             };
-            match address {
-                Some(address) => slots.push(Slot { rva, address }),
-                None => missing.push(missing_line(&library.name, entry)),
+            match answer {
+                Answer::Found(target) => slots.push(PendingSlot { rva, target }),
+                Answer::Missing(suffix) => {
+                    missing.push(format!("{}{suffix}", missing_line(&library.name, entry)));
+                }
+                Answer::Skipped => {}
             }
         }
     }
@@ -95,6 +255,68 @@ pub fn resolve_imports(
     } else {
         Err(LoadError::MissingImports(missing))
     }
+}
+
+/// Resolves the imports of every module of `set`, in start order. Gives each module's slots, in the same order, and one
+/// problem for each module that has any: the module's own error, with the name of a DLL put in front of each line, and
+/// with no name for the program. A module with a problem has no slots. The problems found while finding the modules are
+/// in `set.problems`, not here.
+pub(crate) fn resolve_set(
+    set: &ModuleSet<'_>,
+    stand_ins: &[StandIn],
+    system: &mut impl FnMut(&str, &ImportEntry) -> Option<u64>,
+) -> (Vec<Vec<PendingSlot>>, Vec<LoadError>) {
+    let mut all = Vec::with_capacity(set.modules.len());
+    let mut problems = Vec::new();
+    // Built once for the whole set, so that an import is looked up in a map and does not scan the export table.
+    let exports: Vec<ExportMap<'_>> = set
+        .modules
+        .iter()
+        .map(|module| ExportMap::new(&module.pe))
+        .collect();
+    for module in &set.modules {
+        match resolve_module(&module.pe, set, &exports, stand_ins, system) {
+            Ok(slots) => all.push(slots),
+            Err(error) => {
+                all.push(Vec::new());
+                problems.push(if module.name.is_empty() {
+                    error
+                } else {
+                    LoadError::InModule {
+                        module: module.name.clone(),
+                        error: Box::new(error),
+                    }
+                });
+            }
+        }
+    }
+    (all, problems)
+}
+
+/// Finds the DLLs that `program` imports beside it with `find`, checks them, puts them in start order and resolves the
+/// imports of every module, as a load would, but maps nothing and runs nothing. A library that is beside the program
+/// answers every import from that library, and nothing else does. `stand_ins` and `system` answer the other imports.
+/// This is public so that tests can see how the modules answer one another's imports.
+///
+/// # Errors
+///
+/// Returns the refusal of `check_supported` for `program` before `find` is called. Then returns every other problem
+/// together, as `combine` gives them: first the problems of finding the DLLs, as `module_names` gives them, then each
+/// module's missing imports, in start order, with the module's name in front of each line. The program's own lines have
+/// no name. A broken library's imports add no line.
+pub fn resolve_libraries(
+    program: &[u8],
+    stand_ins: &[StandIn],
+    find: &mut FindLibrary<'_>,
+    mut system: impl FnMut(&str, &ImportEntry) -> Option<u64>,
+) -> Result<(), LoadError> {
+    let pe = parse(program).map_err(LoadError::Parse)?;
+    check_supported(&pe)?;
+    let mut set = find_modules(program, pe, find);
+    let mut problems = std::mem::take(&mut set.problems);
+    let (_slots, missing) = resolve_set(&set, stand_ins, &mut system);
+    problems.extend(missing);
+    combine(problems)
 }
 
 /// Writes each slot's address as a little-endian u64 at its RVA in `image`. Slots that share a byte are refused
@@ -228,7 +450,7 @@ fn missing_line(library: &str, entry: &ImportEntry) -> String {
 /// or `\u{1b}`. The backslash is one of them, so a backslash and an n do not print like a newline. The line and
 /// paragraph separators and the bidirectional controls, U+2028, U+2029, U+202A to U+202E and U+2066 to U+2069, are
 /// written as `\u{..}`. Other characters are kept.
-fn escape_control(text: &str) -> String {
+pub(crate) fn escape_control(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
@@ -241,11 +463,17 @@ fn escape_control(text: &str) -> String {
     escaped
 }
 
-/// Whether `name` may be given to Windows as a library name. A path separator or a colon can name a file
-/// anywhere, a NUL would end the name early, and a name over `MAX_LIBRARY_NAME_UNITS` is longer than a file
-/// name may be.
-fn is_plain_library_name(name: &str) -> bool {
-    !name.contains(['\\', '/', ':', '\0']) && name.encode_utf16().count() <= MAX_LIBRARY_NAME_UNITS
+/// Whether `name` may be given to Windows, or to a library finder, as a library name. A path separator or a colon can
+/// name a file anywhere, a NUL would end the name early, `.` and `..` name folders, and the empty name names nothing.
+/// Windows drops a dot or a space at the end of a name, so such a name would open another file. A name over
+/// `MAX_LIBRARY_NAME_UNITS` is longer than a file name may be.
+pub(crate) fn is_plain_library_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.ends_with(['.', ' '])
+        && !name.contains(['\\', '/', ':', '\0'])
+        && name.encode_utf16().count() <= MAX_LIBRARY_NAME_UNITS
 }
 
 /// The bytes of `image` that a slot at `rva` occupies, or `None` if they do not all lie inside `image`.
@@ -382,9 +610,42 @@ fn proc_address(module: *mut c_void, name: *const u8) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Slot, address_is_in_folder, escape_control, in_folder, shares_a_slot, system_folder,
+        Slot, address_is_in_folder, escape_control, in_folder, is_plain_library_name,
+        shares_a_slot, system_folder,
     };
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+
+    #[test]
+    fn a_library_name_is_plain_only_when_it_cannot_name_a_path_or_end_early() {
+        let long = "a".repeat(255);
+        let too_long = "a".repeat(256);
+        // 255 units, of which one is a surrogate pair, is 256 units long.
+        let pair_too_long = format!("{}\u{1F600}", "a".repeat(254));
+        let pair_fits = format!("{}\u{1F600}", "a".repeat(253));
+        for (name, plain) in [
+            ("a.dll", true),
+            ("A.DLL", true),
+            ("foo", true),
+            ("x.y.z", true),
+            ("a.dll.", false),
+            ("a.dll ", false),
+            ("...", false),
+            (long.as_str(), true),
+            (pair_fits.as_str(), true),
+            ("", false),
+            (".", false),
+            ("..", false),
+            ("a\\b.dll", false),
+            ("..\\x.dll", false),
+            ("a/b.dll", false),
+            ("c:x.dll", false),
+            ("x\0.dll", false),
+            (too_long.as_str(), false),
+            (pair_too_long.as_str(), false),
+        ] {
+            assert_eq!(is_plain_library_name(name), plain, "the name {name:?}");
+        }
+    }
 
     #[test]
     fn an_address_is_in_the_system_folder_only_when_the_module_that_holds_it_is() {
