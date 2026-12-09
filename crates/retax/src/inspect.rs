@@ -22,8 +22,16 @@ pub fn run(folder: &Path, out: &Path) -> Result<usize, String> {
     let mut json = serde_json::to_string_pretty(&report)
         .map_err(|err| format!("cannot write report: {err}"))?;
     json.push('\n');
-    write_report(out, json.as_bytes()).map_err(|err| format!("cannot write report: {err}"))?;
+    check_and_write_report(folder, out, json.as_bytes())?;
     Ok(report.files.len())
+}
+
+/// Runs `check_out_path` again, then writes `bytes` to the path that check returned. The scan
+/// between the two checks can take long, and a directory symlink or junction in `out` can change
+/// during it. Writing to the checked path, never to `out`, keeps the report out of the folder.
+fn check_and_write_report(folder: &Path, out: &Path, bytes: &[u8]) -> Result<(), String> {
+    let path = check_out_path(folder, out)?;
+    write_report(&path, bytes).map_err(|err| format!("cannot write report: {err}"))
 }
 
 /// Writes `bytes` to a new file beside `out`, then renames it over `out`. `out` is never opened,
@@ -53,8 +61,9 @@ fn temp_path(out: &Path) -> PathBuf {
 /// share from `folder`, or on one network and one local. Two places are checked: the entry the
 /// report is written to (the canonical parent of `out` joined with its file name, so a symlink at
 /// `out` is not followed), and the file `out` resolves to, when it exists. `out` must have a file
-/// name. It may not exist yet; then its parent must.
-pub fn check_out_path(folder: &Path, out: &Path) -> Result<(), String> {
+/// name. It may not exist yet; then its parent must. Returns the entry, the path the report is
+/// written to.
+pub fn check_out_path(folder: &Path, out: &Path) -> Result<PathBuf, String> {
     let folder = fs::canonicalize(folder).map_err(|_| "folder not found".to_string())?;
     let name = out.file_name().ok_or("output path has no file name")?;
     let parent = match out.parent() {
@@ -75,7 +84,7 @@ pub fn check_out_path(folder: &Path, out: &Path) -> Result<(), String> {
             return Err("--out must be outside the inspected folder".to_string());
         }
     }
-    Ok(())
+    Ok(entry)
 }
 
 /// Whether two canonical paths can be compared with `starts_with`. A network path (UNC) is only
@@ -198,6 +207,46 @@ mod tests {
                 .error
                 .is_some_and(|error| error != "file is larger than 1 GiB")
         );
+    }
+
+    /// An empty directory in the temp directory, unique to this test run.
+    fn scratch_dir(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("retax-{}-{name}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn out_inside_the_folder_is_refused_and_nothing_is_written() {
+        let root = scratch_dir("out_inside_folder");
+        let folder = root.join("folder");
+        fs::create_dir_all(&folder).unwrap();
+        let result = check_and_write_report(&folder, &folder.join("report.json"), b"{}");
+        let entries = fs::read_dir(&folder).unwrap().count();
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(
+            result,
+            Err("--out must be outside the inspected folder".to_string())
+        );
+        assert_eq!(entries, 0);
+    }
+
+    #[test]
+    fn out_through_a_directory_symlink_is_checked_at_its_target() {
+        let root = scratch_dir("out_through_symlink");
+        let folder = root.join("folder");
+        let outside = root.join("outside");
+        fs::create_dir_all(&folder).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let link = root.join("link");
+        std::os::windows::fs::symlink_dir(&outside, &link).unwrap();
+        let expected = fs::canonicalize(&outside).unwrap().join("report.json");
+
+        let checked = check_out_path(&folder, &link.join("report.json"));
+
+        fs::remove_dir(&link).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(checked, Ok(expected));
     }
 
     fn comparable(folder: &str, out: &str) -> bool {

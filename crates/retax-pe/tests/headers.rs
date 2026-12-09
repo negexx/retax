@@ -103,6 +103,22 @@ fn directories_past_optional_header_are_malformed() {
 }
 
 #[test]
+fn optional_header_cut_inside_its_declared_size_is_truncated() {
+    let mut image = TestImage::new();
+    image.put_u16(COFF + 2, 0);
+    image.put_u32(OPTIONAL + 108, 0);
+    // SizeOfOptionalHeader is 240, but the input stops after the fixed 112 bytes.
+    assert_eq!(
+        parse(&image.bytes[..(OPTIONAL + 112) as usize]),
+        Err(PeError::Truncated {
+            what: "optional header",
+            offset: u64::from(OPTIONAL),
+        })
+    );
+    parse(&image.bytes).expect("the same image, not cut, parses");
+}
+
+#[test]
 fn more_than_96_sections_is_too_many() {
     let mut image = TestImage::new();
     image.put_u16(COFF + 2, 97);

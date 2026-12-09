@@ -115,6 +115,8 @@ pub fn parse(bytes: &[u8]) -> Result<PeFile, PeError> {
             what: "optional header",
         });
     }
+    // All SizeOfOptionalHeader bytes must be in the input, not only the fields read below.
+    view.bytes_at(optional, u64::from(optional_size), "optional header")?;
 
     let entry_point_rva = view.u32_at(optional_at(16)?, "optional header")?;
     let image_base = view.u64_at(optional_at(24)?, "optional header")?;
