@@ -11,7 +11,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 
-use retax_pe::{PeFile, parse};
+use retax_pe::{MAX_TOTAL_IMPORTS, PeFile, parse};
 
 use crate::checks::{check_library, check_supported};
 use crate::error::{LoadError, combine};
@@ -19,15 +19,16 @@ use crate::imports::{escape_control, is_plain_library_name};
 
 /// Gives the bytes of the library with the given import name. `Ok(None)` says that the library is not beside the program,
 /// and `Err(reason)` says that it is refused. The loader calls it with a plain library name only, at most once for each
-/// name, ignoring ASCII case. The finder is not called once `MAX_MODULES` or `MAX_TOTAL_BYTES` has been reached.
+/// name, ignoring ASCII case. The finder is not called once `MAX_MODULES`, `MAX_TOTAL_BYTES` or the cap on imported
+/// functions, `retax_pe::MAX_TOTAL_IMPORTS` for the program and its DLLs together, has been reached.
 pub type FindLibrary<'a> = dyn FnMut(&str) -> Result<Option<Vec<u8>>, String> + 'a;
 
-/// The most modules in one run, which counts the program: the program and 255 DLLs. `MAX_TOTAL_BYTES` is the other cap
-/// on the DLLs of a run, and the search stops at whichever of the two is reached first.
+/// The most modules in one run, which counts the program: the program and 255 DLLs. `MAX_TOTAL_BYTES` and the cap on
+/// imported functions are the other caps of a run, and the search stops at whichever is reached first.
 pub const MAX_MODULES: usize = 256;
 
-/// The most bytes of DLL files in one run, summed over the files that are admitted. The program is not counted. This
-/// and `MAX_MODULES` are the two caps on a run: each is reported once, and then the search stops.
+/// The most bytes of DLL files in one run, summed over the files that are admitted. The program is not counted. Like
+/// the other caps of a run, it is reported once, and then the search stops.
 pub(crate) const MAX_TOTAL_BYTES: u64 = 4 << 30;
 
 /// The program or one DLL.
@@ -44,8 +45,8 @@ pub(crate) enum Library {
     /// The module at this index of `ModuleSet::modules`.
     Beside(usize),
     /// The finder refused the file, the file failed the parse or the checks, or a cap was reached: `MAX_MODULES` on the
-    /// count, or `MAX_TOTAL_BYTES` on the bytes. Its problem is in `problems`, except for a name asked after a cap has
-    /// been reported, which is `Broken` with no problem of its own.
+    /// count, `MAX_TOTAL_BYTES` on the bytes, or the cap on imported functions. Its problem is in `problems`, except for
+    /// a name asked after a cap has been reported, which is `Broken` with no problem of its own.
     Broken,
     /// The finder says that the file is not beside the program.
     Elsewhere,
@@ -70,26 +71,15 @@ pub(crate) struct ModuleSet<'a> {
 /// checked. A name that is not plain is skipped, and is not asked for.
 ///
 /// A refusal from the finder, a file that does not parse, a file that fails `check_library`, a count over
-/// `MAX_MODULES`, a total over `MAX_TOTAL_BYTES` and a loop of DLLs that import each other are each added to
-/// `problems`. Only the first loop found is added. A loop does not stop the order: its last link is left out, so every
+/// `MAX_MODULES`, a total over `MAX_TOTAL_BYTES`, imports over `MAX_TOTAL_IMPORTS` and a loop of DLLs that import each
+/// other are each added to `problems`. Only the first loop found is added. A loop does not stop the order: its last link is left out, so every
 /// module still has a place.
 pub(crate) fn find_modules<'a>(
     program: &'a [u8],
     program_pe: PeFile,
     find: &mut FindLibrary<'_>,
 ) -> ModuleSet<'a> {
-    let mut found = Found {
-        modules: vec![Module {
-            name: String::new(),
-            bytes: Cow::Borrowed(program),
-            pe: program_pe,
-        }],
-        edges: vec![Vec::new()],
-        libraries: HashMap::new(),
-        problems: Vec::new(),
-        full: false,
-        total: 0,
-    };
+    let mut found = Found::new(program, program_pe);
     let mut queue = VecDeque::from([0usize]);
     while let Some(current) = queue.pop_front() {
         let names: Vec<String> = found.modules.get(current).map_or_default(|module| {
@@ -120,14 +110,36 @@ struct Found<'a> {
     edges: Vec<Vec<usize>>,
     libraries: HashMap<String, Library>,
     problems: Vec<LoadError>,
-    /// Whether a cap has been reported: `MAX_MODULES` on the count, or `MAX_TOTAL_BYTES` on the bytes. After it, no new
-    /// name is asked for.
+    /// Whether a cap has been reported: `MAX_MODULES` on the count, `MAX_TOTAL_BYTES` on the bytes, or `import_limit`
+    /// on the imported functions. After it, no new name is asked for.
     full: bool,
     /// The bytes of the admitted DLL files, summed, to check each new file against `MAX_TOTAL_BYTES`.
     total: u64,
+    /// The functions that the program and the admitted DLLs import, summed.
+    imports: u64,
+    /// The most that `imports` may be. It is `MAX_TOTAL_IMPORTS`, and a field so that a test can use a small one.
+    import_limit: u64,
 }
 
 impl<'a> Found<'a> {
+    /// The search before any name has been asked for, with the program as its one module.
+    fn new(program: &'a [u8], program_pe: PeFile) -> Self {
+        Self {
+            imports: imported_functions(&program_pe),
+            modules: vec![Module {
+                name: String::new(),
+                bytes: Cow::Borrowed(program),
+                pe: program_pe,
+            }],
+            edges: vec![Vec::new()],
+            libraries: HashMap::new(),
+            problems: Vec::new(),
+            full: false,
+            total: 0,
+            import_limit: u64::from(MAX_TOTAL_IMPORTS),
+        }
+    }
+
     /// What the import name `name`, a plain name, stands for. The first time a name is seen, in any case, the finder is
     /// asked, and a DLL that it gives is added to the modules and to `queue`.
     fn look_up(
@@ -148,9 +160,9 @@ impl<'a> Found<'a> {
         library
     }
 
-    /// Asks the finder for `name`, and checks what it gives. Two caps stop the search: `MAX_MODULES` on the count of
-    /// modules, and `MAX_TOTAL_BYTES` on the bytes of the admitted DLLs. When either is reached it is reported once,
-    /// and no later name is asked for.
+    /// Asks the finder for `name`, and checks what it gives. Three caps stop the search: `MAX_MODULES` on the count of
+    /// modules, `MAX_TOTAL_BYTES` on the bytes of the admitted DLLs, and `import_limit` on the imported functions, which
+    /// `add` checks. When one is reached it is reported once, and no later name is asked for.
     fn ask(&mut self, name: &str, find: &mut FindLibrary<'_>) -> Library {
         if self.full {
             return Library::Broken;
@@ -181,13 +193,7 @@ impl<'a> Found<'a> {
                     // `over_total` refused any length that does not fit in a u64, so the fallback is not used.
                     let length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
                     self.total = self.total.saturating_add(length);
-                    self.modules.push(Module {
-                        name: escape_control(name),
-                        bytes: Cow::Owned(bytes),
-                        pe,
-                    });
-                    self.edges.push(Vec::new());
-                    Library::Beside(self.modules.len().saturating_sub(1))
+                    self.add(name, pe, bytes)
                 }
                 Err(error) => {
                     self.refuse(name, error);
@@ -195,6 +201,28 @@ impl<'a> Found<'a> {
                 }
             },
         }
+    }
+
+    /// Adds the DLL `name`, which has passed its checks, to the modules. A DLL whose imports would take the sum of all
+    /// imports over `import_limit` is not added: that is reported once, and the search stops.
+    fn add(&mut self, name: &str, pe: PeFile, bytes: Vec<u8>) -> Library {
+        let imports = self.imports.saturating_add(imported_functions(&pe));
+        if imports > self.import_limit {
+            self.full = true;
+            self.problems.push(LoadError::Refused(format!(
+                "the program and its DLLs import more than {} functions",
+                self.import_limit
+            )));
+            return Library::Broken;
+        }
+        self.imports = imports;
+        self.modules.push(Module {
+            name: escape_control(name),
+            bytes: Cow::Owned(bytes),
+            pe,
+        });
+        self.edges.push(Vec::new());
+        Library::Beside(self.modules.len().saturating_sub(1))
     }
 
     /// Records `error` as a problem in the DLL `name`.
@@ -256,6 +284,13 @@ fn admit(bytes: Vec<u8>) -> Result<(PeFile, Vec<u8>), LoadError> {
     let pe = parse(&bytes).map_err(LoadError::Parse)?;
     check_library(&pe)?;
     Ok((pe, bytes))
+}
+
+/// The functions that `pe` imports, summed over its libraries.
+fn imported_functions(pe: &PeFile) -> u64 {
+    pe.imports.iter().fold(0u64, |count, library| {
+        count.saturating_add(u64::try_from(library.entries.len()).unwrap_or(u64::MAX))
+    })
 }
 
 /// Whether admitting a DLL file of `next` bytes, after `total` bytes of DLL files, goes over `MAX_TOTAL_BYTES`. A
@@ -360,7 +395,8 @@ fn loop_error(modules: &[Module<'_>], path: &[(usize, usize)], target: usize) ->
 /// Returns `Parse` if `program` is not a PE file that the parser accepts, and the refusal of `check_supported` if the
 /// loader does not support it, both before the finder is called. Then returns every problem that finding the DLLs met,
 /// as `combine` gives them: a refusal from the finder, a file that does not parse or is not a supported DLL, more
-/// than `MAX_MODULES` modules, more than `MAX_TOTAL_BYTES` of DLL files, and DLLs that import each other in a loop.
+/// than `MAX_MODULES` modules, more than `MAX_TOTAL_BYTES` of DLL files, more than `retax_pe::MAX_TOTAL_IMPORTS`
+/// imported functions, and DLLs that import each other in a loop.
 pub fn module_names(program: &[u8], find: &mut FindLibrary<'_>) -> Result<Vec<String>, LoadError> {
     let set = checked_set(program, find)?;
     let names = set.modules.iter().map(|module| module.name.clone());
@@ -406,9 +442,9 @@ mod tests {
     use std::borrow::Cow;
     use std::collections::HashMap;
 
-    use retax_pe::PeFile;
+    use retax_pe::{ImportEntry, ImportLibrary, MAX_TOTAL_IMPORTS, PeFile};
 
-    use super::{Found, LoadError, MAX_TOTAL_BYTES, Module, over_total};
+    use super::{Found, Library, LoadError, MAX_TOTAL_BYTES, Module, over_total};
 
     /// A module with no sections or tables.
     fn module(name: &str) -> Module<'static> {
@@ -448,6 +484,8 @@ mod tests {
             problems: Vec::new(),
             full: false,
             total: 0,
+            imports: 0,
+            import_limit: 0,
         };
         let set = found.into_ordered();
         assert_eq!(
@@ -455,6 +493,50 @@ mod tests {
             [LoadError::Refused(
                 "internal: the module order is incomplete".to_string()
             )]
+        );
+    }
+
+    /// A parse that imports from one library for each of `counts`, that many functions from it.
+    fn importing(counts: &[u16]) -> PeFile {
+        let mut pe = module("").pe;
+        pe.imports = counts
+            .iter()
+            .map(|&count| ImportLibrary {
+                name: "b.dll".to_string(),
+                address_table_rva: 0,
+                entries: (0..count).map(ImportEntry::Ordinal).collect(),
+            })
+            .collect();
+        pe
+    }
+
+    #[test]
+    fn the_imports_of_the_program_and_its_dlls_together_may_reach_the_limit_and_not_pass_it() {
+        let mut found = Found::new(&[], importing(&[1, 1]));
+        assert_eq!(found.import_limit, u64::from(MAX_TOTAL_IMPORTS));
+        found.import_limit = 5;
+
+        let at_the_limit = found.add("a.dll", importing(&[2, 1]), Vec::new());
+        assert_eq!(at_the_limit, Library::Beside(1));
+        let over = found.add("b.dll", importing(&[1]), Vec::new());
+
+        assert_eq!(over, Library::Broken);
+        assert_eq!(found.modules.len(), 2, "the DLL is not admitted");
+        assert_eq!(
+            found.problems,
+            [LoadError::Refused(
+                "the program and its DLLs import more than 5 functions".to_string()
+            )]
+        );
+        let mut asked = false;
+        let later = found.ask("c.dll", &mut |_| {
+            asked = true;
+            Ok(None)
+        });
+        assert_eq!(
+            (later, asked),
+            (Library::Broken, false),
+            "the search stopped"
         );
     }
 
