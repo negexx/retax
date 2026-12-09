@@ -3,11 +3,6 @@
 //! The test runs this binary again as a child process (`--exact child`), because `end_now` ends the process that calls
 //! it.
 
-#![allow(
-    clippy::expect_used,
-    reason = "the helpers below are not test functions, so clippy.toml's test allowances do not cover them; a failed setup should stop the test"
-)]
-
 use std::env;
 use std::io::{self, Write};
 use std::process::Command;
@@ -37,7 +32,8 @@ impl Drop for PrintOnDrop {
 }
 
 thread_local! {
-    /// Windows runs the destructor of the thread that calls `ExitProcess`.
+    /// Windows may run the destructor of the thread that calls `ExitProcess`. It did here: the test fails if `end_now`
+    /// uses `ExitProcess`.
     static THREAD_GUARD: PrintOnDrop = const { PrintOnDrop(THREAD_LOCAL_LINE) };
 }
 

@@ -9,8 +9,8 @@ pub fn end_now(code: u32) -> ! {
     // SAFETY: GetCurrentProcess takes no arguments and returns a pseudo-handle for this process, which needs no
     // closing.
     let process = unsafe { GetCurrentProcess() };
-    // SAFETY: `process` is the handle of this process, which has every access right. Ending the process leaves no code
-    // in it that could see a half-done state.
+    // SAFETY: `process` is the pseudo-handle of this process, which is always valid for it. If the call fails, the
+    // `abort` below runs. Ending the process leaves no code in it that could see a half-done state.
     unsafe { TerminateProcess(process, code) };
     // TerminateProcess does not return when it ends the calling process, so it has failed.
     std::process::abort()
