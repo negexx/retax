@@ -148,8 +148,8 @@ pub(crate) unsafe extern "system" fn release(this: *mut Header) -> u32 {
     before.wrapping_sub(1)
 }
 
-/// The method at every position retax does not implement. It takes only `this`: the other arguments of the real method
-/// are left unread, which the x64 calling convention allows for a function that never returns.
+/// The method at every position retax does not implement. It takes only `this`: the x64 calling convention lets a callee
+/// ignore the arguments it does not use, so the other arguments of the real method are left unread.
 ///
 /// # Safety
 ///

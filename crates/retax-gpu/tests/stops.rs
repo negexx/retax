@@ -7,6 +7,7 @@
 #![allow(
     clippy::expect_used,
     clippy::indexing_slicing,
+    clippy::panic,
     reason = "test helpers fail loudly, as test functions do"
 )]
 
@@ -14,10 +15,15 @@ use std::ffi::c_void;
 use std::io::{self, Write};
 use std::process::{self, Command};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::AtomicU32;
 
 use retax_gpu::{DeviceChoice, amd_adapter_present, create_device, functions, set_stop_hook};
+use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Device11, ID3D12Fence};
-use windows::Win32::Graphics::Dxgi::DXGI_ERROR_NOT_FOUND;
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS,
+    DXGI_ERROR_NOT_FOUND, IDXGIFactory4,
+};
 use windows::core::{GUID, HRESULT, Interface};
 
 /// Names the case the child runs. Unset, `child` does nothing.
@@ -44,6 +50,13 @@ fn create(riid: *const GUID) -> *mut c_void {
     device
 }
 
+/// Makes a device for `riid` and gives it back. In a child, a stop means the interface is not accepted.
+fn accept(riid: *const GUID) {
+    let device = create(riid);
+    // SAFETY: the test's only reference; `device` is not used again.
+    assert_eq!(unsafe { method(device, 2)(device) }, 0);
+}
+
 /// The address retax answers the import of `name` with.
 fn stand_in(name: &str) -> *const () {
     let (_, address) = functions()
@@ -51,6 +64,53 @@ fn stand_in(name: &str) -> *const () {
         .find(|(function, _)| *function == name)
         .expect("retax answers this name");
     std::ptr::with_exposed_provenance(address)
+}
+
+/// The start of a device object that retax made, and the PC device it owns. It mirrors the crate's
+/// `Wrapped<ID3D12Device>`, which these tests cannot name.
+#[allow(
+    dead_code,
+    reason = "only cast to, never built: a live device object is read through the cast"
+)]
+#[repr(C)]
+struct DeviceObject {
+    _table: *const c_void,
+    _refs: AtomicU32,
+    _free: *const c_void,
+    pc: ID3D12Device,
+}
+
+/// The LUID of the adapter that the PC device behind `device` was created on.
+fn pc_luid(device: *mut c_void) -> LUID {
+    // SAFETY: `device` is a live object that retax made as a device, so it begins with a `DeviceObject`.
+    let pc = unsafe { &(*device.cast::<DeviceObject>()).pc };
+    // SAFETY: `pc` is a live device.
+    unsafe { pc.GetAdapterLuid() }
+}
+
+/// The LUID of the first graphics card with vendor 0x1002 that is not a software device. The loop is the test's own,
+/// so the code under test does not decide what is expected; `None` when there is none.
+fn first_amd_card_luid() -> Option<LUID> {
+    // SAFETY: the call has no pointer arguments; the binding owns the factory it returns.
+    let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
+        .expect("the DXGI factory is made");
+    for index in 0..u32::MAX {
+        // SAFETY: any index may be asked for; one past the last adapter gives `DXGI_ERROR_NOT_FOUND`.
+        let adapter = match unsafe { factory.EnumAdapters1(index) } {
+            Ok(adapter) => adapter,
+            Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => return None,
+            Err(error) => panic!("listing the adapters failed: {error}"),
+        };
+        // SAFETY: `adapter` is a live adapter.
+        let description = unsafe { adapter.GetDesc1() }.expect("the adapter's description is read");
+        // The vendor ID is written here, not taken from the crate.
+        if description.VendorId == 0x1002
+            && (description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0.cast_unsigned()) == 0
+        {
+            return Some(description.AdapterLuid);
+        }
+    }
+    None
 }
 
 fn print_and_exit_with_5(message: &str) -> ! {
@@ -85,6 +145,8 @@ fn child() {
         "no interface" => {
             create(null());
         }
+        "accepts ID3D12Device" => accept(&ID3D12Device::IID),
+        "accepts ID3D12Device11" => accept(&ID3D12Device11::IID),
         "serialize" => {
             let address = stand_in("D3D12SerializeVersionedRootSignature");
             // SAFETY: the stand-in stops without reading any argument, so it can be called without them.
@@ -115,6 +177,12 @@ fn assert_stops(case: &str, message: &str) {
     let (code, stderr) = run_child(case);
     assert_eq!(code, Some(4), "{stderr}");
     assert!(stderr.contains(message), "{stderr}");
+}
+
+/// Checks that the child of `case` ran to its end, so that nothing stopped it.
+fn assert_passes(case: &str) {
+    let (code, stderr) = run_child(case);
+    assert_eq!(code, Some(0), "{case}: {stderr}");
 }
 
 #[test]
@@ -167,11 +235,8 @@ fn a_null_interface_stops() {
 
 #[test]
 fn both_device_interfaces_are_accepted() {
-    for riid in [ID3D12Device::IID, ID3D12Device11::IID] {
-        let device = create(&raw const riid);
-        // SAFETY: the test's only reference; `device` is not used again.
-        assert_eq!(unsafe { method(device, 2)(device) }, 0);
-    }
+    assert_passes("accepts ID3D12Device");
+    assert_passes("accepts ID3D12Device11");
 }
 
 #[test]
@@ -200,11 +265,14 @@ fn the_console_call_wants_an_amd_card_when_no_choice_was_set() {
     let mut device = null_mut();
     // SAFETY: the unused arguments may be null, and the others point to locals of the right types.
     let result = unsafe { create_device(null_mut(), null(), &ID3D12Device::IID, &raw mut device) };
-    if amd_adapter_present() {
+    if let Some(luid) = first_amd_card_luid() {
         assert_eq!(result.0, 0);
+        assert_eq!(pc_luid(device), luid);
+        assert!(amd_adapter_present());
         // SAFETY: the last reference; `device` is not used again.
         assert_eq!(unsafe { method(device, 2)(device) }, 0);
     } else {
         assert_eq!(result, DXGI_ERROR_NOT_FOUND);
+        assert!(!amd_adapter_present());
     }
 }

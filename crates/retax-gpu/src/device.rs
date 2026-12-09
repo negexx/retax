@@ -50,7 +50,7 @@ pub fn set_device_choice(choice: DeviceChoice) {
     let _ = CHOICE.set(choice);
 }
 
-/// Whether there is an AMD graphics card that retax can use.
+/// Whether there is an AMD graphics card that retax can use. It returns false when the adapters cannot be listed.
 #[must_use]
 pub fn amd_adapter_present() -> bool {
     factory()
@@ -148,6 +148,7 @@ pub unsafe fn create_device(
     match pc_device(choice) {
         // Only a missing AMD card gives no device: a successful `D3D12CreateDevice` always gives one.
         Ok(None) => {
+            // Not `eprintln!`, which panics when stderr cannot be written.
             let _ = writeln!(io::stderr(), "error: {NO_AMD_CARD}");
             DXGI_ERROR_NOT_FOUND
         }
@@ -159,6 +160,7 @@ pub unsafe fn create_device(
         }
         Err(error) => {
             let result = error.code();
+            // Not `eprintln!`, which panics when stderr cannot be written.
             let _ = writeln!(
                 io::stderr(),
                 "error: cannot create the graphics device: {result}"
@@ -172,10 +174,13 @@ pub unsafe fn create_device(
 mod tests {
     use std::ffi::c_void;
     use std::ptr::null_mut;
-    use std::sync::{Mutex, MutexGuard, PoisonError};
 
+    use windows::Win32::Foundation::LUID;
     use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Device11};
-    use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_NOT_FOUND, IDXGIAdapter1};
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS,
+        DXGI_ERROR_NOT_FOUND, IDXGIAdapter1, IDXGIFactory4,
+    };
     use windows::core::{GUID, HRESULT, Interface};
 
     use super::{amd_adapter_present, create_device, factory, functions, set_device_choice};
@@ -188,14 +193,6 @@ mod tests {
         *const GUID,
         *mut *mut c_void,
     ) -> HRESULT;
-
-    /// Direct3D has one device per adapter in a process, so tests that create devices take turns: one reads the PC
-    /// device's reference count.
-    static PC_DEVICE: Mutex<()> = Mutex::new(());
-
-    fn one_at_a_time() -> MutexGuard<'static, ()> {
-        PC_DEVICE.lock().unwrap_or_else(PoisonError::into_inner)
-    }
 
     type RefMethod = unsafe extern "system" fn(*mut c_void) -> u32;
 
@@ -220,7 +217,6 @@ mod tests {
 
     #[test]
     fn references_taken_and_given_back_by_many_threads_cancel_out() {
-        let _turn = one_at_a_time();
         let mut device = null_mut();
         // SAFETY: both pointers are to locals of the right types.
         let result =
@@ -252,8 +248,7 @@ mod tests {
     }
 
     #[test]
-    fn a_null_result_pointer_creates_nothing() {
-        let _turn = one_at_a_time();
+    fn a_null_result_pointer_gives_s_false() {
         // SAFETY: a null result pointer is allowed.
         let result =
             unsafe { create_device(DeviceChoice::Software, &ID3D12Device::IID, null_mut()) };
@@ -274,9 +269,41 @@ mod tests {
         luid == warp
     }
 
+    /// The LUID of the adapter that the PC device behind `device` was created on.
+    fn pc_luid(device: *mut c_void) -> LUID {
+        // SAFETY: `device` is a live object that retax made as a `Wrapped<ID3D12Device>`.
+        let pc = unsafe { &(*device.cast::<Wrapped<ID3D12Device>>()).pc };
+        // SAFETY: `pc` is a live device.
+        unsafe { pc.GetAdapterLuid() }
+    }
+
+    /// The LUID of the first graphics card with vendor 0x1002 that is not a software device. The loop is the test's
+    /// own, so the code under test does not decide what is expected; `None` when there is none.
+    fn first_amd_card_luid() -> Option<LUID> {
+        // SAFETY: the call has no pointer arguments; the binding owns the factory it returns.
+        let factory: IDXGIFactory4 =
+            unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.unwrap();
+        for index in 0..u32::MAX {
+            // SAFETY: any index may be asked for; one past the last adapter gives `DXGI_ERROR_NOT_FOUND`.
+            let adapter = match unsafe { factory.EnumAdapters1(index) } {
+                Ok(adapter) => adapter,
+                Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => return None,
+                Err(error) => panic!("listing the adapters failed: {error}"),
+            };
+            // SAFETY: `adapter` is a live adapter.
+            let description = unsafe { adapter.GetDesc1() }.unwrap();
+            // The vendor ID is written here, not taken from the crate.
+            if description.VendorId == 0x1002
+                && (description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0.cast_unsigned()) == 0
+            {
+                return Some(description.AdapterLuid);
+            }
+        }
+        None
+    }
+
     #[test]
     fn the_console_call_creates_the_device_that_was_chosen_first() {
-        let _turn = one_at_a_time();
         set_device_choice(DeviceChoice::Software);
         set_device_choice(DeviceChoice::Amd);
         let (_, address) = functions()
@@ -308,25 +335,25 @@ mod tests {
 
     #[test]
     fn only_an_amd_card_is_used_when_the_software_device_is_not_asked_for() {
-        let _turn = one_at_a_time();
         let mut device = null_mut();
         // SAFETY: both pointers are to locals of the right types.
         let result =
             unsafe { create_device(DeviceChoice::Amd, &ID3D12Device::IID, &raw mut device) };
-        if amd_adapter_present() {
+        if let Some(luid) = first_amd_card_luid() {
             assert_eq!(result.0, 0);
-            assert!(!is_software(device));
+            assert_eq!(pc_luid(device), luid);
+            assert!(amd_adapter_present());
             // SAFETY: the last reference; `device` is not used again.
             assert_eq!(unsafe { method(device, 2)(device) }, 0);
         } else {
             assert_eq!(result, DXGI_ERROR_NOT_FOUND);
             assert!(device.is_null());
+            assert!(!amd_adapter_present());
         }
     }
 
     #[test]
     fn a_device_counts_its_references_and_releases_the_pc_device() {
-        let _turn = one_at_a_time();
         let mut device = null_mut();
         // SAFETY: both pointers are to locals of the right types.
         let result = unsafe {
