@@ -27,3 +27,4 @@ A program's crash or exit must not take the report with it. The program also nee
 - Crash detection is a heuristic. A program that calls `ExitProcess` with a crash code is reported as crashed. The program could do this on purpose; that is accepted.
 - One program per process. A second load in the same process is refused. Revisit this when DLLs beside the program are loaded.
 - Process detach is forwarded only while the program is running.
+- The helper DLL must have an import directory, even an empty one. Without it Windows loaded the DLL but gave it no TLS slot (seen on Windows 11 build 26300). This is not in Microsoft's documentation, so a Windows update could change it; the two-thread load test would show that.
