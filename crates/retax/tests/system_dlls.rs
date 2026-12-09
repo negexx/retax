@@ -1,7 +1,9 @@
 //! The `retax.exe` that the build makes links the C runtime statically, so a Windows install needs no runtime DLL
-//! beyond the ones that ship with Windows. The test reads the imports of the built file.
+//! beyond the ones that ship with Windows. The tests read the imports of the built file.
 
+use std::env;
 use std::fs;
+use std::path::PathBuf;
 
 use retax_pe::parse;
 
@@ -25,6 +27,30 @@ fn retax_exe_imports_only_dlls_that_ship_with_windows() {
             ships_with_windows(&library.name),
             "retax.exe imports {}, which does not ship with Windows",
             library.name
+        );
+    }
+}
+
+#[test]
+fn retax_exe_imports_are_files_in_the_system_folder() {
+    let bytes = fs::read(env!("CARGO_BIN_EXE_retax")).expect("read retax.exe");
+    let pe = parse(&bytes).expect("retax.exe parses");
+    let system =
+        PathBuf::from(env::var_os("SystemRoot").expect("SystemRoot is set")).join("System32");
+    for library in pe.imports.iter().chain(&pe.delay_imports) {
+        // The test above accepts API-set names by prefix, so they are skipped here.
+        if library
+            .name
+            .to_ascii_lowercase()
+            .starts_with(API_SET_PREFIX)
+        {
+            continue;
+        }
+        assert!(
+            system.join(&library.name).is_file(),
+            "retax.exe imports {}, which is not a file in {}",
+            library.name,
+            system.display()
         );
     }
 }
