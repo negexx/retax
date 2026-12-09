@@ -67,6 +67,10 @@ Step 1 of the plan read the reserved-argument rules from Microsoft's documentati
 
 - The end calls follow Windows. The DLLs run in reverse start order, then the program. Each module runs its thread routines, then its entry point.
 - Process detach reaches only the modules that have started.
+- When the run stops, no new thread event reaches a module. The stop then waits for the thread events that are running on other threads, and only then makes the end calls. So a DLL does not get both at once.
+- The wait ends after five seconds. Then the end calls are made anyway, so a thread event that never returns cannot hang the run. A stop made from inside a thread event does not wait for that event.
+- The detach that `ExitProcess` makes never waits. Windows holds the loader lock there, and the other threads have ended.
+- If `ExitProcess` is called while the stop is still waiting, no module gets an end call. No test covers this.
 - A thread that starts before the events open, and exits after they open, gives a DLL's entry point a thread detach. That entry point never saw the attach. The program's routines get the same call (ADR 0003).
 - In a run that Windows loaded itself (step 14, build 26300), Windows did not call a DLL's TLS routine at process detach when the program returned from its entry point. It did call it when the program ended with `ExitProcess`. retax calls the TLS routine on both paths. The cause of the difference is not known.
 
@@ -98,7 +102,8 @@ Step 1 of the plan read the reserved-argument rules from Microsoft's documentati
 - At most 256 modules, counting the program. So at most 255 DLLs.
 - Each image is at most 1 GiB in `SizeOfImage`. The images together are at most 4 GiB, and the program counts.
 - Each DLL file is at most 1 GiB. The command checks the size before it reads the file. The loader has no per-file limit.
-- The DLL files together are at most 4 GiB. The program's file does not count.
+- The DLL files together are at most 4 GiB. The program's file does not count. A DLL file that is rejected counts too.
+- The program and its DLLs import at most 1,048,576 functions together. That is also the parser's limit for one file. A DLL that would pass it is not admitted, and the search stops.
 - An import name is plain only if it has no `\`, `/`, `:` or NUL. It is at most 255 UTF-16 units. It is not empty, `.` or `..`. It does not end in `.` or a space, because Windows drops those and would open another file. The check is `is_plain_library_name`.
 - The spec gives a shorter rule. This ADR records the rule the code uses.
 - A name that is not plain is never asked of the finder. No DLL and no Windows answer it. Only a stand-in can.
