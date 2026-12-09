@@ -145,3 +145,65 @@ fn callbacks_over_the_limit_are_too_many() {
         })
     );
 }
+
+/// The TLS directory of `image_with_callbacks_at`, inside the first 0x1000 bytes of `.rdata`.
+const SMALL_DIRECTORY: u32 = 0x1800;
+
+/// An image whose `.rdata` has 0x1000 bytes of virtual size. Its TLS directory is at RVA 0x1800, and its one callback
+/// is at `callbacks_rva`, with the zero terminator after it.
+fn image_with_callbacks_at(callbacks_rva: u32) -> TestImage {
+    let mut image = TestImage::new();
+    image.put_u32(SECTION_TABLE + 8, 0x1000);
+    image.put_u64(SMALL_DIRECTORY + 24, IMAGE_BASE + u64::from(callbacks_rva));
+    image.put_u64(callbacks_rva, IMAGE_BASE + 0x1000);
+    image.set_dir(9, SMALL_DIRECTORY, 40);
+    image
+}
+
+#[test]
+fn callbacks_in_raw_data_past_virtual_size_are_not_read() {
+    // RVA 0x2900 is past the 0x1000 bytes of virtual size. `layout` leaves that memory zero, so the parser refuses it.
+    assert_eq!(
+        parse(&image_with_callbacks_at(0x2900).bytes),
+        Err(PeError::RvaOutOfBounds {
+            what: "TLS callback",
+            rva: 0x2900,
+        })
+    );
+}
+
+#[test]
+fn callbacks_inside_virtual_size_are_read_when_raw_data_is_larger() {
+    let pe = parse(&image_with_callbacks_at(0x1900).bytes).expect("image parses");
+    assert_eq!(
+        pe.tls.expect("TLS present").callbacks,
+        vec![IMAGE_BASE + 0x1000]
+    );
+}
+
+#[test]
+fn zero_virtual_size_spans_the_raw_size() {
+    // With VirtualSize 0, the span is the section's 0x3000 bytes of raw data, so RVA 0x2900 is inside it.
+    let mut image = image_with_callbacks_at(0x2900);
+    image.put_u32(SECTION_TABLE + 8, 0);
+    let pe = parse(&image.bytes).expect("image parses");
+    assert_eq!(
+        pe.tls.expect("TLS present").callbacks,
+        vec![IMAGE_BASE + 0x1000]
+    );
+}
+
+#[test]
+fn zero_virtual_size_ends_the_span_at_the_raw_size() {
+    // With VirtualSize 0 and SizeOfRawData 0x1000, the span ends at RVA 0x2000. The callback at 0x2900 is outside it.
+    let mut image = image_with_callbacks_at(0x2900);
+    image.put_u32(SECTION_TABLE + 8, 0);
+    image.put_u32(SECTION_TABLE + 16, 0x1000);
+    assert_eq!(
+        parse(&image.bytes),
+        Err(PeError::RvaOutOfBounds {
+            what: "TLS callback",
+            rva: 0x2900,
+        })
+    );
+}

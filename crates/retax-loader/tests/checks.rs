@@ -281,9 +281,10 @@ fn a_relocation_directory_with_no_fixups_is_refused() {
 #[test]
 fn a_parsed_delay_directory_with_a_zero_first_descriptor_is_refused() {
     // The helper DLL sets the DLL bit, so the test clears it (Characteristics at 0x56) for the check to
-    // reach the delay-import test. Data directory 13 is at 0x130. Its RVA 0x1040 is the helper's empty
-    // import descriptor, which is all zero.
-    let mut bytes = helper_dll(&[], 0).expect("an empty template is accepted");
+    // reach the delay-import test. Data directory 13 is at 0x130. Its RVA 0x1040 starts the template,
+    // which is all zero, so the first descriptor is zero. A 64-byte template makes .data's VirtualSize
+    // 0x94, so the 32-byte descriptor lies inside it.
+    let mut bytes = helper_dll(&[0u8; 64], 0).expect("a 64-byte zero template is accepted");
     bytes[0x56..0x58].copy_from_slice(&0x0022u16.to_le_bytes());
     bytes[0x130..0x134].copy_from_slice(&0x1040u32.to_le_bytes());
     bytes[0x134..0x138].copy_from_slice(&20u32.to_le_bytes());

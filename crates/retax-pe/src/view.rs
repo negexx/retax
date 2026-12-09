@@ -24,6 +24,16 @@ pub(crate) fn element(
     add(base, delta, what)
 }
 
+/// The span of `section` in the image: `VirtualSize`, or `SizeOfRawData` when `VirtualSize` is zero. `layout` in
+/// retax-loader uses the same rule.
+fn span_of(section: &Section) -> u32 {
+    if section.virtual_size == 0 {
+        section.raw_size
+    } else {
+        section.virtual_size
+    }
+}
+
 /// The input bytes plus the layout needed to map RVAs. Every read is bounds-checked.
 pub(crate) struct View<'a> {
     bytes: &'a [u8],
@@ -95,22 +105,25 @@ impl<'a> View<'a> {
         Ok(u64::from_le_bytes(self.array::<8>(offset, what)?))
     }
 
-    /// File offset of `rva`, and how many bytes are mapped from there.
+    /// File offset of `rva`, and how many bytes are mapped from there. Only the first `min(SizeOfRawData, span)` bytes
+    /// of a section come from the file, as `layout` in retax-loader copies them. The rest of its span is zero in the
+    /// loaded image, so an RVA there maps to nothing.
     fn map_rva(&self, rva: u32) -> Option<(u64, u64)> {
         let rva = u64::from(rva);
         let headers = u64::from(self.size_of_headers);
         if rva < headers {
             return Some((rva, headers.checked_sub(rva)?));
         }
-        // The first section whose span holds `rva` decides, even if it has no raw data there.
+        // The first section whose span holds `rva` decides, even if it has no file bytes there.
         let section = self.sections.iter().find(|section| {
             let start = u64::from(section.virtual_address);
-            let span = u64::from(section.virtual_size.max(section.raw_size));
+            let span = u64::from(span_of(section));
             (start..start.saturating_add(span)).contains(&rva)
         })?;
         let delta = rva.checked_sub(u64::from(section.virtual_address))?;
+        let copied = u64::from(section.raw_size.min(span_of(section)));
+        let mapped = copied.checked_sub(delta).filter(|&left| left > 0)?;
         let offset = u64::from(section.raw_offset).checked_add(delta)?;
-        let mapped = u64::from(section.raw_size).checked_sub(delta)?;
         Some((offset, mapped))
     }
 
@@ -476,5 +489,32 @@ mod tests {
                 va: BASE + 0x1_0000_0000,
             })
         );
+    }
+
+    #[test]
+    fn rva_past_virtual_size_in_raw_data_is_not_mapped() {
+        // The virtual size covers RVAs 0x1000 to 0x11FF, and the raw data covers 0x1000 to 0x1FFF. `layout` copies
+        // only the first 0x200 bytes of the raw data, so the RVAs after them map to nothing.
+        let bytes = vec![0u8; 0x1400];
+        let view = view_with(&bytes, 0x200, &[section(0x1000, 0x200, 0x400, 0x1000)]);
+        assert_eq!(view.map_rva(0x11FF), Some((0x5FF, 1)));
+        assert_eq!(view.map_rva(0x1200), None);
+        assert_eq!(view.rva_to_offset(0x11F8, 8, "import"), Ok(0x5F8));
+        assert_eq!(
+            view.rva_to_offset(0x11FC, 8, "import"),
+            Err(PeError::RvaOutOfBounds {
+                what: "import",
+                rva: 0x11FC,
+            })
+        );
+    }
+
+    #[test]
+    fn zero_virtual_size_spans_the_raw_size() {
+        // With VirtualSize 0, the span is the raw data, which covers RVAs 0x1000 to 0x11FF.
+        let bytes = vec![0u8; 0x1000];
+        let view = view_with(&bytes, 0x200, &[section(0x1000, 0, 0x400, 0x200)]);
+        assert_eq!(view.map_rva(0x11FF), Some((0x5FF, 1)));
+        assert_eq!(view.map_rva(0x1200), None);
     }
 }
