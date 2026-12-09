@@ -193,6 +193,11 @@ fn check_exports(pe: &PeFile) -> Result<(), LoadError> {
     Ok(())
 }
 
+/// Whether the export at `rva` is a forwarder: its RVA lies inside the export directory, where a forwarder's text is.
+pub(crate) fn is_forwarder(pe: &PeFile, rva: u32) -> bool {
+    in_directory(rva, declared_directory(pe, EXPORT_DIRECTORY))
+}
+
 /// Whether `rva` lies inside `directory`: at or after its RVA, and less than its size past it.
 fn in_directory(rva: u32, directory: DataDirectory) -> bool {
     rva.checked_sub(directory.rva)

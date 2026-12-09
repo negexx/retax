@@ -17,9 +17,12 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::ptr::{null_mut, with_exposed_provenance};
 
+use common::library::{EntrySpec, ExportSpec, ImportSpec, LibrarySpec, library, offsets};
 use common::pe;
+use common::program::put;
 use retax_loader::{
-    LoadError, Slot, StandIn, Symbol, resolve_imports, system_resolver, write_slots,
+    LoadError, Slot, StandIn, Symbol, resolve_imports, resolve_libraries, system_resolver,
+    write_slots,
 };
 use retax_pe::{ImportEntry, ImportLibrary, PeFile};
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
@@ -696,4 +699,296 @@ fn a_module_of_the_same_name_from_another_folder_is_not_answered_from() {
         answered_from_system,
         "the resolver answered {export} from a module outside {system}"
     );
+}
+
+/// An export by name and ordinal that returns 1.
+fn returns(name: Option<&str>, ordinal: u16) -> ExportSpec {
+    ExportSpec::Returns {
+        name: name.map(str::to_string),
+        ordinal,
+        value: 1,
+    }
+}
+
+/// The imports of a built module: libraries, each with its imports by name (`Ok`) or by ordinal (`Err`).
+fn imports_of(imports: &[(&str, &[Result<&str, u16>])]) -> Vec<(String, Vec<ImportSpec>)> {
+    imports
+        .iter()
+        .map(|(library, entries)| {
+            let entries = entries
+                .iter()
+                .map(|entry| match entry {
+                    Ok(name) => ImportSpec::Name((*name).to_string()),
+                    Err(ordinal) => ImportSpec::Ordinal(*ordinal),
+                })
+                .collect();
+            ((*library).to_string(), entries)
+        })
+        .collect()
+}
+
+fn spec_of(exports: Vec<ExportSpec>, imports: &[(&str, &[Result<&str, u16>])]) -> LibrarySpec {
+    LibrarySpec {
+        exports,
+        imports: imports_of(imports),
+        entry: EntrySpec::None,
+        tls: None,
+        exceptions: false,
+    }
+}
+
+/// The bytes of a DLL with these exports and imports.
+fn dll(exports: Vec<ExportSpec>, imports: &[(&str, &[Result<&str, u16>])]) -> Vec<u8> {
+    library(&spec_of(exports, imports))
+}
+
+/// The bytes of a program with these imports: the same file with the DLL flag cleared.
+fn program(imports: &[(&str, &[Result<&str, u16>])]) -> Vec<u8> {
+    let spec = spec_of(vec![returns(Some("F"), 1)], imports);
+    let mut bytes = library(&spec);
+    put(
+        &mut bytes,
+        offsets(&spec).characteristics,
+        &0x0022u16.to_le_bytes(),
+    );
+    bytes
+}
+
+/// The result of `resolve_libraries` over a folder of `files`, by name, ignoring case. `answers` is what the system
+/// resolver gives, by `library` and `symbol`, and the second value is the imports that it was asked about, as
+/// `library symbol` text.
+fn resolve(
+    program: &[u8],
+    stand_ins: &[StandIn],
+    files: &[(&str, Vec<u8>)],
+    answers: &[(&str, &str)],
+) -> (Result<(), LoadError>, Vec<String>) {
+    let mut asked = Vec::new();
+    let result = resolve_libraries(
+        program,
+        stand_ins,
+        &mut |name| {
+            Ok(files
+                .iter()
+                .find(|(file, _)| file.eq_ignore_ascii_case(name))
+                .map(|(_, bytes)| bytes.clone()))
+        },
+        |library, entry| {
+            let symbol = match entry {
+                ImportEntry::Name { name, .. } => name.clone(),
+                ImportEntry::Ordinal(ordinal) => format!("ordinal {ordinal}"),
+            };
+            asked.push(format!("{library} {symbol}"));
+            answers
+                .iter()
+                .any(|(l, s)| l.eq_ignore_ascii_case(library) && *s == symbol)
+                .then_some(0x7000)
+        },
+    );
+    (result, asked)
+}
+
+/// A stand-in for `library` and `name`, and one for `library` and `ordinal`.
+fn stand_ins(library: &'static str, name: &'static str, ordinal: u16) -> Vec<StandIn> {
+    vec![
+        StandIn {
+            library,
+            symbol: Symbol::Name(name),
+            address: 0x1000,
+        },
+        StandIn {
+            library,
+            symbol: Symbol::Ordinal(ordinal),
+            address: 0x2000,
+        },
+    ]
+}
+
+#[test]
+fn a_dll_beside_the_program_answers_its_imports_before_a_stand_in_and_the_system() {
+    let k = dll(vec![returns(Some("Answer"), 1), returns(None, 2)], &[]);
+    // The program writes the library name in another case, and the stand-in and the system have answers too.
+    let p = program(&[("K.dll", &[Ok("Answer"), Err(2)])]);
+    let (result, asked) = resolve(
+        &p,
+        &stand_ins("k.dll", "Answer", 2),
+        &[("k.dll", k)],
+        &[("k.dll", "Answer"), ("k.dll", "ordinal 2")],
+    );
+    assert_eq!(result, Ok(()));
+    assert_eq!(asked, Vec::<String>::new(), "the system is not asked");
+}
+
+#[test]
+fn a_name_or_ordinal_that_a_dll_beside_the_program_lacks_is_missing_and_nothing_else_answers_it() {
+    let k = dll(vec![returns(Some("Here"), 1)], &[]);
+    let p = program(&[("k.dll", &[Ok("Here"), Ok("Gone"), Err(9)])]);
+    let (result, asked) = resolve(
+        &p,
+        &stand_ins("k.dll", "Gone", 9),
+        &[("k.dll", k)],
+        &[("k.dll", "Gone"), ("k.dll", "ordinal 9")],
+    );
+    assert_eq!(
+        result,
+        Err(LoadError::MissingImports(vec![
+            "k.dll Gone".to_string(),
+            "k.dll ordinal 9".to_string(),
+        ]))
+    );
+    assert_eq!(asked, Vec::<String>::new(), "the system is not asked");
+}
+
+#[test]
+fn a_forwarded_export_is_a_missing_import_with_a_suffix() {
+    let forwarder = ExportSpec::Forwarder {
+        name: "Fwd".to_string(),
+        ordinal: 1,
+        target: "other.Func".to_string(),
+    };
+    let k = dll(vec![forwarder, returns(Some("Real"), 2)], &[]);
+    let p = program(&[("k.dll", &[Ok("Fwd"), Err(1), Ok("Real")])]);
+    let (result, asked) = resolve(
+        &p,
+        &stand_ins("k.dll", "Fwd", 1),
+        &[("k.dll", k)],
+        &[("k.dll", "Fwd"), ("k.dll", "ordinal 1")],
+    );
+    assert_eq!(
+        result,
+        Err(LoadError::MissingImports(vec![
+            "k.dll Fwd (forwarded export)".to_string(),
+            "k.dll ordinal 1 (forwarded export)".to_string(),
+        ]))
+    );
+    assert_eq!(asked, Vec::<String>::new(), "the system is not asked");
+}
+
+#[test]
+fn an_import_from_a_broken_library_adds_no_line() {
+    // The file is a program, not a DLL, so it is refused. Its name is also a stand-in's, and the system would answer.
+    let broken = program(&[]);
+    let p = program(&[("bad.dll", &[Ok("F"), Err(3)])]);
+    let (result, asked) = resolve(
+        &p,
+        &stand_ins("bad.dll", "F", 3),
+        &[("bad.dll", broken)],
+        &[("bad.dll", "F")],
+    );
+    assert_eq!(
+        result,
+        Err(LoadError::InModule {
+            module: "bad.dll".to_string(),
+            error: Box::new(LoadError::Refused("the file is not a DLL".to_string())),
+        })
+    );
+    assert_eq!(asked, Vec::<String>::new(), "the system is not asked");
+}
+
+#[test]
+fn an_import_of_a_dll_from_a_broken_library_adds_no_line_either() {
+    let broken = program(&[]);
+    let a = dll(
+        vec![returns(Some("A"), 1)],
+        &[("bad.dll", &[Ok("F")]), ("z.dll", &[Ok("Z")])],
+    );
+    let p = program(&[("a.dll", &[Ok("A")])]);
+    let (result, _) = resolve(&p, &[], &[("a.dll", a), ("bad.dll", broken)], &[]);
+    assert_eq!(
+        result,
+        Err(LoadError::Several(vec![
+            LoadError::InModule {
+                module: "bad.dll".to_string(),
+                error: Box::new(LoadError::Refused("the file is not a DLL".to_string())),
+            },
+            LoadError::InModule {
+                module: "a.dll".to_string(),
+                error: Box::new(LoadError::MissingImports(vec!["z.dll Z".to_string()])),
+            },
+        ]))
+    );
+}
+
+#[test]
+fn every_missing_import_of_every_module_is_listed_in_one_error_with_its_module() {
+    let k = dll(vec![returns(Some("K"), 1)], &[]);
+    let a = dll(
+        vec![returns(Some("F"), 1)],
+        &[("k.dll", &[Ok("Gone2")]), ("z.dll", &[Ok("Zed"), Err(4)])],
+    );
+    let p = program(&[("a.dll", &[Ok("F")]), ("k.dll", &[Ok("Gone")])]);
+    let (result, _) = resolve(&p, &[], &[("a.dll", a), ("k.dll", k)], &[]);
+    let Err(error) = result else {
+        panic!("the imports are missing");
+    };
+    assert_eq!(
+        error.to_string(),
+        "a.dll: missing import k.dll Gone2\n\
+         a.dll: missing import z.dll Zed\n\
+         a.dll: missing import z.dll ordinal 4\n\
+         missing import k.dll Gone"
+    );
+}
+
+#[test]
+fn the_program_can_import_by_ordinal_from_a_dll_beside_it() {
+    let k = dll(vec![returns(None, 2)], &[]);
+    let p = program(&[("k.dll", &[Err(2)])]);
+    let (result, asked) = resolve(&p, &[], &[("k.dll", k)], &[]);
+    assert_eq!(result, Ok(()));
+    assert_eq!(asked, Vec::<String>::new());
+}
+
+#[test]
+fn a_dll_import_from_a_library_that_is_not_beside_the_program_reaches_the_system() {
+    let a = dll(
+        vec![returns(Some("F"), 1)],
+        &[("sys.dll", &[Ok("Q"), Err(5)])],
+    );
+    let p = program(&[("a.dll", &[Ok("F")])]);
+    let (result, asked) = resolve(
+        &p,
+        &[],
+        &[("a.dll", a)],
+        &[("sys.dll", "Q"), ("sys.dll", "ordinal 5")],
+    );
+    assert_eq!(result, Ok(()));
+    assert_eq!(asked, ["sys.dll Q", "sys.dll ordinal 5"]);
+}
+
+#[test]
+fn a_stand_in_answers_a_dll_import_of_a_library_that_is_not_beside_the_program() {
+    let a = dll(
+        vec![returns(Some("F"), 1)],
+        &[("winmm.dll", &[Ok("timeGetTime"), Err(7)])],
+    );
+    let p = program(&[("a.dll", &[Ok("F")])]);
+    let (result, asked) = resolve(
+        &p,
+        &stand_ins("winmm.dll", "timeGetTime", 7),
+        &[("a.dll", a)],
+        &[],
+    );
+    assert_eq!(result, Ok(()));
+    assert_eq!(asked, Vec::<String>::new(), "the system is not asked");
+}
+
+#[test]
+fn the_program_is_checked_before_any_library_is_asked_for() {
+    let mut asked = false;
+    let not_a_program = dll(vec![returns(Some("F"), 1)], &[]);
+    let result = resolve_libraries(
+        &not_a_program,
+        &[],
+        &mut |_| {
+            asked = true;
+            Ok(None)
+        },
+        |_, _| None,
+    );
+    assert_eq!(
+        result,
+        Err(LoadError::Refused("the program is a DLL".to_string()))
+    );
+    assert!(!asked, "the finder was not called");
 }

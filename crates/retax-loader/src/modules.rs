@@ -61,10 +61,6 @@ pub(crate) struct ModuleSet<'a> {
     /// last.
     pub(crate) modules: Vec<Module<'a>>,
     /// Each import name, in lowercase, with what it stands for. A name that is not plain is not in it.
-    #[expect(
-        dead_code,
-        reason = "used by resolve_module in step 9, which removes this attribute"
-    )]
     pub(crate) libraries: HashMap<String, Library>,
     /// Each refusal found so far, in the order found.
     pub(crate) problems: Vec<LoadError>,
