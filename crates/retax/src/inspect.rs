@@ -19,6 +19,7 @@ const TOO_LARGE: &str = "file is larger than 1 GiB";
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const FILE_SHARE_READ: u32 = 0x1;
 const FILE_SHARE_WRITE: u32 = 0x2;
+const FILE_ADD_FILE: u32 = 0x2;
 
 /// Inspects `folder` and writes the JSON report to `out`, replacing any file there.
 /// Returns the number of files reported.
@@ -53,10 +54,11 @@ fn check_and_write_report(folder: &Path, out: &Path, bytes: &[u8]) -> Result<(),
 
 /// Opens `dir` without sharing delete. While the file is open, `dir` and the folders above it cannot
 /// be renamed, and `dir` cannot be removed, because those need a handle that allows delete. Files
-/// inside `dir` can still be written and renamed.
+/// inside `dir` can still be written and renamed. Only `FILE_ADD_FILE` is requested, so a user who
+/// may write into `dir` but not list it can still hold it.
 fn hold_folder(dir: &Path) -> io::Result<fs::File> {
     fs::OpenOptions::new()
-        .read(true)
+        .access_mode(FILE_ADD_FILE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .open(dir)
@@ -384,6 +386,38 @@ mod tests {
         assert!(renamed_dir.is_ok(), "{renamed_dir:?}");
         assert!(renamed_parent.is_ok(), "{renamed_parent:?}");
         assert!(renamed_tree.is_ok(), "{renamed_tree:?}");
+    }
+
+    /// Runs `icacls` on `dir` with `args`. The result is returned rather than checked, so a test can
+    /// restore the folder before it asserts.
+    fn icacls(dir: &Path, args: &[&str]) -> io::Result<process::Output> {
+        process::Command::new("icacls").arg(dir).args(args).output()
+    }
+
+    #[test]
+    fn held_folder_can_be_written_into_by_a_user_who_cannot_list_it() {
+        let base = scratch_dir("held_folder_not_listable");
+        let dir = base.join("dir");
+        fs::create_dir_all(&dir).unwrap();
+        let user = std::env::var("USERNAME").expect("USERNAME is set on Windows");
+        let deny = format!("{user}:(RD)");
+        let denied = icacls(&dir, &["/deny", deny.as_str()]);
+        let written =
+            hold_folder(&dir).and_then(|_held| write_report(&dir.join("report.json"), b"{}"));
+        // The deny entry is removed before any assertion, so the folder is removed even if one fails.
+        let restored = icacls(&dir, &["/remove:d", user.as_str()]);
+        let cleanup = fs::remove_dir_all(&base);
+
+        assert!(
+            denied.is_ok_and(|output| output.status.success()),
+            "icacls could not deny listing"
+        );
+        assert!(
+            restored.is_ok_and(|output| output.status.success()),
+            "icacls could not remove the deny entry"
+        );
+        assert!(written.is_ok(), "{written:?}");
+        cleanup.unwrap();
     }
 
     #[test]
