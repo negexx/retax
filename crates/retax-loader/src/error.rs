@@ -22,6 +22,17 @@ pub enum LoadError {
     Windows { call: &'static str, code: u32 },
     /// The per-thread data could not be written or set up.
     Helper(String),
+    /// A problem in the DLL named `module`, which is its import name. Display prints every line of `error`'s text,
+    /// each prefixed with `{module}: `. The name is printed as given: the code that builds this value escapes it first.
+    InModule {
+        module: String,
+        error: Box<LoadError>,
+    },
+    /// Several problems, one after another. Display prints each error's text, joined with a single newline.
+    Several(Vec<LoadError>),
+    /// The start routine of the DLL named `module` reported failure. Display prints the name as given: the code that
+    /// builds this value escapes it first.
+    StartFailed(String),
 }
 
 impl fmt::Display for LoadError {
@@ -41,15 +52,49 @@ impl fmt::Display for LoadError {
             }
             Self::Windows { call, code } => write!(f, "{call} failed with Windows error {code}"),
             Self::Helper(message) => write!(f, "per-thread data: {message}"),
+            Self::InModule { module, error } => {
+                let lines: Vec<String> = error
+                    .to_string()
+                    .lines()
+                    .map(|line| format!("{module}: {line}"))
+                    .collect();
+                f.write_str(&lines.join("\n"))
+            }
+            Self::Several(errors) => {
+                let texts: Vec<String> = errors.iter().map(ToString::to_string).collect();
+                f.write_str(&texts.join("\n"))
+            }
+            Self::StartFailed(module) => {
+                write!(f, "the start routine of {module} reported failure")
+            }
         }
     }
 }
 
 impl std::error::Error for LoadError {}
 
+/// Gives `Ok(())` for no errors, the error itself, unchanged, for exactly one, and `Err(Several(errors))`, with all
+/// of them in order, for more.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "called from modules.rs in step 8, which removes this attribute"
+    )
+)]
+pub(crate) fn combine(mut errors: Vec<LoadError>) -> Result<(), LoadError> {
+    if errors.len() > 1 {
+        return Err(LoadError::Several(errors));
+    }
+    match errors.pop() {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::LoadError;
+    use super::{LoadError, combine};
     use retax_pe::PeError;
 
     #[test]
@@ -85,6 +130,40 @@ mod tests {
                 LoadError::Helper("Windows did not assign a slot".to_string()),
                 "per-thread data: Windows did not assign a slot",
             ),
+            (
+                LoadError::InModule {
+                    module: "a.dll".to_string(),
+                    error: Box::new(LoadError::MissingImports(vec![
+                        "k.dll F".to_string(),
+                        "k.dll ordinal 3".to_string(),
+                    ])),
+                },
+                "a.dll: missing import k.dll F\na.dll: missing import k.dll ordinal 3",
+            ),
+            (
+                LoadError::InModule {
+                    module: "b.dll".to_string(),
+                    error: Box::new(LoadError::Refused("the file is not a DLL".to_string())),
+                },
+                "b.dll: refused: the file is not a DLL",
+            ),
+            (
+                LoadError::Several(vec![
+                    LoadError::InModule {
+                        module: "a.dll".to_string(),
+                        error: Box::new(LoadError::MissingImports(vec![
+                            "k.dll F".to_string(),
+                            "k.dll ordinal 3".to_string(),
+                        ])),
+                    },
+                    LoadError::OutOfBounds("headers"),
+                ]),
+                "a.dll: missing import k.dll F\na.dll: missing import k.dll ordinal 3\nrefused: headers lies outside the program's memory",
+            ),
+            (
+                LoadError::StartFailed("fail.dll".to_string()),
+                "the start routine of fail.dll reported failure",
+            ),
         ];
         for (error, text) in cases {
             assert_eq!(error.to_string(), text);
@@ -95,5 +174,30 @@ mod tests {
     fn error_implements_std_error() {
         let error = LoadError::Refused(String::new());
         let _: &dyn std::error::Error = &error;
+    }
+
+    #[test]
+    fn the_new_variants_implement_std_error() {
+        let in_module = LoadError::InModule {
+            module: "a.dll".to_string(),
+            error: Box::new(LoadError::Refused(String::new())),
+        };
+        let several = LoadError::Several(Vec::new());
+        let start = LoadError::StartFailed("a.dll".to_string());
+        for error in [&in_module, &several, &start] {
+            let _: &dyn std::error::Error = error;
+        }
+    }
+
+    #[test]
+    fn combine_gives_ok_for_none_the_error_itself_for_one_and_several_for_more() {
+        assert_eq!(combine(Vec::new()), Ok(()));
+        let one = LoadError::Refused("one".to_string());
+        assert_eq!(combine(vec![one.clone()]), Err(one));
+        let two = vec![
+            LoadError::Refused("one".to_string()),
+            LoadError::OutOfBounds("headers"),
+        ];
+        assert_eq!(combine(two.clone()), Err(LoadError::Several(two)));
     }
 }

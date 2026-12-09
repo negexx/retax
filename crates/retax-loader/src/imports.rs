@@ -228,7 +228,7 @@ fn missing_line(library: &str, entry: &ImportEntry) -> String {
 /// or `\u{1b}`. The backslash is one of them, so a backslash and an n do not print like a newline. The line and
 /// paragraph separators and the bidirectional controls, U+2028, U+2029, U+202A to U+202E and U+2066 to U+2069, are
 /// written as `\u{..}`. Other characters are kept.
-fn escape_control(text: &str) -> String {
+pub(crate) fn escape_control(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
