@@ -36,6 +36,7 @@ dependencies = [
 name = "retax"
 version = "0.1.0"
 dependencies = [
+ "retax-gpu",
  "retax-loader",
  "retax-pe",
  "serde",

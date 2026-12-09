@@ -8,9 +8,11 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, ExitCode};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::Duration;
 
+use retax_gpu::DeviceChoice;
 use retax_loader::{LoadError, Loaded, load_with_libraries, quiet_crash_dialogs};
 
 use crate::inspect::{MAX_FILE_LEN, TOO_LARGE};
@@ -18,6 +20,10 @@ use crate::stand_ins;
 
 /// The file in the run folder where the child records what it did.
 const STATUS_FILE: &str = "status";
+
+/// The option that runs the program on Windows' software Direct3D 12 device, not on an AMD card. `retax run` reads it,
+/// and passes it on to the child.
+pub const SOFTWARE_DEVICE: &str = "--software-device";
 
 /// The most of the status file that is read. The child writes two short lines, so a longer file is cut here.
 const STATUS_LIMIT: u64 = 4096;
@@ -57,6 +63,13 @@ impl IndexedListing {
     }
 }
 
+/// The options of `retax run`, which `main.rs` reads. Another option is one more field here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RunOptions {
+    /// Whether the program runs on Windows' software device, not on an AMD card.
+    pub software_device: bool,
+}
+
 /// How a program ended.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -70,6 +83,8 @@ pub enum Outcome {
     ChildCrashed(u32),
     /// The program never started.
     NotLoaded,
+    /// The program called a method that retax does not implement, and the child stopped there.
+    Stopped,
 }
 
 /// Decides how a program ended, from the child's status file and its exit code.
@@ -86,6 +101,10 @@ pub enum Outcome {
 /// A `not started` line, which the child writes after `loaded` when running the program fails before its entry point,
 /// such as a DLL's start routine that reports failure, makes the outcome `NotLoaded` too. The program can write to the
 /// status file, so that line counts only with the child's exit code 3 and no `returned` line.
+///
+/// A `stopped` line, which the stop hook writes when the program calls a method that retax does not implement, makes
+/// the outcome `Stopped` when the child exits with 4 and there is no `returned` line. As with `not started`, the
+/// program can write that line too, so it counts only with that exit code and as a complete line.
 pub fn classify(status: &str, exit_code: Option<i32>) -> Outcome {
     let code = exit_code.map_or(u32::MAX, i32::cast_unsigned);
     // The text up to the last newline. A line that the cap cut short has no newline after it, so it is left out.
@@ -95,6 +114,10 @@ pub fn classify(status: &str, exit_code: Option<i32>) -> Outcome {
         .find_map(|line| line.strip_prefix("returned ")?.parse::<u32>().ok());
     if let (Some(0), Some(value)) = (exit_code, returned) {
         return Outcome::Returned(value);
+    }
+    if returned.is_none() && exit_code == Some(4) && complete.lines().any(|line| line == "stopped")
+    {
+        return Outcome::Stopped;
     }
     if returned.is_none()
         && exit_code == Some(3)
@@ -124,7 +147,7 @@ fn is_crash_code(code: u32) -> bool {
 
 /// Runs `program` in a child process and reports how it ended. A program that is not a file, or that is in the temp
 /// folder, is reported before any child starts.
-pub fn run_parent(program: &Path) -> ExitCode {
+pub fn run_parent(program: &Path, options: RunOptions) -> ExitCode {
     if !program.is_file() {
         eprintln!("error: program not found");
         return ExitCode::from(1);
@@ -135,7 +158,7 @@ pub fn run_parent(program: &Path) -> ExitCode {
         );
         return ExitCode::from(1);
     }
-    match run_in_folder(program) {
+    match run_in_folder(program, options) {
         Ok(outcome) => report(&outcome),
         Err(message) => {
             eprintln!("error: {message}");
@@ -165,9 +188,9 @@ fn in_temp_folder(program: &Path) -> bool {
 
 /// Creates a run folder, runs the child in it, reads what the child recorded and removes the folder. The folder is
 /// removed even when the child cannot start, so no run leaves one behind.
-fn run_in_folder(program: &Path) -> Result<Outcome, String> {
+fn run_in_folder(program: &Path, options: RunOptions) -> Result<Outcome, String> {
     let folder = create_run_folder()?;
-    let child = run_child_process(&folder, program);
+    let child = run_child_process(&folder, program, options);
     let status = File::open(folder.join(STATUS_FILE)).map_or_default(read_status);
     let removed = remove_run_folder(&folder);
     let code = child.map_err(|err| format!("cannot start the program: {err}"))?;
@@ -194,14 +217,18 @@ fn create_run_folder() -> Result<PathBuf, String> {
 }
 
 /// Starts `retax run-child` on `program` with `folder` as its run folder, and waits for it. Returns its exit code. A
-/// child with no exit code gives `None`, which `classify` reads as a crash.
-fn run_child_process(folder: &Path, program: &Path) -> io::Result<Option<i32>> {
-    let status = Command::new(env::current_exe()?)
-        .arg("run-child")
-        .arg(folder)
-        .arg(program)
-        .status()?;
-    Ok(status.code())
+/// child with no exit code gives `None`, which `classify` reads as a crash. The options are passed on to the child.
+fn run_child_process(
+    folder: &Path,
+    program: &Path,
+    options: RunOptions,
+) -> io::Result<Option<i32>> {
+    let mut command = Command::new(env::current_exe()?);
+    command.arg("run-child").arg(folder).arg(program);
+    if options.software_device {
+        command.arg(SOFTWARE_DEVICE);
+    }
+    Ok(command.status()?.code())
 }
 
 /// Removes the run folder, trying up to `REMOVE_TRIES` times. Returns false if it is still there after the last try.
@@ -246,6 +273,10 @@ fn report(outcome: &Outcome) -> ExitCode {
             eprintln!("error: program was not started");
             ExitCode::from(1)
         }
+        Outcome::Stopped => {
+            eprintln!("error: program was stopped");
+            ExitCode::from(1)
+        }
     }
 }
 
@@ -253,9 +284,13 @@ fn report(outcome: &Outcome) -> ExitCode {
 /// report with it. It writes `loaded` to the status file once the program is loaded, and `returned N` once the program
 /// has returned. It exits with 3 when the program cannot be read or loaded, and when running it fails before its entry
 /// point, such as a DLL's start routine that reports failure; in the second case it first writes `not started`. It exits
-/// with 1 for any other failure.
-pub fn run_child(folder: &Path, program: &Path) -> ExitCode {
+/// with 1 for any other failure. With the software device option, the graphics device is Windows' software device. A
+/// stop exits with 4, after it writes `stopped`.
+pub fn run_child(folder: &Path, program: &Path, options: RunOptions) -> ExitCode {
     quiet_crash_dialogs();
+    if options.software_device {
+        retax_gpu::set_device_choice(DeviceChoice::Software);
+    }
     match child_steps(folder, program) {
         Ok(()) => ExitCode::SUCCESS,
         Err(stop) => {
@@ -273,6 +308,10 @@ struct Stop {
     text: String,
 }
 
+/// A copy of the status file's handle, for `stop_program`. `File::try_clone` shares the position with the original, so
+/// a line that the copy writes comes after the lines that `record` wrote.
+static STATUS: OnceLock<File> = OnceLock::new();
+
 /// The child's steps, in order. The status file is created before the program is read, and `loaded` is written before the
 /// program runs. So a program runs only when the parent can see that it loaded.
 fn child_steps(folder: &Path, program: &Path) -> Result<(), Stop> {
@@ -280,6 +319,13 @@ fn child_steps(folder: &Path, program: &Path) -> Result<(), Stop> {
         code: 1,
         text: format!("cannot create the status file: {err}"),
     })?;
+    let copy = status.try_clone().map_err(|err| Stop {
+        code: 1,
+        text: format!("cannot create the status file: {err}"),
+    })?;
+    // Set before the stop hook, so that a stop always finds the file.
+    let _ = STATUS.set(copy);
+    retax_gpu::set_stop_hook(stop_program);
     let loaded = load_program(program, folder).map_err(|text| Stop { code: 3, text })?;
     record(&mut status, "loaded")?;
     let returned = returned_or_not_started(&mut status, run_program(loaded))?;
@@ -302,6 +348,18 @@ fn returned_or_not_started(status: &mut File, result: Result<u32, LoadError>) ->
             })
         }
     }
+}
+
+/// The stop hook of `retax-gpu`, called when the program calls a method that retax does not implement. The status
+/// file gets `stopped`, the message is printed, and the child exits with 4, so the DLLs' end routines still run. It
+/// runs on the program's threads, so it does not panic.
+fn stop_program(message: &str) -> ! {
+    if let Some(mut status) = STATUS.get() {
+        let _ = writeln!(status, "stopped");
+    }
+    // Not `eprintln!`, which panics when stderr cannot be written.
+    let _ = writeln!(io::stderr(), "error: {message}");
+    process::exit(4);
 }
 
 /// Runs `loaded` and returns what its entry point returns. This is the one place in retax where a program's code is
@@ -687,6 +745,47 @@ mod tests {
         assert_eq!(
             classify("loaded\nnot started", Some(3)),
             Outcome::EndedItself(3)
+        );
+    }
+
+    #[test]
+    fn a_stopped_line_with_exit_code_4_is_a_stop() {
+        assert_eq!(classify("loaded\nstopped\n", Some(4)), Outcome::Stopped);
+    }
+
+    #[test]
+    fn a_stop_from_a_dll_start_routine_has_no_loaded_line() {
+        assert_eq!(classify("stopped\n", Some(4)), Outcome::Stopped);
+    }
+
+    #[test]
+    fn a_stopped_line_with_another_exit_code_keeps_the_old_outcome() {
+        for code in [0, 1, 3] {
+            assert_eq!(
+                classify("loaded\nstopped\n", Some(code)),
+                Outcome::EndedItself(code.cast_unsigned()),
+                "exit code {code}"
+            );
+        }
+        assert_eq!(
+            classify("loaded\nstopped\n", Some(0xC000_0005_u32.cast_signed())),
+            Outcome::Crashed(0xC000_0005)
+        );
+    }
+
+    #[test]
+    fn a_stopped_line_after_a_returned_line_keeps_the_old_outcome() {
+        assert_eq!(
+            classify("loaded\nreturned 7\nstopped\n", Some(4)),
+            Outcome::EndedItself(4)
+        );
+    }
+
+    #[test]
+    fn a_stopped_line_cut_short_does_not_count() {
+        assert_eq!(
+            classify("loaded\nstopped", Some(4)),
+            Outcome::EndedItself(4)
         );
     }
 

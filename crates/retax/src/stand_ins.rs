@@ -1,5 +1,6 @@
-//! The stand-ins that answer a test program's imports. Each one returns a fixed value, so a program that calls it shows
-//! that the call reached retax. They stand in for the real console libraries, which are not written yet.
+//! The stand-ins that answer a test program's imports. The ones here return a fixed value, so a program that calls one
+//! shows that the call reached retax. They stand in for the real console libraries, which are not written yet. The
+//! graphics stand-ins come from `retax_gpu`, and `table` includes them.
 
 use retax_loader::{StandIn, Symbol};
 
@@ -23,10 +24,10 @@ extern "system" fn ordinal_seven() -> u32 {
     0x1007
 }
 
-/// The stand-ins, one per import that the test programs use. The loader matches each library name without regard to
-/// case.
+/// The stand-ins, one per import that the test programs use, and then the graphics ones. The loader matches each
+/// library name without regard to case.
 pub fn table() -> Vec<StandIn> {
-    vec![
+    let mut table = vec![
         StandIn {
             library: "xgameruntime.dll",
             symbol: Symbol::Name("XGameRuntimeInitialize"),
@@ -47,7 +48,20 @@ pub fn table() -> Vec<StandIn> {
             symbol: Symbol::Ordinal(7),
             address: ordinal_seven as *const () as usize,
         },
-    ]
+    ];
+    table.extend(graphics());
+    table
+}
+
+/// The graphics stand-ins, from `retax_gpu`, each under the library that a program imports it from.
+fn graphics() -> impl Iterator<Item = StandIn> {
+    retax_gpu::functions()
+        .into_iter()
+        .map(|(name, address)| StandIn {
+            library: retax_gpu::LIBRARY,
+            symbol: Symbol::Name(name),
+            address,
+        })
 }
 
 #[cfg(test)]
@@ -86,6 +100,15 @@ mod tests {
                 address: ordinal_seven as *const () as usize,
             },
         ];
-        assert_eq!(table(), expected);
+        assert_eq!(table()[..expected.len()], expected);
+    }
+
+    #[test]
+    fn the_device_function_is_answered_from_the_console_library() {
+        let stand_in = table()
+            .into_iter()
+            .find(|stand_in| stand_in.symbol == Symbol::Name("D3D12XboxCreateDevice"))
+            .expect("the table has D3D12XboxCreateDevice");
+        assert_eq!(stand_in.library, "d3d12_xs.dll");
     }
 }

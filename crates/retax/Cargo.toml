@@ -8,6 +8,7 @@ publish = false
 workspace = true
 
 [dependencies]
+retax-gpu = { path = "../retax-gpu" }
 retax-loader = { path = "../retax-loader" }
 retax-pe = { path = "../retax-pe" }
 serde = { workspace = true }
