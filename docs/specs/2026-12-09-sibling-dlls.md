@@ -42,7 +42,7 @@ Real programs ship with DLLs in their own folder, and those DLLs import each oth
 5. **Map.** All modules are reserved first, so each one's address is known. Then each is laid out, relocated and given its import addresses, its per-thread data (below), its page protections and its exception table.
 6. **Start.** Nothing from the program or a DLL runs before this step. The start routines of the DLLs run in dependency order. For each DLL its thread routines (TLS callbacks) and its entry point get the process-start call, in the order Windows uses, with the arguments Windows gives a DLL that a program imports. Then come the program's thread routines and entry point, as today. If a DLL's entry point reports failure, the end calls run for the DLLs that already started, in reverse order, the program is not run and the run is reported as not started, naming the DLL.
 7. **Thread events.** Thread starts and exits reach every module's routines, in the order Windows uses. They open once all process-start calls have returned, as today.
-8. **Stop.** When the program's entry point returns, the end calls run: the program's routines, then the DLLs' in reverse start order.
+8. **Stop.** When the program's entry point returns, the end calls run in the order Windows uses: the DLLs' in reverse start order, then the program's routines.
 
 **Per-thread data for DLLs.** A DLL with per-thread data gets its own helper DLL, generated and loaded the way the program's is, so Windows sets up its data on every thread. Each helper DLL goes in the run folder under the user's temp folder, which is removed after the child ends. The forwarder that holds one program's thread routines holds a list of modules instead.
 
