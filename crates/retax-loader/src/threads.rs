@@ -3,6 +3,7 @@
 //! It also forwards thread starts and exits to every module's routines, through retax's own TLS callback.
 
 use std::arch::asm;
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -14,6 +15,8 @@ use std::process;
 use std::ptr::{null_mut, read_volatile, with_exposed_provenance_mut};
 use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{FreeLibrary, GetLastError, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::LoadLibraryExW;
@@ -326,6 +329,49 @@ fn attach_order_is_valid(module_count: usize, order: &[usize]) -> bool {
 /// stopped. A stored `Routines` is never freed, so a callback that races with a stop never reads freed memory.
 static FORWARD: AtomicPtr<Routines> = AtomicPtr::new(null_mut());
 
+/// How many thread starts and exits the TLS callback is handling now. `run_stop_routines` waits for them.
+static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// How much of `IN_FLIGHT` is this thread's. A routine may call `run_stop_routines` from inside a notification, and
+    /// that stop must not wait for itself. The value is constant at the start and has no destructor, so reading and
+    /// writing it in the TLS callback allocates nothing, takes no lock and cannot panic.
+    static OWN_IN_FLIGHT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The longest that `run_stop_routines` waits for the notifications that are running, so that one that never returns
+/// cannot hang the stop.
+const STOP_WAIT: Duration = Duration::from_secs(5);
+
+/// One thread start or exit that the TLS callback is handling. It is counted from `enter` until it is dropped.
+struct Notification;
+
+impl Notification {
+    fn enter() -> Self {
+        OWN_IN_FLIGHT.set(OWN_IN_FLIGHT.get().saturating_add(1));
+        // SeqCst: see `on_thread_event`.
+        IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for Notification {
+    fn drop(&mut self) {
+        // SeqCst: the stop that reads the lower count also sees everything that the routines wrote.
+        IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+        OWN_IN_FLIGHT.set(OWN_IN_FLIGHT.get().saturating_sub(1));
+    }
+}
+
+/// Waits until `in_flight` is no more than `own`, the caller's part of it, or until `limit` has passed.
+fn wait_for_others(in_flight: &AtomicUsize, own: usize, limit: Duration) {
+    let start = Instant::now();
+    // SeqCst: see `on_thread_event`.
+    while in_flight.load(Ordering::SeqCst) > own && start.elapsed() < limit {
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// The entries of the `.CRT$XLB` section are TLS callbacks, which Windows calls for the process and for every
 /// thread. `#[used]` keeps this static in its object file. `publish` refers to it, so the linker
 /// keeps that object.
@@ -348,7 +394,7 @@ static THREAD_CALLBACK: TlsRoutine = on_thread_event;
 /// also tolerate these calls:
 ///
 /// - A call that arrives after `run_stop_routines` has returned. A callback that was already running on another
-///   thread can still reach a routine after the stop.
+///   thread, and that outlived the stop's wait, can still reach a routine after the stop.
 /// - A call that overlaps a call on another thread, so the two run at the same time.
 /// - A call that re-enters the routine on the same thread. For example, a routine that calls `ExitProcess` makes
 ///   Windows call the process-detach path again, and that calls the routine again.
@@ -394,7 +440,7 @@ pub unsafe fn forward_thread_events(
 /// point with `(module, reason, null or detach_reserved)`. Each must also tolerate these calls:
 ///
 /// - A call that arrives after `run_stop_routines` has returned. A callback that was already running on another
-///   thread can still reach a routine after the stop.
+///   thread, and that outlived the stop's wait, can still reach a routine after the stop.
 /// - A call that overlaps a call on another thread, so the two run at the same time.
 /// - A call that re-enters the routine on the same thread. For example, a routine that calls `ExitProcess` makes
 ///   Windows call the process-detach path again, and that calls the routine again.
@@ -472,23 +518,34 @@ pub(crate) fn mark_started(count: usize) {
     }
 }
 
-/// Calls the stored routines with `DLL_PROCESS_DETACH` and stops forwarding. Returns `false` if forwarding is
-/// not active, so only the first stop does any work. A callback that was already running on another thread may
-/// still call a routine after this returns. A routine must tolerate a call that arrives late, a call that overlaps
-/// a call on another thread, a call that re-enters it on the same thread, and a thread-detach that arrives after
-/// this process-detach call. The program's image must stay mapped for the rest of the process, because a late call
-/// lands in its code.
+/// Stops forwarding and calls the stored routines with `DLL_PROCESS_DETACH`. Returns `false` if forwarding is
+/// not active, so only the first stop does any work.
+///
+/// From the start of the stop, no new thread start or exit reaches a routine. Before the process-detach calls, the stop
+/// waits for those that are running on other threads, so that a module does not get both at once. The wait ends after
+/// five seconds: then the calls are made anyway, and a notification that is still running overlaps them and may call a
+/// routine after this returns. So a caller must not hold a lock that a routine takes in a thread start or exit.
+///
+/// A routine may call this from inside a thread start or exit. The stop does not wait for that notification, whose
+/// remaining calls are made after this returns.
+///
+/// A routine must tolerate a call that arrives late, a call that overlaps a call on another thread, a call that
+/// re-enters it on the same thread, and a thread-detach that arrives after this process-detach call. The program's image
+/// must stay mapped for the rest of the process, because a late call lands in its code.
 #[must_use]
 pub fn run_stop_routines() -> bool {
-    stop_forwarding()
+    stop_forwarding(|| wait_for_others(&IN_FLIGHT, OWN_IN_FLIGHT.get(), STOP_WAIT))
 }
 
-/// Swaps the stored routines out and calls them with `DLL_PROCESS_DETACH`. Returns `false` if there were none.
-fn stop_forwarding() -> bool {
-    let stored = FORWARD.swap(null_mut(), Ordering::AcqRel);
+/// Swaps the stored routines out, calls `wait`, and calls the routines with `DLL_PROCESS_DETACH`. Returns `false`, and
+/// does not call `wait`, if there were none.
+fn stop_forwarding(wait: impl FnOnce()) -> bool {
+    // SeqCst: see `on_thread_event`.
+    let stored = FORWARD.swap(null_mut(), Ordering::SeqCst);
     if stored.is_null() {
         return false;
     }
+    wait();
     // SAFETY: `stored` was published by `publish`, which leaks it and never frees it. Its routines and entry points
     // are sound to call on this thread, as the callers of `publish`, `forward_thread_events` and `forward_modules`,
     // require.
@@ -636,6 +693,15 @@ fn thread_events_are_open(stored: *const Routines) -> bool {
 /// here does not panic, allocate or block. It forwards thread starts and exits once they are open, and the process
 /// detach. Every module's routines run inside this call, so they must not block under the loader lock either.
 ///
+/// A thread start or exit is counted in `IN_FLIGHT` from before `FORWARD` is read until its calls have returned.
+/// `run_stop_routines` runs outside the loader lock, so it can run at the same time: it swaps `FORWARD` and then reads
+/// the count. The add and the load here, and the swap and the read there, are all `SeqCst`, so they have one order that
+/// every thread agrees on. If the load here gives the routines, it comes before the swap in that order, so the add does
+/// too, and the stop's read of the count includes this call until it is taken off. Otherwise the load gives null.
+///
+/// The process detach here never waits. Windows holds the loader lock, which a running notification may need, and at
+/// `ExitProcess` it has ended the other threads, which can leave the count above zero for good.
+///
 /// # Safety
 ///
 /// Windows calls this as a TLS callback, with the reason codes that it defines. The module and reserved
@@ -647,7 +713,9 @@ unsafe extern "system" fn on_thread_event(
 ) {
     match reason {
         DLL_THREAD_ATTACH | DLL_THREAD_DETACH => {
-            let stored = FORWARD.load(Ordering::Acquire);
+            // Counted until the end of this arm.
+            let _running = Notification::enter();
+            let stored = FORWARD.load(Ordering::SeqCst);
             if !stored.is_null() && thread_events_are_open(stored) {
                 // SAFETY: `stored` was published by `publish`, is never freed, and its routines are
                 // sound to call on this thread.
@@ -655,7 +723,7 @@ unsafe extern "system" fn on_thread_event(
             }
         }
         DLL_PROCESS_DETACH => {
-            stop_forwarding();
+            stop_forwarding(|| {});
         }
         _ => {}
     }
@@ -709,6 +777,23 @@ mod tests {
             .open(&path)
             .expect("a write succeeds after the hold is dropped");
         fs::remove_file(&path).expect("a delete succeeds after the hold is dropped");
+    }
+
+    #[test]
+    fn a_stop_does_not_wait_for_its_own_notifications() {
+        let in_flight = AtomicUsize::new(1);
+        let start = Instant::now();
+        wait_for_others(&in_flight, 1, Duration::from_secs(10));
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_stop_gives_up_on_a_notification_that_does_not_return() {
+        let in_flight = AtomicUsize::new(1);
+        let limit = Duration::from_millis(50);
+        let start = Instant::now();
+        wait_for_others(&in_flight, 0, limit);
+        assert!(start.elapsed() >= limit);
     }
 
     #[test]
@@ -853,7 +938,23 @@ mod callback_tests {
             [DLL_THREAD_ATTACH, DLL_THREAD_DETACH, DLL_PROCESS_DETACH],
             "a restarted forwarding is closed until it is opened"
         );
+        assert_eq!(
+            OWN_IN_FLIGHT.get(),
+            0,
+            "every thread event has been taken off the count"
+        );
+
+        // The count stands for a notification on a thread that Windows ended inside it. The process detach from the
+        // callback does not wait for it.
+        IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+        let start = Instant::now();
         deliver(DLL_PROCESS_DETACH);
+        let took = start.elapsed();
+        IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+        assert!(
+            took < STOP_WAIT,
+            "the process detach from the callback does not wait: {took:?}"
+        );
         assert_eq!(
             recorded(),
             [
