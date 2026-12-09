@@ -16,6 +16,7 @@ const ORDINAL_1: u64 = 0x8000_0000_0000_0001;
 fn a_dll() -> ImportLibrary {
     ImportLibrary {
         name: "a.dll".to_string(),
+        address_table_rva: 0x1120,
         entries: vec![
             ImportEntry::Name {
                 hint: 3,
@@ -29,6 +30,7 @@ fn a_dll() -> ImportLibrary {
 fn d_dll() -> ImportLibrary {
     ImportLibrary {
         name: "d.dll".to_string(),
+        address_table_rva: 0x1370,
         entries: vec![ImportEntry::Name {
             hint: 0,
             name: "Bar".to_string(),
@@ -92,6 +94,17 @@ fn first_thunk_is_read_when_original_first_thunk_is_zero() {
     image.put_u32(IMPORT_DESCRIPTOR, 0);
     let pe = parse(&image.bytes).expect("image parses");
     assert_eq!(pe.imports, vec![a_dll()]);
+}
+
+#[test]
+fn address_table_rva_is_stored_as_read_even_when_zero() {
+    let mut image = TestImage::new();
+    write_imports(&mut image);
+    image.put_u32(IMPORT_DESCRIPTOR + 16, 0);
+    image.put_u32(DELAY_DESCRIPTOR + 12, 0);
+    let pe = parse(&image.bytes).expect("image parses");
+    assert_eq!(pe.imports[0].address_table_rva, 0);
+    assert_eq!(pe.delay_imports[0].address_table_rva, 0);
 }
 
 #[test]

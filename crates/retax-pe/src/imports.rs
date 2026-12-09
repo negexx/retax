@@ -22,6 +22,8 @@ const DELAY_RVA_BASED: u32 = 1;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportLibrary {
     pub name: String,
+    /// The RVA the loader writes each import's address to. Stored as read, so it may be 0.
+    pub address_table_rva: u32,
     pub entries: Vec<ImportEntry>,
 }
 
@@ -79,7 +81,11 @@ fn read_imports(
         }
         let name = view.name_at(name_rva, "import library name")?;
         let entries = read_thunks(view, thunk_rva, total)?;
-        libraries.push(ImportLibrary { name, entries });
+        libraries.push(ImportLibrary {
+            name,
+            address_table_rva: first_thunk,
+            entries,
+        });
         rva = next_rva(rva, IMPORT_DESCRIPTOR_SIZE, "import descriptor")?;
     }
 }
@@ -109,6 +115,7 @@ fn read_delay_imports(
             });
         }
         let name_rva = u32_field(view, at, 4, "delay import descriptor")?;
+        let address_table_rva = u32_field(view, at, 12, "delay import descriptor")?;
         let thunk_rva = u32_field(view, at, 16, "delay import descriptor")?;
         if thunk_rva == 0 || name_rva == 0 {
             return Err(PeError::Malformed {
@@ -117,7 +124,11 @@ fn read_delay_imports(
         }
         let name = view.name_at(name_rva, "delay import library name")?;
         let entries = read_thunks(view, thunk_rva, total)?;
-        libraries.push(ImportLibrary { name, entries });
+        libraries.push(ImportLibrary {
+            name,
+            address_table_rva,
+            entries,
+        });
         rva = next_rva(rva, DELAY_DESCRIPTOR_SIZE, "delay import descriptor")?;
     }
 }
