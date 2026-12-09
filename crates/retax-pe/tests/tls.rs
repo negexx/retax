@@ -56,6 +56,20 @@ fn callbacks_va_below_image_base_is_out_of_bounds() {
 }
 
 #[test]
+fn tls_directory_under_40_bytes_is_malformed() {
+    let mut image = TestImage::new();
+    write_tls(&mut image);
+    // The directory is 40 bytes. A declared size of 39 cannot hold it.
+    image.set_dir(9, TLS_DIRECTORY, 39);
+    assert_eq!(
+        parse(&image.bytes),
+        Err(PeError::Malformed {
+            what: "TLS directory",
+        })
+    );
+}
+
+#[test]
 fn zero_callbacks_va_gives_an_empty_callback_list() {
     let mut image = TestImage::new();
     write_tls(&mut image);

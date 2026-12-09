@@ -173,3 +173,26 @@ fn name_ordinals_are_not_biased_by_ordinal_base() {
     assert_eq!(functions[0].ordinal, 5);
     assert_eq!(functions[1].name, None);
 }
+
+#[test]
+fn export_directory_under_40_bytes_is_malformed() {
+    let mut image = TestImage::new();
+    write_exports(&mut image);
+    // The directory is 40 bytes. A declared size of 39 cannot hold it.
+    image.set_dir(0, EXPORT_DIRECTORY, 39);
+    assert_eq!(
+        parse(&image.bytes),
+        Err(PeError::Malformed {
+            what: "export directory"
+        })
+    );
+}
+
+#[test]
+fn export_directory_of_exactly_40_bytes_is_accepted() {
+    let mut image = TestImage::new();
+    write_exports(&mut image);
+    image.set_dir(0, EXPORT_DIRECTORY, 40);
+    let pe = parse(&image.bytes).expect("a 40-byte export directory parses");
+    assert_eq!(pe.exports, Some(exports()));
+}

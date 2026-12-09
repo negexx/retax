@@ -34,6 +34,11 @@ pub(crate) fn read_exports(pe: &PeFile, view: &mut View<'_>) -> Result<Option<Ex
     let Some(dir) = pe.dir(EXPORT_DIRECTORY) else {
         return Ok(None);
     };
+    if dir.size < EXPORT_DIRECTORY_SIZE {
+        return Err(PeError::Malformed {
+            what: "export directory",
+        });
+    }
     let at = view.rva_to_offset(dir.rva, EXPORT_DIRECTORY_SIZE, "export directory")?;
     let name_rva = field(view, at, 12)?;
     let ordinal_base = field(view, at, 16)?;
