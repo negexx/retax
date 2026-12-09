@@ -27,6 +27,11 @@ fn path_str(path: &Path) -> &str {
     path.to_str().expect("test paths are UTF-8")
 }
 
+/// A path as `mklink` reads it. Its switches begin with `/`, so each `/` in a path is made `\`.
+fn mklink_path(path: &Path) -> String {
+    path_str(path).replace('/', "\\")
+}
+
 fn inspect(current_dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_retax"))
         .arg("inspect")
@@ -322,8 +327,8 @@ fn file_and_directory_links_and_junctions_in_the_folder_are_skipped() {
     std::os::windows::fs::symlink_dir(outside.join("pack"), folder.join("dir_link")).unwrap();
     let junction = Command::new("cmd")
         .args(["/C", "mklink", "/J"])
-        .arg(folder.join("junction"))
-        .arg(outside.join("pack"))
+        .arg(mklink_path(&folder.join("junction")))
+        .arg(mklink_path(&outside.join("pack")))
         .output()
         .expect("run mklink");
     assert!(junction.status.success(), "stderr: {}", stderr(&junction));
