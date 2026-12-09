@@ -13,7 +13,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use retax_loader::{LoadError, Loaded, end_now, load_with_libraries, quiet_crash_dialogs};
+use retax_loader::{
+    LoadError, LoadOptions, Loaded, end_now, load_with_options, quiet_crash_dialogs,
+};
 
 use crate::inspect::{MAX_FILE_LEN, TOO_LARGE};
 use crate::stand_ins;
@@ -323,7 +325,7 @@ struct Stop {
 
 /// The child's steps, in order. The status file is created before the program is read, and `loaded` is written before the
 /// program runs. So a program runs only when the parent can see that it loaded.
-fn child_steps(folder: &Path, program: &Path, _options: RunOptions) -> Result<(), Stop> {
+fn child_steps(folder: &Path, program: &Path, options: RunOptions) -> Result<(), Stop> {
     let mut status = File::create_new(folder.join(STATUS_FILE)).map_err(|err| Stop {
         code: 1,
         text: format!("cannot create the status file: {err}"),
@@ -337,7 +339,7 @@ fn child_steps(folder: &Path, program: &Path, _options: RunOptions) -> Result<()
         code: 1,
         text: "the status file for a stop is already set".to_string(),
     })?;
-    let loaded = load_program(program, folder).map_err(|text| Stop { code: 3, text })?;
+    let loaded = load_program(program, folder, options).map_err(|text| Stop { code: 3, text })?;
     record(&mut status, "loaded")?;
     let returned = returned_or_not_started(&mut status, run_program(loaded))?;
     record(&mut status, format!("returned {returned}"))?;
@@ -377,14 +379,19 @@ fn run_program(loaded: Loaded) -> Result<u32, LoadError> {
 }
 
 /// Reads the program and loads it with the stand-ins and the DLLs beside it. The helper DLLs of the modules that need
-/// one go into `folder`. The error is the text to print, which has one line for each problem.
-fn load_program(program: &Path, folder: &Path) -> Result<Loaded, String> {
+/// one go into `folder`. With `--stop-on-missing`, each import that nothing answers gets a stand-in, which calls
+/// `stop_program` when the program calls it. The error is the text to print, which has one line for each problem.
+fn load_program(program: &Path, folder: &Path, options: RunOptions) -> Result<Loaded, String> {
     let file = File::open(program).map_err(|err| format!("cannot read the program: {err}"))?;
     let bytes = read_limited(file, 0, MAX_FILE_LEN, "program")?;
     // A name that is not Unicode can equal no import name, so the empty name serves for it.
     let name = program.file_name().and_then(OsStr::to_str);
     let mut find = beside_finder(program_folder(program), name.unwrap_or_default());
-    load_with_libraries(&bytes, &stand_ins::table(), &mut find, folder)
+    let stop_on_missing = options
+        .stop_on_missing
+        .then_some(stop_program as fn(&str) -> !);
+    let load = LoadOptions { stop_on_missing };
+    load_with_options(&bytes, &stand_ins::table(), &mut find, folder, load)
         .map_err(|err| err.to_string())
 }
 
@@ -577,7 +584,6 @@ fn stop_exit_code(recorded: bool) -> u32 {
 /// child with `STOP_EXIT`. If the line cannot be written, the reason is printed too, and the child ends with
 /// `UNRECORDED_STOP` instead. No end call runs and no DLL is told that the process ends, since the program is stopped
 /// in a state that may be broken. A later stop waits here, so that its text is not printed beside the first one.
-#[allow(dead_code, reason = "used from step 6")]
 fn stop_program(message: &str) -> ! {
     if STOPPING.swap(true, Ordering::SeqCst) {
         loop {

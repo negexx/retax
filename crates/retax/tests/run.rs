@@ -12,11 +12,15 @@
 mod common;
 
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::path::Path;
+use std::process::Command;
 
 use common::library::{EntrySpec, ExportSpec, ImportSpec, LibrarySpec, library, offsets};
-use common::{file_bytes, fresh_dir, path_str, stderr, test_program, titles};
+use common::program::{put, put_directory};
+use common::{
+    Import, assert_not_started, dll_spec, entries, export, file_bytes, fresh_dir, names, path_str,
+    program, run, run_title, stderr, temp_folder, test_program, title_folder, titles, write_file,
+};
 use retax_pe::PeFile;
 
 /// The lines that the test program's DLLs print before the program runs, in the order that Windows uses.
@@ -30,163 +34,6 @@ const DLL_START_LINES: &str = "retax_test_lower: tls start\n\
 const DLL_STOP_LINES: &str = "retax_test_upper: stop\n\
     retax_test_lower: tls stop\n\
     retax_test_lower: stop\n";
-
-/// The import that a hand-made program calls from its entry point.
-enum Import {
-    /// The export with this ordinal.
-    Ordinal(u16),
-    /// The export with this name.
-    Name(&'static str),
-}
-
-/// Writes `bytes` at file offset `at`.
-fn put(file: &mut [u8], at: usize, bytes: &[u8]) {
-    file[at..at + bytes.len()].copy_from_slice(bytes);
-}
-
-/// Writes data directory `index` as its RVA and its size. The directories start at file offset 0xC8.
-fn put_directory(file: &mut [u8], index: usize, rva: u32, size: u32) {
-    put(file, 0xC8 + 8 * index, &rva.to_le_bytes());
-    put(file, 0xCC + 8 * index, &size.to_le_bytes());
-}
-
-/// Writes a section header at `at`: the name, then `VirtualSize`, `VirtualAddress`, `SizeOfRawData` and
-/// `PointerToRawData` from `fields`, then `Characteristics`.
-fn put_section(file: &mut [u8], at: usize, name: &str, fields: [u32; 4], characteristics: u32) {
-    let [virtual_size, virtual_address, raw_size, raw_offset] = fields;
-    put(file, at, name.as_bytes());
-    put(file, at + 8, &virtual_size.to_le_bytes());
-    put(file, at + 12, &virtual_address.to_le_bytes());
-    put(file, at + 16, &raw_size.to_le_bytes());
-    put(file, at + 20, &raw_offset.to_le_bytes());
-    put(file, at + 36, &characteristics.to_le_bytes());
-}
-
-/// The bytes of `text` followed by a zero byte, as a name in the file.
-fn nul_terminated(text: &str) -> Vec<u8> {
-    let mut bytes = text.as_bytes().to_vec();
-    bytes.push(0);
-    bytes
-}
-
-/// A 0x600-byte program that calls one import, built from the bytes the loader reads. Its entry point passes 3 in
-/// `ecx`, the first argument, and then jumps through the import's slot. A stand-in ignores the argument and returns its
-/// value. `ExitProcess` exits with 3, so the same entry point shows both kinds of result.
-fn program(library: &str, import: &Import) -> Vec<u8> {
-    assert!(
-        library.len() < 0x20,
-        "the library name must end before the descriptor"
-    );
-    let mut file = vec![0u8; 0x600];
-    // The DOS header and the PE signature.
-    put(&mut file, 0x00, b"MZ");
-    put(&mut file, 0x3C, &0x40u32.to_le_bytes());
-    put(&mut file, 0x40, b"PE\0\0");
-    // The COFF header: x64, two sections, a 0xF0-byte optional header, executable and large-address-aware.
-    put(&mut file, 0x44, &0x8664u16.to_le_bytes());
-    put(&mut file, 0x46, &2u16.to_le_bytes());
-    put(&mut file, 0x54, &0xF0u16.to_le_bytes());
-    put(&mut file, 0x56, &0x0022u16.to_le_bytes());
-    // The optional header (PE32+) starts at 0x58.
-    put(&mut file, 0x58, &0x020Bu16.to_le_bytes());
-    put(&mut file, 0x5A, &[14]);
-    put(&mut file, 0x68, &0x1000u32.to_le_bytes()); // AddressOfEntryPoint
-    put(&mut file, 0x70, &0x1_4000_0000u64.to_le_bytes()); // ImageBase
-    put(&mut file, 0x78, &0x1000u32.to_le_bytes()); // SectionAlignment
-    put(&mut file, 0x7C, &0x200u32.to_le_bytes()); // FileAlignment
-    put(&mut file, 0x80, &6u16.to_le_bytes()); // MajorOperatingSystemVersion
-    put(&mut file, 0x88, &6u16.to_le_bytes()); // MajorSubsystemVersion
-    put(&mut file, 0x90, &0x3000u32.to_le_bytes()); // SizeOfImage
-    put(&mut file, 0x94, &0x200u32.to_le_bytes()); // SizeOfHeaders
-    put(&mut file, 0x9C, &3u16.to_le_bytes()); // Subsystem: console
-    put(&mut file, 0x9E, &0x0160u16.to_le_bytes()); // DllCharacteristics: high entropy, dynamic base, NX compatible
-    put(&mut file, 0xA0, &0x10_0000u64.to_le_bytes()); // SizeOfStackReserve
-    put(&mut file, 0xA8, &0x1000u64.to_le_bytes()); // SizeOfStackCommit
-    put(&mut file, 0xB0, &0x10_0000u64.to_le_bytes()); // SizeOfHeapReserve
-    put(&mut file, 0xB8, &0x1000u64.to_le_bytes()); // SizeOfHeapCommit
-    put(&mut file, 0xC4, &16u32.to_le_bytes()); // NumberOfRvaAndSizes
-    // Directory 1 is the import table: one descriptor and its zero terminator. Directory 5 is the relocation table.
-    put_directory(&mut file, 1, 0x2060, 40);
-    put_directory(&mut file, 5, 0x2088, 12);
-    // The section headers.
-    put_section(
-        &mut file,
-        0x148,
-        ".text",
-        [0x20, 0x1000, 0x200, 0x200],
-        0x6000_0020,
-    );
-    put_section(
-        &mut file,
-        0x170,
-        ".rdata",
-        [0x200, 0x2000, 0x200, 0x400],
-        0x4000_0040,
-    );
-    // `.text` at file 0x200 (RVA 0x1000): `mov ecx, 3`, then `jmp [rip+0xFF5]`, which reads the import slot at RVA 0x2000.
-    put(
-        &mut file,
-        0x200,
-        &[0xB9, 3, 0, 0, 0, 0xFF, 0x25, 0xF5, 0x0F, 0x00, 0x00],
-    );
-    // `.rdata` at file 0x400 (RVA 0x2000). The import address table and the lookup table hold the same entry until the
-    // loader writes the stand-in's address or the export's over the slot. An ordinal entry has its top bit set.
-    let entry = match import {
-        Import::Ordinal(ordinal) => 0x8000_0000_0000_0000 | u64::from(*ordinal),
-        Import::Name(_) => 0x2100,
-    };
-    put(&mut file, 0x400, &entry.to_le_bytes()); // the import address table, at RVA 0x2000
-    put(&mut file, 0x410, &entry.to_le_bytes()); // the import lookup table, at RVA 0x2010
-    put(&mut file, 0x440, &nul_terminated(library)); // the library name, at RVA 0x2040
-    // The import descriptor at RVA 0x2060: OriginalFirstThunk, TimeDateStamp, ForwarderChain, Name and FirstThunk. Its
-    // all-zero terminator follows at RVA 0x2074, so the table's 40 bytes end at 0x2088.
-    put(&mut file, 0x460, &0x2010u32.to_le_bytes());
-    put(&mut file, 0x46C, &0x2040u32.to_le_bytes());
-    put(&mut file, 0x470, &0x2000u32.to_le_bytes());
-    // A name import has its hint and name at RVA 0x2100.
-    if let Import::Name(name) = import {
-        put(&mut file, 0x500, &[0, 0]);
-        put(&mut file, 0x502, &nul_terminated(name));
-    }
-    // The relocation block at RVA 0x2088: page 0x2000, 12 bytes long, one DIR64 fixup at offset 0x0A0, then padding.
-    put(&mut file, 0x488, &0x2000u32.to_le_bytes());
-    put(&mut file, 0x48C, &12u32.to_le_bytes());
-    put(&mut file, 0x490, &0xA0A0u16.to_le_bytes());
-    // The pointer that the fixup relocates, at RVA 0x20A0. The code does not use it.
-    put(&mut file, 0x4A0, &0x1_4000_1000u64.to_le_bytes());
-    file
-}
-
-/// Writes `bytes` as `name` in `folder`, and returns the path.
-fn write_file(folder: &Path, name: &str, bytes: &[u8]) -> PathBuf {
-    let path = folder.join(name);
-    fs::write(&path, bytes).expect("write the program");
-    path
-}
-
-/// An empty temp folder inside `root`. `retax run` is pointed at it, so a run folder that is left behind shows up.
-fn temp_folder(root: &Path) -> PathBuf {
-    let tmp = root.join("tmp");
-    fs::create_dir_all(&tmp).expect("create the temp folder");
-    tmp
-}
-
-/// Runs `retax run <program>` from `current_dir`, with the temp folder set to `tmp`.
-fn run(current_dir: &Path, program: &Path, tmp: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_retax"))
-        .arg("run")
-        .arg(program)
-        .current_dir(current_dir)
-        .env("TMP", tmp)
-        .env("TEMP", tmp)
-        .output()
-        .expect("run retax")
-}
-
-/// The number of entries in `folder`.
-fn entries(folder: &Path) -> usize {
-    fs::read_dir(folder).expect("read the folder").count()
-}
 
 /// The bytes of the test program that `test_program()` builds.
 fn test_program_bytes() -> Vec<u8> {
@@ -474,70 +321,11 @@ fn a_dll_whose_start_routine_fails_is_named_and_the_program_is_not_started() {
     assert_eq!(file_bytes(&title), before, "the program's folder changed");
 }
 
-/// A hand-made DLL with `exports`, the imports `imports`, and no start routine.
-fn dll_spec(exports: Vec<ExportSpec>, imports: Vec<(String, Vec<ImportSpec>)>) -> LibrarySpec {
-    LibrarySpec {
-        exports,
-        imports,
-        entry: EntrySpec::None,
-        tls: None,
-        exceptions: false,
-    }
-}
-
-/// An export that returns `result`, by `name` if it has one, and always by `ordinal`.
-fn export(name: Option<&str>, ordinal: u16, result: u32) -> ExportSpec {
-    ExportSpec::Returns {
-        name: name.map(str::to_string),
-        ordinal,
-        value: result,
-    }
-}
-
-/// The imports `names`, by name, from `from`.
-fn names(from: &str, names: &[&str]) -> (String, Vec<ImportSpec>) {
-    let imports = names
-        .iter()
-        .map(|name| ImportSpec::Name((*name).to_string()))
-        .collect();
-    (from.to_string(), imports)
-}
-
-/// An empty `title` folder inside `root`, for a program and the DLLs beside it.
-fn title_folder(root: &Path) -> PathBuf {
-    let title = root.join("title");
-    fs::create_dir_all(&title).expect("create the title folder");
-    title
-}
-
 /// Copies the two test DLLs, without the test program, into `title`.
 fn copy_test_dlls(title: &Path) {
     for name in ["retax_test_lower.dll", "retax_test_upper.dll"] {
         fs::copy(titles::built().join(name), title.join(name)).expect("copy a test DLL");
     }
-}
-
-/// Runs `retax run` on `program` in `title`, then checks that the run left nothing in `tmp` and did not change `title`.
-fn run_title(root: &Path, title: &Path, program: &str, tmp: &Path) -> Output {
-    let before = file_bytes(title);
-    let output = run(root, &title.join(program), tmp);
-    assert_eq!(entries(tmp), 0, "a run folder was left behind");
-    assert_eq!(file_bytes(title), before, "the program's folder changed");
-    output
-}
-
-/// Checks that the run printed exactly `lines` as its errors, then said that the program was not started, exited with 1
-/// and printed nothing else. So no start routine that prints a line ran.
-fn assert_not_started(output: &Output, lines: &[&str]) {
-    let expected: Vec<String> = lines
-        .iter()
-        .copied()
-        .chain(Some("program was not started"))
-        .map(|line| format!("error: {line}"))
-        .collect();
-    assert_eq!(stderr(output), expected.join("\n") + "\n");
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
-    assert_eq!(output.status.code(), Some(1));
 }
 
 #[test]
