@@ -2,25 +2,37 @@
 
 use std::collections::HashMap;
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Display;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, ExitCode};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use retax_loader::{LoadError, Loaded, load_with_libraries, quiet_crash_dialogs};
+use retax_loader::{LoadError, Loaded, end_now, load_with_libraries, quiet_crash_dialogs};
 
 use crate::inspect::{MAX_FILE_LEN, TOO_LARGE};
 use crate::stand_ins;
+use crate::{RunOptions, STOP_ON_MISSING};
 
 /// The file in the run folder where the child records what it did.
 const STATUS_FILE: &str = "status";
 
 /// The most of the status file that is read. The child writes two short lines, so a longer file is cut here.
 const STATUS_LIMIT: u64 = 4096;
+
+/// The exit code of a child that `stop_program` ended.
+const STOP_EXIT: u8 = 4;
+
+/// The status file of this child, which `child_steps` sets. `stop_program` writes its line through a copy of it.
+static STOP_STATUS: OnceLock<File> = OnceLock::new();
+
+/// Set by the first call of `stop_program`. A later call finds it set, and waits.
+static STOPPING: AtomicBool = AtomicBool::new(false);
 
 /// The removal of the run folder is tried this many times, with `REMOVE_WAIT` between tries. A child's helper DLL can
 /// stay mapped for a moment after the child exits.
@@ -64,6 +76,8 @@ pub enum Outcome {
     Returned(u32),
     /// The program ended on its own with this exit code, and did not crash.
     EndedItself(u32),
+    /// The program was stopped by `stop_program`, which ends the child with `STOP_EXIT` after it writes `stopped`.
+    Stopped,
     /// The program crashed with this exception code.
     Crashed(u32),
     /// The child crashed with this exception code before it wrote `loaded`, so the program never started.
@@ -86,6 +100,10 @@ pub enum Outcome {
 /// A `not started` line, which the child writes after `loaded` when running the program fails before its entry point,
 /// such as a DLL's start routine that reports failure, makes the outcome `NotLoaded` too. The program can write to the
 /// status file, so that line counts only with the child's exit code 3 and no `returned` line.
+///
+/// A `stopped` line, which `stop_program` writes before it ends the child with exit code 4, makes the outcome `Stopped`
+/// when there is no `returned` line and the exit code is 4. The program can write to the status file too, so a line it
+/// wrote counts in the same way.
 pub fn classify(status: &str, exit_code: Option<i32>) -> Outcome {
     let code = exit_code.map_or(u32::MAX, i32::cast_unsigned);
     // The text up to the last newline. A line that the cap cut short has no newline after it, so it is left out.
@@ -95,6 +113,12 @@ pub fn classify(status: &str, exit_code: Option<i32>) -> Outcome {
         .find_map(|line| line.strip_prefix("returned ")?.parse::<u32>().ok());
     if let (Some(0), Some(value)) = (exit_code, returned) {
         return Outcome::Returned(value);
+    }
+    if returned.is_none()
+        && exit_code == Some(i32::from(STOP_EXIT))
+        && complete.lines().any(|line| line == "stopped")
+    {
+        return Outcome::Stopped;
     }
     if returned.is_none()
         && exit_code == Some(3)
@@ -124,7 +148,7 @@ fn is_crash_code(code: u32) -> bool {
 
 /// Runs `program` in a child process and reports how it ended. A program that is not a file, or that is in the temp
 /// folder, is reported before any child starts.
-pub fn run_parent(program: &Path) -> ExitCode {
+pub fn run_parent(program: &Path, options: RunOptions) -> ExitCode {
     if !program.is_file() {
         eprintln!("error: program not found");
         return ExitCode::from(1);
@@ -135,7 +159,7 @@ pub fn run_parent(program: &Path) -> ExitCode {
         );
         return ExitCode::from(1);
     }
-    match run_in_folder(program) {
+    match run_in_folder(program, options) {
         Ok(outcome) => report(&outcome),
         Err(message) => {
             eprintln!("error: {message}");
@@ -165,9 +189,9 @@ fn in_temp_folder(program: &Path) -> bool {
 
 /// Creates a run folder, runs the child in it, reads what the child recorded and removes the folder. The folder is
 /// removed even when the child cannot start, so no run leaves one behind.
-fn run_in_folder(program: &Path) -> Result<Outcome, String> {
+fn run_in_folder(program: &Path, options: RunOptions) -> Result<Outcome, String> {
     let folder = create_run_folder()?;
-    let child = run_child_process(&folder, program);
+    let child = run_child_process(&folder, program, options);
     let status = File::open(folder.join(STATUS_FILE)).map_or_default(read_status);
     let removed = remove_run_folder(&folder);
     let code = child.map_err(|err| format!("cannot start the program: {err}"))?;
@@ -193,13 +217,28 @@ fn create_run_folder() -> Result<PathBuf, String> {
     Err("cannot create the run folder: every name is taken".to_string())
 }
 
+/// The arguments of the child: `run-child <folder> <program>`, and the option after them when it is given.
+fn child_args(folder: &Path, program: &Path, options: RunOptions) -> Vec<OsString> {
+    let mut args = vec![
+        OsString::from("run-child"),
+        folder.as_os_str().to_os_string(),
+        program.as_os_str().to_os_string(),
+    ];
+    if options.stop_on_missing {
+        args.push(OsString::from(STOP_ON_MISSING));
+    }
+    args
+}
+
 /// Starts `retax run-child` on `program` with `folder` as its run folder, and waits for it. Returns its exit code. A
 /// child with no exit code gives `None`, which `classify` reads as a crash.
-fn run_child_process(folder: &Path, program: &Path) -> io::Result<Option<i32>> {
+fn run_child_process(
+    folder: &Path,
+    program: &Path,
+    options: RunOptions,
+) -> io::Result<Option<i32>> {
     let status = Command::new(env::current_exe()?)
-        .arg("run-child")
-        .arg(folder)
-        .arg(program)
+        .args(child_args(folder, program, options))
         .status()?;
     Ok(status.code())
 }
@@ -234,6 +273,10 @@ fn report(outcome: &Outcome) -> ExitCode {
             println!("program ended itself with code {code}");
             ExitCode::SUCCESS
         }
+        Outcome::Stopped => {
+            eprintln!("error: program was stopped");
+            ExitCode::from(1)
+        }
         Outcome::Crashed(code) => {
             eprintln!("error: program crashed with exception {code:#010x}");
             ExitCode::from(1)
@@ -253,10 +296,10 @@ fn report(outcome: &Outcome) -> ExitCode {
 /// report with it. It writes `loaded` to the status file once the program is loaded, and `returned N` once the program
 /// has returned. It exits with 3 when the program cannot be read or loaded, and when running it fails before its entry
 /// point, such as a DLL's start routine that reports failure; in the second case it first writes `not started`. It exits
-/// with 1 for any other failure.
-pub fn run_child(folder: &Path, program: &Path) -> ExitCode {
+/// with 1 for any other failure, and with `STOP_EXIT` when `stop_program` stops the program.
+pub fn run_child(folder: &Path, program: &Path, options: RunOptions) -> ExitCode {
     quiet_crash_dialogs();
-    match child_steps(folder, program) {
+    match child_steps(folder, program, options) {
         Ok(()) => ExitCode::SUCCESS,
         Err(stop) => {
             for line in stop.text.lines() {
@@ -275,11 +318,18 @@ struct Stop {
 
 /// The child's steps, in order. The status file is created before the program is read, and `loaded` is written before the
 /// program runs. So a program runs only when the parent can see that it loaded.
-fn child_steps(folder: &Path, program: &Path) -> Result<(), Stop> {
+#[allow(unused_variables, reason = "used from step 6")]
+fn child_steps(folder: &Path, program: &Path, options: RunOptions) -> Result<(), Stop> {
     let mut status = File::create_new(folder.join(STATUS_FILE)).map_err(|err| Stop {
         code: 1,
         text: format!("cannot create the status file: {err}"),
     })?;
+    let stop_copy = status.try_clone().map_err(|err| Stop {
+        code: 1,
+        text: format!("cannot create the status file: {err}"),
+    })?;
+    // `run_child` runs once in each process, so the cell is still empty here.
+    let _ = STOP_STATUS.set(stop_copy);
     let loaded = load_program(program, folder).map_err(|text| Stop { code: 3, text })?;
     record(&mut status, "loaded")?;
     let returned = returned_or_not_started(&mut status, run_program(loaded))?;
@@ -499,6 +549,31 @@ fn record(status: &mut File, line: impl Display) -> Result<(), Stop> {
     })
 }
 
+/// Writes the `stopped` line to `status`, which is a copy of the status file that shares its file offset, so the line
+/// comes after the lines already written.
+fn record_stop(mut status: &File) -> io::Result<()> {
+    writeln!(status, "stopped")
+}
+
+/// Stops the program. The first stop writes `stopped` to the status file, prints `message` as an error and ends the
+/// child with `STOP_EXIT`. No end call runs and no DLL is told that the process ends, since the program is stopped in a
+/// state that may be broken. A later stop waits here, so that its text is not printed beside the first one.
+#[allow(dead_code, reason = "used from step 6")]
+fn stop_program(message: &str) -> ! {
+    if STOPPING.swap(true, Ordering::SeqCst) {
+        loop {
+            thread::park();
+        }
+    }
+    if let Some(status) = STOP_STATUS.get()
+        && let Err(err) = record_stop(status)
+    {
+        eprintln!("error: cannot write the status file: {err}");
+    }
+    eprintln!("error: {message}");
+    end_now(u32::from(STOP_EXIT))
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
@@ -687,6 +762,79 @@ mod tests {
         assert_eq!(
             classify("loaded\nnot started", Some(3)),
             Outcome::EndedItself(3)
+        );
+    }
+
+    #[test]
+    fn a_stopped_line_with_exit_code_4_is_a_stop() {
+        assert_eq!(classify("loaded\nstopped\n", Some(4)), Outcome::Stopped);
+    }
+
+    #[test]
+    fn a_stopped_line_with_another_exit_code_does_not_count() {
+        for code in [0, 1] {
+            assert_eq!(
+                classify("loaded\nstopped\n", Some(code)),
+                Outcome::EndedItself(code.cast_unsigned()),
+                "exit code {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stopped_line_beside_a_returned_line_does_not_count() {
+        assert_eq!(
+            classify("loaded\nreturned 7\nstopped\n", Some(4)),
+            Outcome::EndedItself(4)
+        );
+    }
+
+    #[test]
+    fn a_stopped_line_cut_short_does_not_count() {
+        assert_eq!(
+            classify("loaded\nstopped", Some(4)),
+            Outcome::EndedItself(4)
+        );
+    }
+
+    #[test]
+    fn the_stop_line_comes_after_the_lines_already_written() {
+        // The copy that a stop writes through shares the file offset, so its line follows the `loaded` line.
+        let folder = scratch_dir("stop_line");
+        let mut status = File::create_new(folder.join(STATUS_FILE)).unwrap();
+        let copy = status.try_clone().unwrap();
+        writeln!(status, "loaded").unwrap();
+
+        record_stop(&copy).unwrap();
+
+        drop(status);
+        drop(copy);
+        assert_eq!(
+            fs::read_to_string(folder.join(STATUS_FILE)).unwrap(),
+            "loaded\nstopped\n"
+        );
+    }
+
+    #[test]
+    fn the_child_gets_the_option_after_its_folder_and_program() {
+        let options = RunOptions {
+            stop_on_missing: true,
+        };
+        assert_eq!(
+            child_args(Path::new("folder"), Path::new("game.exe"), options),
+            ["run-child", "folder", "game.exe", "--stop-on-missing"].map(OsString::from)
+        );
+    }
+
+    #[test]
+    fn the_child_gets_no_option_when_none_is_given() {
+        assert_eq!(
+            child_args(
+                Path::new("folder"),
+                Path::new("game.exe"),
+                RunOptions::default()
+            ),
+            ["run-child", "folder", "game.exe"].map(OsString::from)
         );
     }
 
