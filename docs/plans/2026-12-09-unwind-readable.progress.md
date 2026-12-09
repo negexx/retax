@@ -2,3 +2,7 @@
 Issue: #8
 Approved: the user approved the spec ("Approve", added to the DLL slice's branch) and the plan ("Approve and build").
 Step 1 implemented (commit b26e03f, Sonnet at high effort; check re-run by the orchestrator: workspace tests 521/0, release run test, clippy, fmt -> pass). Two straddling tests added beyond the plan so that the range-crossing loop is exercised; mutations of each readability call failed tests.
+Step 1 review (Haiku): 0 blockers, 2 majors (S1, Q1), minors S2 to S4, Q2, Q3. Verdict FAIL.
+Checked: true. `Reservation::new` commits the whole image read-write and `protect` changes only the plan's ranges, so a page that no section covers is readable at run time, while the check refuses a record there.
+Ruling: S1/Q1 — keep the approved rule (a byte that no section's range covers counts as unreadable, as `check_table_readable` already does) and make the comments and tests say that, not that Windows could not read it — the spec the user approved says to use that rule, and changing the protection of uncovered pages is a separate runtime change that needs its own decision — the cost: a hand-built image with a record in an uncovered page is refused although it would unwind; compilers do not produce such gaps.
+Ruling: S2 (check the codes up to the tail, padding included), S3 and S4 and Q3 (say so in the docs), Q2 (a chained entry that straddles), and the stale test comment are fixed in one pass.
