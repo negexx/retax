@@ -1,8 +1,10 @@
 //! Finds the DLLs that a program imports, and puts the program and its DLLs in the order in which they start. A finder
 //! that the caller supplies gives the bytes of each DLL by its import name. Nothing here reserves memory or calls Windows.
 //!
-//! Finding goes breadth first from the program, the way Windows maps modules. Ordering is a depth first walk, so every
-//! DLL comes after the DLLs that it imports and the program comes last.
+//! Finding goes breadth first from the program. That is the order in which Windows was seen to map two DLLs (see
+//! `crates/retax-loader/tests/windows_order.rs`), and it is not proven for a larger graph. Ordering is a depth first
+//! walk, so every DLL comes after the DLLs that it imports, except across a loop, which is refused, and the program
+//! comes last.
 
 #![forbid(unsafe_code)]
 
@@ -17,11 +19,16 @@ use crate::imports::{escape_control, is_plain_library_name};
 
 /// Gives the bytes of the library with the given import name. `Ok(None)` says that the library is not beside the program,
 /// and `Err(reason)` says that it is refused. The loader calls it with a plain library name only, at most once for each
-/// name, ignoring ASCII case.
+/// name, ignoring ASCII case. The finder is not called once `MAX_MODULES` or `MAX_TOTAL_BYTES` has been reached.
 pub type FindLibrary<'a> = dyn FnMut(&str) -> Result<Option<Vec<u8>>, String> + 'a;
 
-/// The most modules in one run, which counts the program: the program and 255 DLLs.
+/// The most modules in one run, which counts the program: the program and 255 DLLs. `MAX_TOTAL_BYTES` is the other cap
+/// on the DLLs of a run, and the search stops at whichever of the two is reached first.
 pub const MAX_MODULES: usize = 256;
+
+/// The most bytes of DLL files in one run, summed over the files that are admitted. The program is not counted. This
+/// and `MAX_MODULES` are the two caps on a run: each is reported once, and then the search stops.
+pub(crate) const MAX_TOTAL_BYTES: u64 = 4 << 30;
 
 /// The program or one DLL.
 pub(crate) struct Module<'a> {
@@ -40,7 +47,9 @@ pub(crate) struct Module<'a> {
 pub(crate) enum Library {
     /// The module at this index of `ModuleSet::modules`.
     Beside(usize),
-    /// The finder refused the file, or the file failed the parse or the checks. Its problem is in `problems`.
+    /// The finder refused the file, the file failed the parse or the checks, or a cap was reached: `MAX_MODULES` on the
+    /// count, or `MAX_TOTAL_BYTES` on the bytes. Its problem is in `problems`, except for a name asked after a cap has
+    /// been reported, which is `Broken` with no problem of its own.
     Broken,
     /// The finder says that the file is not beside the program.
     Elsewhere,
@@ -48,7 +57,8 @@ pub(crate) enum Library {
 
 /// The program, the DLLs that it needs, and what went wrong while looking for them.
 pub(crate) struct ModuleSet<'a> {
-    /// In start order: each DLL after the DLLs that it imports, and the program last.
+    /// In start order: each DLL after the DLLs that it imports, except across a loop, which is refused. The program is
+    /// last.
     pub(crate) modules: Vec<Module<'a>>,
     /// Each import name, in lowercase, with what it stands for. A name that is not plain is not in it.
     #[expect(
@@ -58,7 +68,8 @@ pub(crate) struct ModuleSet<'a> {
     pub(crate) libraries: HashMap<String, Library>,
     /// Each refusal found so far, in the order found.
     pub(crate) problems: Vec<LoadError>,
-    /// The indices into `modules` of the DLLs, in the order they were found. Windows maps them in this order.
+    /// The indices into `modules` of the DLLs, in the order they were found. Windows was seen to map two DLLs in this
+    /// order (see `crates/retax-loader/tests/windows_order.rs`), and that is not proven for a larger graph.
     pub(crate) discovery: Vec<usize>,
 }
 
@@ -67,8 +78,9 @@ pub(crate) struct ModuleSet<'a> {
 /// checked. A name that is not plain is skipped, and is not asked for.
 ///
 /// A refusal from the finder, a file that does not parse, a file that fails `check_library`, a count over
-/// `MAX_MODULES` and a loop of DLLs that import each other are each added to `problems`. A loop does not stop the
-/// order: its last link is left out, so every module still has a place.
+/// `MAX_MODULES`, a total over `MAX_TOTAL_BYTES` and a loop of DLLs that import each other are each added to
+/// `problems`. Only the first loop found is added. A loop does not stop the order: its last link is left out, so every
+/// module still has a place.
 pub(crate) fn find_modules<'a>(
     program: &'a [u8],
     program_pe: PeFile,
@@ -84,6 +96,7 @@ pub(crate) fn find_modules<'a>(
         libraries: HashMap::new(),
         problems: Vec::new(),
         full: false,
+        total: 0,
     };
     let mut queue = VecDeque::from([0usize]);
     while let Some(current) = queue.pop_front() {
@@ -115,8 +128,11 @@ struct Found<'a> {
     edges: Vec<Vec<usize>>,
     libraries: HashMap<String, Library>,
     problems: Vec<LoadError>,
-    /// Whether the count over `MAX_MODULES` has been reported. After it, no new name is asked for.
+    /// Whether a cap has been reported: `MAX_MODULES` on the count, or `MAX_TOTAL_BYTES` on the bytes. After it, no new
+    /// name is asked for.
     full: bool,
+    /// The bytes of the admitted DLL files, summed, to check each new file against `MAX_TOTAL_BYTES`.
+    total: u64,
 }
 
 impl<'a> Found<'a> {
@@ -140,7 +156,9 @@ impl<'a> Found<'a> {
         library
     }
 
-    /// Asks the finder for `name`, and checks what it gives.
+    /// Asks the finder for `name`, and checks what it gives. Two caps stop the search: `MAX_MODULES` on the count of
+    /// modules, and `MAX_TOTAL_BYTES` on the bytes of the admitted DLLs. When either is reached it is reported once,
+    /// and no later name is asked for.
     fn ask(&mut self, name: &str, find: &mut FindLibrary<'_>) -> Library {
         if self.full {
             return Library::Broken;
@@ -158,9 +176,19 @@ impl<'a> Found<'a> {
                 )));
                 Library::Broken
             }
+            Ok(Some(bytes)) if over_total(self.total, bytes.len()) => {
+                self.full = true;
+                self.problems.push(LoadError::Refused(
+                    "the DLL files together are over 4 GiB".to_string(),
+                ));
+                Library::Broken
+            }
             Ok(Some(bytes)) => match admit(bytes) {
                 Ok(pe_and_bytes) => {
                     let (pe, bytes) = pe_and_bytes;
+                    // `over_total` refused any length that does not fit in a u64, so the fallback is not used.
+                    let length = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                    self.total = self.total.saturating_add(length);
                     self.modules.push(Module {
                         name: escape_control(name),
                         bytes: Cow::Owned(bytes),
@@ -231,6 +259,15 @@ fn admit(bytes: Vec<u8>) -> Result<(PeFile, Vec<u8>), LoadError> {
     Ok((pe, bytes))
 }
 
+/// Whether admitting a DLL file of `next` bytes, after `total` bytes of DLL files, goes over `MAX_TOTAL_BYTES`. A
+/// length that does not fit in a `u64` is over.
+fn over_total(total: u64, next: usize) -> bool {
+    match u64::try_from(next) {
+        Ok(next) => total.saturating_add(next) > MAX_TOTAL_BYTES,
+        Err(_) => true,
+    }
+}
+
 /// How far the walk of `start_order` has come to a module.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Colour {
@@ -243,9 +280,9 @@ enum Colour {
 }
 
 /// The indices of `modules` in start order, from a depth first walk from module 0, the program, along `edges` in
-/// import order. A module comes after everything it imports, so the program is last. An edge to a module on the path now
-/// is a loop: it is added to `problems` and is not followed. Every module is reached from the program, so every module
-/// has a place.
+/// import order. A module comes after everything it imports, except across a loop, which is refused, and the program is
+/// last. An edge to a module on the path now is a loop. The first one is added to `problems`, the later ones are not
+/// reported, and no loop edge is followed. Every module is reached from the program, so every module has a place.
 fn start_order(
     modules: &[Module<'_>],
     edges: &[Vec<usize>],
@@ -255,6 +292,8 @@ fn start_order(
     let mut order = Vec::with_capacity(modules.len());
     // The path of the walk: each module with the position of its next edge.
     let mut path: Vec<(usize, usize)> = vec![(0, 0)];
+    // Whether a loop has been reported. Only the first one is, so that a dense cycle gives one message.
+    let mut loop_reported = false;
     set_colour(&mut colours, 0, Colour::Grey);
     while let Some(frame) = path.last_mut() {
         let module = frame.0;
@@ -274,8 +313,11 @@ fn start_order(
                 set_colour(&mut colours, target, Colour::Grey);
                 path.push((target, 0));
             }
-            Colour::Grey => problems.push(loop_error(modules, &path, target)),
-            Colour::Black => {}
+            Colour::Grey if !loop_reported => {
+                loop_reported = true;
+                problems.push(loop_error(modules, &path, target));
+            }
+            Colour::Grey | Colour::Black => {}
         }
     }
     order
@@ -310,16 +352,16 @@ fn loop_error(modules: &[Module<'_>], path: &[(usize, usize)], target: usize) ->
 }
 
 /// The names of the DLLs that `program` imports, directly or through other DLLs, in start order: each DLL comes after
-/// the DLLs that it imports. The names are the import names as first written, escaped with `escape_control`. A library
-/// that the finder says is not beside the program is not listed. This is public so that tests can see how finding and
-/// ordering work, without loading anything.
+/// the DLLs that it imports, except across a loop, which is refused. The names are the import names as first written,
+/// escaped with `escape_control`. A library that the finder says is not beside the program is not listed. This is
+/// public so that tests can see how finding and ordering work, without loading anything.
 ///
 /// # Errors
 ///
 /// Returns `Parse` if `program` is not a PE file that the parser accepts, and the refusal of `check_supported` if the
 /// loader does not support it, both before the finder is called. Then returns every problem that finding the DLLs met,
 /// as `combine` gives them: a refusal from the finder, a file that does not parse or is not a supported DLL, more
-/// than `MAX_MODULES` modules, and DLLs that import each other in a loop.
+/// than `MAX_MODULES` modules, more than `MAX_TOTAL_BYTES` of DLL files, and DLLs that import each other in a loop.
 pub fn module_names(program: &[u8], find: &mut FindLibrary<'_>) -> Result<Vec<String>, LoadError> {
     let set = checked_set(program, find)?;
     let names = set.modules.iter().map(|module| module.name.clone());
@@ -328,8 +370,8 @@ pub fn module_names(program: &[u8], find: &mut FindLibrary<'_>) -> Result<Vec<St
 }
 
 /// Like `module_names`, but in the order in which the DLLs were found: breadth first from the program, each DLL's imports
-/// in file order. Windows maps the DLLs in this order, and gives a new thread's attach events in it. This is public only
-/// for tests.
+/// in file order. Windows was seen to map two DLLs in this order, and to give a new thread's attach events in it (see
+/// `crates/retax-loader/tests/windows_order.rs`); that is not proven for a larger graph. This is public only for tests.
 ///
 /// # Errors
 ///
@@ -358,4 +400,28 @@ fn checked_set<'a>(
     let mut set = find_modules(program, pe, find);
     combine(std::mem::take(&mut set.problems))?;
     Ok(set)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_TOTAL_BYTES, over_total};
+
+    #[test]
+    fn the_total_is_over_the_cap_only_past_it() {
+        assert!(!over_total(0, 0), "no DLL file yet");
+        assert!(!over_total(MAX_TOTAL_BYTES - 1, 1), "exactly at the cap");
+        assert!(over_total(MAX_TOTAL_BYTES, 1), "one byte over the cap");
+        assert!(over_total(MAX_TOTAL_BYTES - 1, 2), "two bytes over the cap");
+        assert!(
+            !over_total(MAX_TOTAL_BYTES - 10, 10),
+            "exactly at the cap, in two files"
+        );
+    }
+
+    #[test]
+    fn a_total_near_the_largest_u64_is_over_and_does_not_overflow() {
+        assert!(over_total(u64::MAX, 1));
+        assert!(over_total(u64::MAX, 0));
+        assert!(over_total(u64::MAX - 2, usize::MAX));
+    }
 }

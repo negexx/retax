@@ -242,12 +242,14 @@ pub(crate) fn escape_control(text: &str) -> String {
 }
 
 /// Whether `name` may be given to Windows, or to a library finder, as a library name. A path separator or a colon can
-/// name a file anywhere, a NUL would end the name early, `.` and `..` name folders, the empty name names nothing, and a
-/// name over `MAX_LIBRARY_NAME_UNITS` is longer than a file name may be.
+/// name a file anywhere, a NUL would end the name early, `.` and `..` name folders, and the empty name names nothing.
+/// Windows drops a dot or a space at the end of a name, so such a name would open another file. A name over
+/// `MAX_LIBRARY_NAME_UNITS` is longer than a file name may be.
 pub(crate) fn is_plain_library_name(name: &str) -> bool {
     !name.is_empty()
         && name != "."
         && name != ".."
+        && !name.ends_with(['.', ' '])
         && !name.contains(['\\', '/', ':', '\0'])
         && name.encode_utf16().count() <= MAX_LIBRARY_NAME_UNITS
 }
@@ -401,8 +403,11 @@ mod tests {
         for (name, plain) in [
             ("a.dll", true),
             ("A.DLL", true),
+            ("foo", true),
             ("x.y.z", true),
-            ("...", true),
+            ("a.dll.", false),
+            ("a.dll ", false),
+            ("...", false),
             (long.as_str(), true),
             (pair_fits.as_str(), true),
             ("", false),

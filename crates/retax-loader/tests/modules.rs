@@ -132,6 +132,26 @@ fn start_order_and_discovery_order_differ() {
 }
 
 #[test]
+fn a_dll_that_two_dlls_import_is_asked_for_once_and_starts_before_both() {
+    let files = [
+        ("b.dll", dll(&["d.dll"])),
+        ("c.dll", dll(&["d.dll"])),
+        ("d.dll", dll(&[])),
+    ];
+    let program = program(&["b.dll", "c.dll"]);
+    let mut folder = Folder::with(&files);
+    assert_eq!(
+        folder.names(&program),
+        Ok(strings(&["d.dll", "b.dll", "c.dll"]))
+    );
+    assert_eq!(folder.calls, strings(&["b.dll", "c.dll", "d.dll"]));
+    assert_eq!(
+        Folder::with(&files).discovered(&program),
+        Ok(strings(&["b.dll", "c.dll", "d.dll"]))
+    );
+}
+
+#[test]
 fn a_dll_imported_in_two_cases_is_asked_for_once() {
     let mut folder = Folder::with(&[("a.dll", dll(&[])), ("b.dll", dll(&["a.DLL"]))]);
     assert_eq!(
@@ -196,6 +216,45 @@ fn a_loop_is_named_with_its_names_escaped() {
         folder.names(&program(&["a\n.dll"])),
         Err(LoadError::Refused(
             "DLLs import each other in a loop: a\\n.dll -> a\\n.dll".to_string()
+        ))
+    );
+}
+
+/// A folder of DLLs in which each one imports every other one of `names`, in order, and the program that imports the
+/// first of them. Every DLL is in the same loop.
+fn clique(names: &[&str]) -> (Folder, Vec<u8>) {
+    let files: Vec<(&str, Vec<u8>)> = names
+        .iter()
+        .map(|name| {
+            let others: Vec<&str> = names
+                .iter()
+                .copied()
+                .filter(|other| other != name)
+                .collect();
+            (*name, dll(&others))
+        })
+        .collect();
+    (Folder::with(&files), program(&names[..1]))
+}
+
+#[test]
+fn three_dlls_that_import_each_other_report_one_loop() {
+    let (mut folder, program) = clique(&["a.dll", "b.dll", "c.dll"]);
+    assert_eq!(
+        folder.names(&program),
+        Err(LoadError::Refused(
+            "DLLs import each other in a loop: a.dll -> b.dll -> a.dll".to_string()
+        ))
+    );
+}
+
+#[test]
+fn five_dlls_that_import_each_other_report_one_loop() {
+    let (mut folder, program) = clique(&["n1.dll", "n2.dll", "n3.dll", "n4.dll", "n5.dll"]);
+    assert_eq!(
+        folder.names(&program),
+        Err(LoadError::Refused(
+            "DLLs import each other in a loop: n1.dll -> n2.dll -> n1.dll".to_string()
         ))
     );
 }
