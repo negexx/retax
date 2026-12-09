@@ -9,3 +9,5 @@ Ruling: S2 (check the codes up to the tail, padding included), S3 and S4 and Q3 
 Step 1: complete (commits b35d794..3bd1428, check: cargo test --workspace -> pass, 523/0). Review findings fixed in 3bd1428.
 Verify at 3bd1428: cargo check, test (523/0), clippy, fmt, release run test (28/0), test-title fmt and clippy -> pass.
 Ruling: the branch review covers 4f467b9..HEAD — the branch up to 4f467b9 already had its branch review and fixes — a defect in how the new check meets the older code is covered by asking the reviewer to read both.
+Branch review: GPT-6.2 Sol (codex) did not run. OpenAI refused the request as flagged for possible cybersecurity risk, once through ultraflow and once directly. No verdict from it.
+Ruling: a fresh Claude reviewer (Opus) does the branch review of 4f467b9..HEAD in its place — the provider's refusal is not something to word around — it is a same-vendor review, so it is weaker as a second opinion, and the pull request must say so.
