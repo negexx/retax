@@ -25,8 +25,12 @@ const STATUS_FILE: &str = "status";
 /// The most of the status file that is read. The child writes two short lines, so a longer file is cut here.
 const STATUS_LIMIT: u64 = 4096;
 
-/// The exit code of a child that `stop_program` ended.
+/// The exit code of a child that `stop_program` ended after it wrote the `stopped` line.
 const STOP_EXIT: u8 = 4;
+
+/// The exit code of a child that `stop_program` ended when it could not write the `stopped` line. It is
+/// `STATUS_UNSUCCESSFUL`, an NTSTATUS exception code, so the parent reads the child as crashed.
+const UNRECORDED_STOP: u32 = 0xC000_0001;
 
 /// The status file of this child, which `child_steps` sets. `stop_program` writes its line through a copy of it.
 static STOP_STATUS: OnceLock<File> = OnceLock::new();
@@ -296,7 +300,8 @@ fn report(outcome: &Outcome) -> ExitCode {
 /// report with it. It writes `loaded` to the status file once the program is loaded, and `returned N` once the program
 /// has returned. It exits with 3 when the program cannot be read or loaded, and when running it fails before its entry
 /// point, such as a DLL's start routine that reports failure; in the second case it first writes `not started`. It exits
-/// with 1 for any other failure, and with `STOP_EXIT` when `stop_program` stops the program.
+/// with 1 for any other failure, with `STOP_EXIT` when `stop_program` stops the program and writes its line, and with
+/// `UNRECORDED_STOP` when it stops the program and cannot write that line.
 pub fn run_child(folder: &Path, program: &Path, options: RunOptions) -> ExitCode {
     quiet_crash_dialogs();
     match child_steps(folder, program, options) {
@@ -318,18 +323,20 @@ struct Stop {
 
 /// The child's steps, in order. The status file is created before the program is read, and `loaded` is written before the
 /// program runs. So a program runs only when the parent can see that it loaded.
-#[allow(unused_variables, reason = "used from step 6")]
-fn child_steps(folder: &Path, program: &Path, options: RunOptions) -> Result<(), Stop> {
+fn child_steps(folder: &Path, program: &Path, _options: RunOptions) -> Result<(), Stop> {
     let mut status = File::create_new(folder.join(STATUS_FILE)).map_err(|err| Stop {
         code: 1,
         text: format!("cannot create the status file: {err}"),
     })?;
     let stop_copy = status.try_clone().map_err(|err| Stop {
         code: 1,
-        text: format!("cannot create the status file: {err}"),
+        text: format!("cannot copy the status file handle: {err}"),
     })?;
     // `run_child` runs once in each process, so the cell is still empty here.
-    let _ = STOP_STATUS.set(stop_copy);
+    STOP_STATUS.set(stop_copy).map_err(|_| Stop {
+        code: 1,
+        text: "the status file for a stop is already set".to_string(),
+    })?;
     let loaded = load_program(program, folder).map_err(|text| Stop { code: 3, text })?;
     record(&mut status, "loaded")?;
     let returned = returned_or_not_started(&mut status, run_program(loaded))?;
@@ -555,9 +562,21 @@ fn record_stop(mut status: &File) -> io::Result<()> {
     writeln!(status, "stopped")
 }
 
-/// Stops the program. The first stop writes `stopped` to the status file, prints `message` as an error and ends the
-/// child with `STOP_EXIT`. No end call runs and no DLL is told that the process ends, since the program is stopped in a
-/// state that may be broken. A later stop waits here, so that its text is not printed beside the first one.
+/// The exit code that `stop_program` ends the child with. A stop whose `stopped` line was written ends with
+/// `STOP_EXIT`, which the parent reads as a stop. A stop whose line was not written ends with `UNRECORDED_STOP`,
+/// which the parent reads as a crash, so that a stop never reads as an exit of the program.
+fn stop_exit_code(recorded: bool) -> u32 {
+    if recorded {
+        u32::from(STOP_EXIT)
+    } else {
+        UNRECORDED_STOP
+    }
+}
+
+/// Stops the program. The first stop prints `message` as an error, writes `stopped` to the status file and ends the
+/// child with `STOP_EXIT`. If the line cannot be written, the reason is printed too, and the child ends with
+/// `UNRECORDED_STOP` instead. No end call runs and no DLL is told that the process ends, since the program is stopped
+/// in a state that may be broken. A later stop waits here, so that its text is not printed beside the first one.
 #[allow(dead_code, reason = "used from step 6")]
 fn stop_program(message: &str) -> ! {
     if STOPPING.swap(true, Ordering::SeqCst) {
@@ -565,13 +584,17 @@ fn stop_program(message: &str) -> ! {
             thread::park();
         }
     }
-    if let Some(status) = STOP_STATUS.get()
-        && let Err(err) = record_stop(status)
-    {
-        eprintln!("error: cannot write the status file: {err}");
-    }
     eprintln!("error: {message}");
-    end_now(u32::from(STOP_EXIT))
+    let recorded = match STOP_STATUS.get() {
+        Some(status) => {
+            record_stop(status).map_err(|err| format!("cannot write the status file: {err}"))
+        }
+        None => Err("the status file of the child is not set".to_string()),
+    };
+    if let Err(reason) = &recorded {
+        eprintln!("error: {reason}");
+    }
+    end_now(stop_exit_code(recorded.is_ok()))
 }
 
 #[cfg(test)]
@@ -812,6 +835,22 @@ mod tests {
         assert_eq!(
             fs::read_to_string(folder.join(STATUS_FILE)).unwrap(),
             "loaded\nstopped\n"
+        );
+    }
+
+    #[test]
+    fn a_stop_whose_line_is_recorded_ends_with_the_stop_code() {
+        assert_eq!(stop_exit_code(true), u32::from(STOP_EXIT));
+    }
+
+    #[test]
+    fn a_stop_whose_line_is_not_recorded_ends_with_a_crash_code() {
+        // The parent reads this exit as a crash, so a stop that could not be recorded never reads as a normal exit.
+        let code = stop_exit_code(false);
+        assert_eq!(code, 0xC000_0001);
+        assert_eq!(
+            classify("loaded\n", Some(code.cast_signed())),
+            Outcome::Crashed(0xC000_0001)
         );
     }
 
