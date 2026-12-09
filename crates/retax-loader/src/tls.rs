@@ -26,8 +26,8 @@ const FILE_ALIGNMENT: u32 = 0x200;
 
 /// The helper DLL's bytes. Its one section holds the TLS directory, the index slot, a relocation block
 /// for the directory's three address fields, `template`, and an empty import directory after the
-/// template. Windows assigns no TLS slot without that import directory. `characteristics` goes into the
-/// directory unchanged.
+/// template. It was observed that Windows assigned no TLS slot until the import directory was added.
+/// `characteristics` goes into the directory unchanged.
 ///
 /// # Errors
 ///
@@ -43,7 +43,7 @@ pub fn helper_dll(template: &[u8], characteristics: u32) -> Result<Vec<u8>, Load
         .ok()
         .filter(|&n| n <= MAX_TLS_TEMPLATE)
         .ok_or_else(over_limit)?;
-    // The template ends the section's data, then comes the empty import directory, 8-byte aligned.
+    // The empty import directory follows the template, 8-byte aligned, and ends the section's data.
     let template_end = len.checked_add(TEMPLATE_OFFSET).ok_or_else(over_limit)?;
     let import_offset = align_up(template_end, 8).ok_or_else(over_limit)?;
     let import_rva = SECTION_RVA

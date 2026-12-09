@@ -28,14 +28,17 @@ fn per_thread_data_reaches_threads_before_and_after_the_load() {
             .send(())
             .expect("the test waits for the ready signal");
         let helper = handle_rx.recv().expect("the test sends the handle");
-        helper.data_on_this_thread()
+        // SAFETY: thread A was started by `thread::spawn`, a normal thread start, before the load.
+        unsafe { helper.data_on_this_thread() }
     });
     ready_rx.recv().expect("thread A is running");
 
     let folder = fresh_dir();
     let first = load_helper(&folder, &template, 0).expect("the helper DLL loads");
+    // SAFETY: the test body runs on a thread that Rust's test harness started, a normal thread start.
+    let on_loader = unsafe { first.data_on_this_thread() };
     assert_eq!(
-        first.data_on_this_thread(),
+        on_loader,
         Some(template.clone()),
         "the loading thread has the data"
     );
@@ -49,7 +52,10 @@ fn per_thread_data_reaches_threads_before_and_after_the_load() {
         "a thread created before the load has the data"
     );
 
-    let thread_b = thread::spawn(move || first.data_on_this_thread());
+    let thread_b = thread::spawn(move || {
+        // SAFETY: thread B was started by `thread::spawn` after the load, a normal thread start.
+        unsafe { first.data_on_this_thread() }
+    });
     assert_eq!(
         thread_b.join().expect("thread B does not panic"),
         Some(template.clone()),
@@ -63,7 +69,9 @@ fn per_thread_data_reaches_threads_before_and_after_the_load() {
         first.slot(),
         "the second module has its own slot"
     );
-    assert_eq!(second.data_on_this_thread(), Some(second_template));
+    // SAFETY: the test body runs on a thread that Rust's test harness started, a normal thread start.
+    let on_second = unsafe { second.data_on_this_thread() };
+    assert_eq!(on_second, Some(second_template));
 
     let third = load_helper(&folder, &[], 0).expect("a helper DLL with no data loads");
     assert_ne!(
@@ -76,7 +84,9 @@ fn per_thread_data_reaches_threads_before_and_after_the_load() {
         second.slot(),
         "the third module has its own slot"
     );
-    assert_eq!(third.data_on_this_thread(), Some(Vec::new()));
+    // SAFETY: the test body runs on a thread that Rust's test harness started, a normal thread start.
+    let on_third = unsafe { third.data_on_this_thread() };
+    assert_eq!(on_third, Some(Vec::new()));
 
     assert_eq!(dll_count(&folder), 3, "each load wrote one DLL");
 }

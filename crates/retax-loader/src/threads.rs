@@ -51,14 +51,21 @@ impl HelperTls {
 
     /// This thread's copy of the helper DLL's per-thread data, or `None` if this thread has no block
     /// for it.
+    ///
+    /// # Safety
+    ///
+    /// The calling thread must have been started by Windows' normal thread start, not created with flags
+    /// that skip loader setup. The function relies on the thread's TLS pointer array at `gs:[0x58]` holding
+    /// an entry for this slot. Microsoft does not document that layout; `tests/helper_load.rs` checks it.
     #[must_use]
-    pub fn data_on_this_thread(&self) -> Option<Vec<u8>> {
+    pub unsafe fn data_on_this_thread(&self) -> Option<Vec<u8>> {
         if self.len == 0 {
             return Some(Vec::new());
         }
         let array: *const *const u8;
-        // SAFETY: the `mov` reads this thread's ThreadLocalStoragePointer field from its TEB. Windows keeps
-        // that field valid for the life of the thread. The instruction writes no memory and leaves the flags alone.
+        // SAFETY: the `mov` reads this thread's ThreadLocalStoragePointer field at `gs:[0x58]`. This relies on
+        // the thread being one that the `# Safety` section describes. The field may be null, which the code handles
+        // below. The instruction writes no memory and leaves the flags alone.
         unsafe {
             asm!(
                 "mov {}, gs:[0x58]",
@@ -70,16 +77,18 @@ impl HelperTls {
             return None;
         }
         let index = usize::try_from(self.slot).ok()?;
-        // SAFETY: `array` is this thread's TLS array. Windows sizes it to hold every TLS slot the process
-        // has, and `load_helper` checked that this slot is one Windows assigned, so `index` is inside it.
+        // SAFETY: `array` is not null. This relies on it holding an entry for `index`: `load_helper` checked that
+        // the slot is one Windows assigned, and the `# Safety` section requires an entry for that slot.
         let entry = unsafe { array.add(index) };
-        // SAFETY: `entry` is a pointer-sized, pointer-aligned entry of the array. Only this thread reads it.
+        // SAFETY: `entry` is the pointer-sized, pointer-aligned entry that the previous line computed. This relies
+        // on the array belonging to this thread, so no other thread reads through it.
         let block = unsafe { read_volatile(entry) };
         if block.is_null() {
             return None;
         }
-        // SAFETY: `block` is this thread's block for the helper DLL, which Windows sized to `len` bytes, the
-        // template and no zero fill. Only this thread can reach it, and nothing writes it while the slice is used.
+        // SAFETY: `block` is not null. This relies on it being this thread's block for the helper DLL, holding
+        // `self.len` bytes: the template, with no zero fill, since `helper_dll` sets SizeOfZeroFill to zero. The
+        // slice is used only by the `to_vec` call on the next line, so nothing on this thread writes the block meanwhile.
         let data = unsafe { slice::from_raw_parts(block, self.len) };
         Some(data.to_vec())
     }
@@ -90,13 +99,20 @@ impl HelperTls {
 ///
 /// # Errors
 ///
-/// Returns `Refused` if `template` is over the limit. Returns `Helper` if the file cannot be written, read
-/// back or set up with a slot and data. Returns `Windows` with the error code if `LoadLibraryExW` fails.
+/// Returns `Refused` if `template` is over the limit. Returns `Helper` if `folder` is not an absolute
+/// path, or if the file cannot be written, read back or set up with a slot and data. Returns `Windows`
+/// with the error code if `LoadLibraryExW` fails.
 pub fn load_helper(
     folder: &Path,
     template: &[u8],
     characteristics: u32,
 ) -> Result<HelperTls, LoadError> {
+    // A bare file name would make Windows search for the DLL, so the folder must be absolute.
+    if !folder.is_absolute() {
+        return Err(LoadError::Helper(
+            "the helper folder is not an absolute path".to_string(),
+        ));
+    }
     let bytes = helper_dll(template, characteristics)?;
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let path = folder.join(format!("retax-tls-{}-{n}.dll", process::id()));
@@ -118,7 +134,11 @@ pub fn load_helper(
         slot,
         len: template.len(),
     };
-    if helper.data_on_this_thread().as_deref() != Some(template) {
+    // SAFETY: the data is read on the calling thread. This relies on that thread having been started by Windows'
+    // normal thread start, as `data_on_this_thread` requires. `load_helper` is safe to call, so it does not check
+    // the caller's thread. A null TLS array gives `None`, which the check below reports.
+    let on_this_thread = unsafe { helper.data_on_this_thread() };
+    if on_this_thread.as_deref() != Some(template) {
         return Err(LoadError::Helper(
             "Windows did not set up the data on this thread".to_string(),
         ));
@@ -304,5 +324,66 @@ unsafe extern "system" fn on_thread_event(
             stop_forwarding();
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    /// Removes a folder, and everything in it, when the test ends, even if an assertion failed.
+    struct RemoveFolder(PathBuf);
+
+    impl Drop for RemoveFolder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A new, empty folder under the system temp folder. The name carries the process id, so two test
+    /// runs do not share a folder.
+    fn fresh_folder() -> PathBuf {
+        let base = std::env::temp_dir();
+        (0..100)
+            .map(|n| base.join(format!("retax-loader-threads-{}-{n}", process::id())))
+            .find(|dir| fs::create_dir(dir).is_ok())
+            .expect("a free folder name is found")
+    }
+
+    #[test]
+    fn a_held_helper_dll_cannot_be_written_or_deleted_until_dropped() {
+        let folder = fresh_folder();
+        let _cleanup = RemoveFolder(folder.clone());
+        let path = folder.join("held.dll");
+        write_new(&path, b"held").expect("the file is created");
+
+        let hold = open_held(&path).expect("the file opens with a read hold");
+        assert!(
+            fs::OpenOptions::new().write(true).open(&path).is_err(),
+            "a write is refused while the hold is open"
+        );
+        assert!(
+            fs::remove_file(&path).is_err(),
+            "a delete is refused while the hold is open"
+        );
+
+        drop(hold);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("a write succeeds after the hold is dropped");
+        fs::remove_file(&path).expect("a delete succeeds after the hold is dropped");
+    }
+
+    #[test]
+    fn a_relative_helper_folder_is_refused_before_anything_is_written() {
+        let err = load_helper(Path::new("retax-relative-folder"), &[], 0)
+            .expect_err("a relative folder is refused");
+        assert_eq!(
+            err,
+            LoadError::Helper("the helper folder is not an absolute path".to_string())
+        );
     }
 }
