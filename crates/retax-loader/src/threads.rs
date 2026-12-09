@@ -321,12 +321,12 @@ fn attach_order_is_valid(module_count: usize, order: &[usize]) -> bool {
     })
 }
 
-/// The stored routines. It is null until `forward_thread_events` stores some, and again once they have been
+/// The stored routines. It is null until `publish` stores some, and again once they have been
 /// stopped. A stored `Routines` is never freed, so a callback that races with a stop never reads freed memory.
 static FORWARD: AtomicPtr<Routines> = AtomicPtr::new(null_mut());
 
 /// The entries of the `.CRT$XLB` section are TLS callbacks, which Windows calls for the process and for every
-/// thread. `#[used]` keeps this static in its object file. `forward_thread_events` refers to it, so the linker
+/// thread. `#[used]` keeps this static in its object file. `publish` refers to it, so the linker
 /// keeps that object.
 #[used]
 #[unsafe(link_section = ".CRT$XLB")]
@@ -456,7 +456,7 @@ fn publish(
 pub fn thread_events_open() {
     let stored = FORWARD.load(Ordering::Acquire);
     if !stored.is_null() {
-        // SAFETY: `stored` was published by `forward_thread_events`, which leaks it and never frees it, so it points at a
+        // SAFETY: `stored` was published by `publish`, which leaks it and never frees it, so it points at a
         // live `Routines`. Only its atomic `open` flag is written through this reference.
         unsafe { &*stored }.open.store(true, Ordering::Release);
     }
@@ -499,8 +499,9 @@ fn stop_forwarding() -> bool {
     if stored.is_null() {
         return false;
     }
-    // SAFETY: `stored` was published by `forward_thread_events`, which leaks it and never frees it. Its routines
-    // are sound to call on this thread, as `forward_thread_events` requires.
+    // SAFETY: `stored` was published by `publish`, which leaks it and never frees it. Its routines and entry points
+    // are sound to call on this thread, as the callers of `publish`, `forward_thread_events` and `forward_modules`,
+    // require.
     unsafe { call_all(stored, DLL_PROCESS_DETACH) };
     true
 }
@@ -582,6 +583,9 @@ enum Call {
 ///
 /// Within a module the thread routines come first, in order, then the entry point.
 ///
+/// The order of a thread attach was observed for two DLLs only. It is not proven for three or more: Windows may map a
+/// larger graph in another way than `attach_order` records.
+///
 /// This runs inside the TLS callback, under the loader lock, so it allocates nothing and does not panic.
 fn for_each_call(
     tls_counts: &[usize],
@@ -631,9 +635,9 @@ fn visit_module(
     }
 }
 
-/// Whether thread events are open for `stored`, which `forward_thread_events` published and never frees.
+/// Whether thread events are open for `stored`, which `publish` published and never frees.
 fn thread_events_are_open(stored: *const Routines) -> bool {
-    // SAFETY: `stored` was published by `forward_thread_events`, which leaks it and never frees it, so it points at a
+    // SAFETY: `stored` was published by `publish`, which leaks it and never frees it, so it points at a
     // live `Routines`. Only its atomic `open` flag is read through this reference.
     unsafe { &*stored }.open.load(Ordering::Acquire)
 }
@@ -656,7 +660,7 @@ unsafe extern "system" fn on_thread_event(
         DLL_THREAD_ATTACH | DLL_THREAD_DETACH => {
             let stored = FORWARD.load(Ordering::Acquire);
             if !stored.is_null() && thread_events_are_open(stored) {
-                // SAFETY: `stored` was published by `forward_thread_events`, is never freed, and its routines are
+                // SAFETY: `stored` was published by `publish`, is never freed, and its routines are
                 // sound to call on this thread.
                 unsafe { call_all(stored, reason) };
             }
@@ -1034,6 +1038,44 @@ mod order_tests {
         }
     }
 
+    /// The order that `tests/windows_order.rs` pins for Windows itself. The modules are `lower` (index 0, one thread
+    /// routine and a start routine), which `upper` imports; `upper` (index 1, a start routine only); and the program
+    /// (index 2, one thread routine). `lower` starts first. Only a thread attach depends on which DLL was mapped first.
+    #[test]
+    fn two_dlls_and_the_program_are_called_in_the_order_that_windows_was_seen_to_use() {
+        let calls = |attach_order: &[usize], reason| {
+            let mut seen = Vec::new();
+            for_each_call(
+                &[1, 0, 1],
+                &[true, true, false],
+                attach_order,
+                3,
+                reason,
+                |call| seen.push(call),
+            );
+            seen
+        };
+        let upper_mapped_first = [1, 0];
+        let lower_mapped_first = [0, 1];
+        assert_eq!(
+            calls(&upper_mapped_first, DLL_THREAD_ATTACH),
+            [Entry(1), Tls(0, 0), Entry(0), Tls(2, 0)]
+        );
+        assert_eq!(
+            calls(&lower_mapped_first, DLL_THREAD_ATTACH),
+            [Tls(0, 0), Entry(0), Entry(1), Tls(2, 0)]
+        );
+        for attach_order in [upper_mapped_first, lower_mapped_first] {
+            for reason in [DLL_THREAD_DETACH, DLL_PROCESS_DETACH] {
+                assert_eq!(
+                    calls(&attach_order, reason),
+                    [Entry(1), Tls(0, 0), Entry(0), Tls(2, 0)],
+                    "mapped {attach_order:?}, reason {reason}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn no_module_means_no_call() {
         let mut seen = Vec::new();
@@ -1176,6 +1218,50 @@ mod forward_tests {
         );
     }
 
+    /// How many calls `counting` has had. Only the test below uses it, so that it does not share `LOG`.
+    static CALLS_AFTER_FAILURE: AtomicUsize = AtomicUsize::new(0);
+
+    /// A thread routine that counts its calls.
+    unsafe extern "system" fn counting(_handle: *mut c_void, _reason: u32, _reserved: *mut c_void) {
+        CALLS_AFTER_FAILURE.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// An entry point that reports failure, whatever the reason.
+    unsafe extern "system" fn failing_entry(
+        _handle: *mut c_void,
+        _reason: u32,
+        _reserved: *mut c_void,
+    ) -> i32 {
+        0
+    }
+
+    #[test]
+    fn an_entry_point_that_returns_zero_for_a_thread_attach_does_not_stop_the_later_calls() {
+        let module = |handle, tls: Vec<TlsRoutine>, entry| ModuleRoutines {
+            module: handle,
+            tls,
+            entry,
+        };
+        let routines = Routines::new(
+            vec![
+                module(0x1000, Vec::new(), Some(failing_entry as DllEntry)),
+                module(0x2000, vec![counting], None),
+                module(0x3000, vec![counting], None),
+            ],
+            vec![0, 1],
+            0,
+            3,
+        );
+        // SAFETY: `routines` lives through the call, and its routines only count a call or return, which is sound on any
+        // thread. They read neither pointer.
+        unsafe { call_all(&raw const routines, DLL_THREAD_ATTACH) };
+        assert_eq!(
+            CALLS_AFTER_FAILURE.load(Ordering::SeqCst),
+            2,
+            "the next DLL and the program are still called"
+        );
+    }
+
     #[test]
     fn the_started_count_only_grows_and_stops_at_the_module_count() {
         let routines = routines();
@@ -1206,8 +1292,8 @@ mod forward_tests {
     }
 
     #[test]
-    fn a_bad_attach_order_is_refused_before_anything_is_published() {
-        // SAFETY: the call is refused before it stores anything, so no routine can ever be called.
+    fn a_bad_attach_order_gives_the_refusal_error() {
+        // SAFETY: there are no modules, so there is no routine that the call could ever make reachable.
         let refused = unsafe { forward_modules(Vec::new(), vec![0], 0) };
         assert_eq!(
             refused,
