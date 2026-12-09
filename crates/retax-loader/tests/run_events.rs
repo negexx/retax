@@ -122,8 +122,12 @@ fn a_thread_that_process_attach_starts_gets_no_event_and_one_that_the_entry_poin
         Path::new(env!("CARGO_TARGET_TMPDIR")),
     )
     .expect("the program loads");
+    // SAFETY: the program is the hand-made test program. Its thread routine and its entry point both reach `stand_in`,
+    // which records each call with atomics and starts a worker thread only from the test thread, so the program meets the
+    // contract of `forward_thread_events`. The test process is expendable.
+    let result = unsafe { loaded.run() };
     assert_eq!(
-        loaded.run(),
+        result,
         Ok(ANSWER),
         "the entry point returns the stand-in's value"
     );

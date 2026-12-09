@@ -1,4 +1,5 @@
-//! Loads a 64-bit Windows program into this process. The only crate in retax with unsafe code.
+//! Loads a 64-bit Windows program into this process. Its unsafe code is here, apart from the one call to `Loaded::run`
+//! in the `retax` command.
 
 #![warn(
     clippy::undocumented_unsafe_blocks,

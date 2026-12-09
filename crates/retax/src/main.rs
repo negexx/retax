@@ -1,6 +1,6 @@
 //! The `retax` command.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod inspect;
 mod report;

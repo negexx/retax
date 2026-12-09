@@ -150,27 +150,44 @@ impl Loaded {
     ///
     /// Returns the error from forwarding the thread events if it is refused, and then nothing runs. Returns
     /// `OutOfBounds` if an address of the program's code does not fit in an address, which `load` rules out.
-    pub fn run(self) -> Result<u32, LoadError> {
+    ///
+    /// # Safety
+    ///
+    /// The program's code runs in this process, with the user's full rights, and it may do anything. That includes
+    /// corrupting this process, which the loader cannot prevent. The loader checks only that the program's thread
+    /// routines and its entry point lie in executable memory of the loaded image. It cannot check what their code does,
+    /// or whether their code meets the contract of `forward_thread_events`. Call this only in a process that can be
+    /// lost, such as a child process that exists to run the program.
+    ///
+    /// # Examples
+    ///
+    /// Calling `run` outside an `unsafe` block does not compile:
+    ///
+    /// ```compile_fail,E0133
+    /// fn runs_without_unsafe(loaded: retax_loader::Loaded) -> Result<u32, retax_loader::LoadError> {
+    ///     loaded.run()
+    /// }
+    /// ```
+    pub unsafe fn run(self) -> Result<u32, LoadError> {
         let (routines, entry) = self.pointers()?;
-        // SAFETY: the loader cannot check what the program's routines do, so it cannot show that they meet the contract
-        // of `forward_thread_events`. Running the program is what the user asked for, and the program has the user's full
-        // rights: `retax run` is not a sandbox. `self` can only be made by `load`, which checked each routine's address to
+        // SAFETY: the caller of `run` has promised that the program's routines meet the contract of
+        // `forward_thread_events` (see `# Safety`). `self` can only be made by `load`, which checked each routine's address to
         // lie in executable memory of this image, and the image is never unmapped.
         unsafe { forward_thread_events(self.base, routines.clone()) }?;
         let module = with_exposed_provenance_mut::<c_void>(self.base);
         for &routine in &routines {
             // SAFETY: the routine's address is the image base plus an RVA that `load` checked to lie in executable memory
-            // of this image, and the image is never unmapped. The loader cannot check what the routine does. Running the
-            // program is what the user asked for, with the program's full rights. Calling it with DLL_PROCESS_ATTACH is
-            // the process-start call that the program's routines expect.
+            // of this image, and the image is never unmapped. The caller of `run` has promised that the routine may run in
+            // this process (see `# Safety`). Calling it with DLL_PROCESS_ATTACH is the process-start call that the program's
+            // routines expect.
             unsafe { routine(module, DLL_PROCESS_ATTACH, null_mut()) };
         }
         // Thread starts and exits are forwarded from here on. Those that came during the process-start calls were dropped,
         // so no routine sees a thread event until every process-start call has returned.
         thread_events_open();
         // SAFETY: the entry point's address is the image base plus an RVA that `entry_rva` checked to lie inside the image,
-        // and that `load` checked to lie in executable memory of it. The image stays mapped. The loader cannot check what
-        // the program does, so calling the entry point is what the user asked for, with the program's full rights.
+        // and that `load` checked to lie in executable memory of it. The image stays mapped. The caller of `run` has
+        // promised that the program may run in this process (see `# Safety`).
         let result = unsafe { entry() };
         let _stopped = run_stop_routines();
         Ok(result)

@@ -106,8 +106,12 @@ fn a_program_runs_only_when_run_is_called_and_returns_what_its_entry_point_retur
         0,
         "a successful load runs no program code"
     );
+    // SAFETY: the program is the hand-made test program. Its thread routine and its entry point both reach `answer`,
+    // which only counts a call and returns, so the program meets the contract of `forward_thread_events`. The test
+    // process is expendable.
+    let result = unsafe { loaded.run() };
     assert_eq!(
-        loaded.run(),
+        result,
         Ok(ANSWER),
         "the entry point returns the stand-in's value"
     );

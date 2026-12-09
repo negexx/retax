@@ -9,7 +9,7 @@ use std::process::{self, Command, ExitCode};
 use std::thread;
 use std::time::Duration;
 
-use retax_loader::{Loaded, load, quiet_crash_dialogs};
+use retax_loader::{LoadError, Loaded, load, quiet_crash_dialogs};
 
 use crate::inspect::{MAX_FILE_LEN, TOO_LARGE};
 use crate::stand_ins;
@@ -220,12 +220,27 @@ fn child_steps(folder: &Path, program: &Path) -> Result<(), Stop> {
     })?;
     let loaded = load_program(program, folder).map_err(|text| Stop { code: 3, text })?;
     record(&mut status, "loaded")?;
-    let returned = loaded.run().map_err(|err| Stop {
+    let returned = run_program(loaded).map_err(|err| Stop {
         code: 1,
         text: err.to_string(),
     })?;
     record(&mut status, format!("returned {returned}"))?;
     Ok(())
+}
+
+/// Runs `loaded` and returns what its entry point returns. This is the one place in retax where a program's code is
+/// called. It runs in the child process, which exists only to run the program, so a program that corrupts it costs only
+/// the child.
+#[allow(
+    unsafe_code,
+    reason = "the child process exists to run the program, and is expendable"
+)]
+fn run_program(loaded: Loaded) -> Result<u32, LoadError> {
+    // SAFETY: `loaded` came from `load`, which checked that the program's routines and entry point lie in executable memory
+    // of its image. retax cannot check what the program's code does, or that its routines meet the contract of
+    // `forward_thread_events`. That is accepted on purpose: `retax run` runs the program with the user's full rights, and
+    // this call runs only in the child process, which can be lost.
+    unsafe { loaded.run() }
 }
 
 /// Reads the program and loads it with the stand-ins. The helper DLL, if the program needs one, goes into `folder`. The
