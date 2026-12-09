@@ -39,6 +39,18 @@ const HANDLER_ADDRESS_LEN: u64 = 4;
 const UNW_FLAG_EHANDLER: u8 = 0x1;
 const UNW_FLAG_UHANDLER: u8 = 0x2;
 const UNW_FLAG_CHAININFO: u8 = 0x4;
+/// The unwind opcodes that the loader walks, from Microsoft's x64 unwind codes. `UWOP_EPILOG` (6) and
+/// `UWOP_SPARE_CODE` (7) are not walked, so a code with either opcode is refused with the opcodes that are not defined.
+/// `unwind_code_slots` gives each opcode its slots.
+const UWOP_PUSH_NONVOL: u8 = 0;
+const UWOP_ALLOC_LARGE: u8 = 1;
+const UWOP_ALLOC_SMALL: u8 = 2;
+const UWOP_SET_FPREG: u8 = 3;
+const UWOP_SAVE_NONVOL: u8 = 4;
+const UWOP_SAVE_NONVOL_FAR: u8 = 5;
+const UWOP_SAVE_XMM128: u8 = 8;
+const UWOP_SAVE_XMM128_FAR: u8 = 9;
+const UWOP_PUSH_MACHFRAME: u8 = 10;
 
 /// Lays out the program in `image`, which must be `SizeOfImage` bytes and start zeroed. The headers are
 /// copied as they are. Each section's raw data is copied to its RVA, and the bytes after the copy stay
@@ -180,8 +192,9 @@ pub fn protection_plan(pe: &PeFile) -> Result<Vec<Protection>, LoadError> {
 /// Returns the table's RVA and its entry count, the two values that `RtlAddFunctionTable` takes, or `None` if the
 /// program has no table.
 ///
-/// Each entry is checked, and so is its unwind info: the four-byte header, the codes that the header counts, and the
-/// handler address or chained entry that the header's flags announce. A handler address must be below `SizeOfImage`,
+/// Each entry is checked, and so is its unwind info: the four-byte header and its version, the codes that the header
+/// counts, and the handler address or chained entry that the header's flags announce. Each code is walked by the slots
+/// that its opcode takes, which must add up to the count exactly. A handler address must be below `SizeOfImage`,
 /// but the handler's own exception data after that address is not checked. A chained entry is followed once: its code
 /// range and its unwind info are checked the same way, and the unwind info it reaches must not chain again.
 ///
@@ -190,9 +203,11 @@ pub fn protection_plan(pe: &PeFile) -> Result<Vec<Protection>, LoadError> {
 /// Returns `OutOfBounds("image")` if `image` is not `SizeOfImage` bytes long. Returns `OutOfBounds("exception table")`
 /// if the directory has an RVA of 0 with a size, or if the table, an entry's code range, an entry's unwind info, a
 /// handler address or a chained entry does not lie inside `image`. The same error is returned for a code range that is
-/// empty, reversed or past the end of the image, and for a handler address that is not below `SizeOfImage`. Returns
-/// `Refused` if the directory's size is not a multiple of 12, if the table's RVA is not a multiple of 4, if an unwind
-/// info's RVA is not a multiple of 4, if an unwind info has both a handler and a chained entry, if the unwind info that
+/// empty, reversed or past the end of the image, for a handler address that is not below `SizeOfImage`, and for a code
+/// whose slots run past the count that its unwind info declares. Returns `Refused` if the directory's size is not a
+/// multiple of 12, if the table's RVA is not a multiple of 4, if an unwind info's RVA is not a multiple of 4, if an
+/// unwind info's version is not 1 or 2, if a code has an opcode that the loader does not know or an operation info that
+/// its opcode does not allow, if an unwind info has both a handler and a chained entry, if the unwind info that
 /// a chained entry reaches chains again, or if the entries are not sorted by begin address or two of them overlap. The
 /// loader refuses disorder because a lookup over the table would miss entries.
 pub fn exception_table(pe: &PeFile, image: &[u8]) -> Result<Option<(u32, u32)>, LoadError> {
@@ -276,10 +291,11 @@ fn check_code_range(function: &RuntimeFunction, size: u64) -> Result<(), LoadErr
     Ok(())
 }
 
-/// Checks the unwind info at `rva` in an image of `size` bytes: its header, the codes that the header counts, and the
-/// handler address or chained entry that its flags announce. A handler address must be below `size`, but the
-/// handler's own exception data is not checked. Returns the chained entry if the flags set `UNW_FLAG_CHAININFO`, so
-/// that the caller can check it, and `None` otherwise. When `may_chain` is false, the chain flag is refused at once.
+/// Checks the unwind info at `rva` in an image of `size` bytes: its header and version, the codes that the header
+/// counts, and the handler address or chained entry that its flags announce. A handler address must be below `size`,
+/// but the handler's own exception data is not checked. Returns the chained entry if the flags set
+/// `UNW_FLAG_CHAININFO`, so that the caller can check it, and `None` otherwise. When `may_chain` is false, the chain
+/// flag is refused at once.
 fn check_unwind_info(
     image: &[u8],
     size: u64,
@@ -295,6 +311,11 @@ fn check_unwind_info(
     let header = bytes_at(image, u64::from(rva), UNWIND_INFO_HEADER_LEN).ok_or_else(outside)?;
     let [first, _, codes, _] = <[u8; 4]>::try_from(header).map_err(|_| outside())?;
     // The version is in the low three bits of the first byte, and the flags are in the high five.
+    if !matches!(first & 0x07, 1 | 2) {
+        return Err(LoadError::Refused(
+            "an unwind info has an unsupported version".to_string(),
+        ));
+    }
     let flags = first >> 3;
     let has_handler = flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER) != 0;
     let has_chain = flags & UNW_FLAG_CHAININFO != 0;
@@ -322,6 +343,13 @@ fn check_unwind_info(
     if tail > size {
         return Err(outside());
     }
+    // The codes start after the header and take `codes` slots, which the tail check has shown lie inside the image.
+    let code_start = u64::from(rva)
+        .checked_add(UNWIND_INFO_HEADER_LEN)
+        .ok_or_else(outside)?;
+    let code_len = u64::from(codes).checked_mul(2).ok_or_else(outside)?;
+    let unwind_codes = bytes_at(image, code_start, code_len).ok_or_else(outside)?;
+    check_unwind_codes(unwind_codes, codes)?;
     if has_chain {
         let bytes = bytes_at(image, tail, u64::from(RUNTIME_FUNCTION_LEN)).ok_or_else(outside)?;
         return Ok(Some(runtime_function(bytes).ok_or_else(outside)?));
@@ -333,6 +361,61 @@ fn check_unwind_info(
         }
     }
     Ok(None)
+}
+
+/// Walks the unwind codes that an unwind info's header counts. `codes` holds `count` slots, two bytes each. Each code
+/// takes the slots that its opcode gives it, and the walk must end when the count is used up exactly. A code whose
+/// slots run past the count is out of bounds.
+///
+/// # Errors
+///
+/// Returns `Refused` for an opcode or an operation info that `unwind_code_slots` does not accept. Returns
+/// `OutOfBounds("exception table")` if a code's slots run past the count.
+fn check_unwind_codes(codes: &[u8], count: u8) -> Result<(), LoadError> {
+    let outside = || LoadError::OutOfBounds("exception table");
+    let declared = usize::from(count);
+    let mut walked = 0;
+    let mut rest = codes;
+    while walked < declared {
+        // The first two bytes of what is left are the code: its offset in the prolog, then its opcode and info.
+        let [_, op] = *rest.first_chunk::<2>().ok_or_else(outside)?;
+        let slots = usize::from(unwind_code_slots(op)?);
+        let next = walked.checked_add(slots).ok_or_else(outside)?;
+        if next > declared {
+            return Err(outside());
+        }
+        walked = next;
+        // The operand slots follow the code, and the next code follows them.
+        let len = slots.checked_mul(2).ok_or_else(outside)?;
+        rest = rest.get(len..).ok_or_else(outside)?;
+    }
+    Ok(())
+}
+
+/// The number of two-byte slots that an unwind code takes: the code itself, and the operand slots after it. The low
+/// nibble of `op` is the opcode and the high nibble is the operation info.
+///
+/// # Errors
+///
+/// Returns `Refused` if the opcode is not one the loader knows, which is 6, 7 and 11 to 15. Returns `Refused` if the
+/// opcode is `UWOP_ALLOC_LARGE` and its operation info is neither 0, for a 16-bit size, nor 1, for a 32-bit size.
+fn unwind_code_slots(op: u8) -> Result<u8, LoadError> {
+    let info = op >> 4;
+    match op & 0x0F {
+        UWOP_PUSH_NONVOL | UWOP_ALLOC_SMALL | UWOP_SET_FPREG | UWOP_PUSH_MACHFRAME => Ok(1),
+        UWOP_SAVE_NONVOL | UWOP_SAVE_XMM128 => Ok(2),
+        UWOP_SAVE_NONVOL_FAR | UWOP_SAVE_XMM128_FAR => Ok(3),
+        UWOP_ALLOC_LARGE => match info {
+            0 => Ok(2),
+            1 => Ok(3),
+            _ => Err(LoadError::Refused(
+                "an unwind code has operation info that its opcode does not allow".to_string(),
+            )),
+        },
+        _ => Err(LoadError::Refused(
+            "an unwind code has an unknown opcode".to_string(),
+        )),
+    }
 }
 
 /// The `len` bytes from `start`, or `None` if they do not all lie inside `image`.

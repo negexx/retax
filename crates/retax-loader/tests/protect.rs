@@ -691,3 +691,178 @@ fn an_image_that_is_not_size_of_image_bytes_is_refused_first() {
         Err(LoadError::OutOfBounds("image"))
     );
 }
+
+/// An unwind info with `version` in the low three bits of its first byte and no flags. Its header counts `declared`
+/// slots, and `slots` follow the header as they are, two bytes for each slot.
+fn unwind_with(version: u8, declared: u8, slots: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![version, 0, declared, 0];
+    bytes.extend_from_slice(slots);
+    bytes
+}
+
+/// The refusal for an unwind code whose opcode the loader does not know.
+fn unknown_opcode() -> LoadError {
+    LoadError::Refused("an unwind code has an unknown opcode".to_string())
+}
+
+#[test]
+fn each_unwind_opcode_takes_its_slots_and_its_operands_must_fit_under_the_count() {
+    // Each case is one unwind code with its operand slots, and the number of slots that its opcode takes. A code's
+    // first byte is its offset in the prolog, and its second is the opcode in the low nibble with the operation info in
+    // the high nibble. The operands are not read.
+    let cases: [(&str, &[u8], u8); 10] = [
+        ("UWOP_PUSH_NONVOL", &[0x08, 0x00], 1),
+        ("UWOP_ALLOC_LARGE with info 0", &[0x08, 0x01, 0x10, 0x00], 2),
+        (
+            "UWOP_ALLOC_LARGE with info 1",
+            &[0x08, 0x11, 0x10, 0x00, 0x00, 0x00],
+            3,
+        ),
+        ("UWOP_ALLOC_SMALL", &[0x08, 0x32], 1),
+        ("UWOP_SET_FPREG", &[0x08, 0x03], 1),
+        ("UWOP_SAVE_NONVOL", &[0x08, 0x04, 0x10, 0x00], 2),
+        (
+            "UWOP_SAVE_NONVOL_FAR",
+            &[0x08, 0x05, 0x10, 0x00, 0x00, 0x00],
+            3,
+        ),
+        ("UWOP_SAVE_XMM128", &[0x08, 0x08, 0x10, 0x00], 2),
+        (
+            "UWOP_SAVE_XMM128_FAR",
+            &[0x08, 0x09, 0x10, 0x00, 0x00, 0x00],
+            3,
+        ),
+        ("UWOP_PUSH_MACHFRAME", &[0x08, 0x1A], 1),
+    ];
+    for (name, code, slots) in cases {
+        let (pe, image) = single(unwind_with(1, slots, code));
+        assert_eq!(
+            exception_table(&pe, &image),
+            Ok(Some((0x2100, 1))),
+            "{name} with its {slots} slots"
+        );
+        if slots > 1 {
+            let (pe, image) = single(unwind_with(1, slots - 1, code));
+            assert_eq!(
+                exception_table(&pe, &image),
+                Err(LoadError::OutOfBounds("exception table")),
+                "{name} with one slot too few"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_alloc_large_that_is_the_last_code_must_fit_under_the_count() {
+    // PUSH_NONVOL takes one slot and ALLOC_LARGE with info 0 takes two, so three slots are exact. Counting two leaves
+    // the operand of ALLOC_LARGE past the count.
+    let codes = [0x08, 0x00, 0x08, 0x01, 0x10, 0x00];
+    let (pe, image) = single(unwind_with(1, 3, &codes));
+    assert_eq!(
+        exception_table(&pe, &image),
+        Ok(Some((0x2100, 1))),
+        "three slots are exact"
+    );
+    let (pe, image) = single(unwind_with(1, 2, &codes));
+    assert_eq!(
+        exception_table(&pe, &image),
+        Err(LoadError::OutOfBounds("exception table")),
+        "two slots are one too few"
+    );
+}
+
+#[test]
+fn an_unwind_code_with_an_opcode_that_is_not_defined_is_refused() {
+    // Opcodes 6 and 7, which are UWOP_EPILOG and UWOP_SPARE_CODE, and 11 to 15 are refused, in both versions.
+    for version in [1, 2] {
+        for opcode in [6, 7, 11, 12, 13, 14, 15] {
+            let (pe, image) = single(unwind_with(version, 1, &[0x08, opcode]));
+            assert_eq!(
+                exception_table(&pe, &image),
+                Err(unknown_opcode()),
+                "opcode {opcode} in version {version}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_alloc_large_with_operation_info_other_than_0_or_1_is_refused() {
+    for info in [2u8, 15] {
+        let op = 0x01 | (info << 4);
+        let (pe, image) = single(unwind_with(1, 3, &[0x08, op, 0x10, 0x00, 0x00, 0x00]));
+        assert_eq!(
+            exception_table(&pe, &image),
+            Err(LoadError::Refused(
+                "an unwind code has operation info that its opcode does not allow".to_string()
+            )),
+            "operation info {info}"
+        );
+    }
+}
+
+#[test]
+fn an_unwind_info_must_be_version_1_or_2() {
+    for version in [0, 3, 4, 7] {
+        let (pe, image) = single(unwind_with(version, 1, &[0x08, 0x00]));
+        assert_eq!(
+            exception_table(&pe, &image),
+            Err(LoadError::Refused(
+                "an unwind info has an unsupported version".to_string()
+            )),
+            "version {version}"
+        );
+    }
+    for version in [1, 2] {
+        let (pe, image) = single(unwind_with(version, 1, &[0x08, 0x00]));
+        assert_eq!(
+            exception_table(&pe, &image),
+            Ok(Some((0x2100, 1))),
+            "version {version}"
+        );
+    }
+}
+
+#[test]
+fn the_unwind_info_that_a_chained_entry_reaches_has_its_codes_checked_too() {
+    // The chained entry's unwind info, at 0x2300, holds an ALLOC_LARGE that takes two slots.
+    let alloc_large = [0x08, 0x01, 0x10, 0x00];
+    let (pe, image) = chained_table(
+        (0x1000, 0x1100, 0x2300),
+        &[(0x2300, unwind_with(1, 1, &alloc_large))],
+    );
+    assert_eq!(
+        exception_table(&pe, &image),
+        Err(LoadError::OutOfBounds("exception table")),
+        "one slot is too few in the chained unwind info"
+    );
+    let (pe, image) = chained_table(
+        (0x1000, 0x1100, 0x2300),
+        &[(0x2300, unwind_with(1, 2, &alloc_large))],
+    );
+    assert_eq!(
+        exception_table(&pe, &image),
+        Ok(Some((0x2100, 1))),
+        "two slots are exact in the chained unwind info"
+    );
+    let (pe, image) = chained_table(
+        (0x1000, 0x1100, 0x2300),
+        &[(0x2300, unwind_with(1, 1, &[0x08, 0x06]))],
+    );
+    assert_eq!(
+        exception_table(&pe, &image),
+        Err(unknown_opcode()),
+        "an unknown opcode in the chained unwind info"
+    );
+    let (pe, image) = chained_table(
+        (0x1000, 0x1100, 0x2300),
+        &[(0x2300, unwind_with(0, 0, &[]))],
+    );
+    assert_eq!(
+        exception_table(&pe, &image),
+        Err(LoadError::Refused(
+            "an unwind info has an unsupported version".to_string()
+        )),
+        "an unsupported version in the chained unwind info"
+    );
+}
