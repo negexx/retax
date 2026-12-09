@@ -1,13 +1,20 @@
 //! Stand-ins for the functions that a program imports and nothing answers. `MissingName` is one such import, with the
 //! message that its stand-in prints when the program calls it, and `stub_bytes` gives the 16 bytes of the stand-in.
+//! `StubBlock` holds the stand-ins of one load in memory, and each of them jumps to `missing_called`.
+
+use std::sync::OnceLock;
+
+use windows_sys::Win32::System::Memory::PAGE_EXECUTE_READ;
+
+use crate::error::LoadError;
+use crate::image::Protection;
+use crate::memory::Reservation;
 
 /// The number of bytes of one stand-in.
-#[allow(dead_code, reason = "used from step 5")]
 pub(crate) const STUB_LEN: usize = 16;
 
 /// Where the `jmp` of a stand-in ends, counted from its start: the `mov` takes 5 bytes and the `jmp` takes 6. The
 /// displacement of the `jmp` counts from here.
-#[allow(dead_code, reason = "used from step 5")]
 const JUMP_END: usize = 11;
 
 /// An import that nothing answers, and that gets a stand-in: its library and symbol, and the module that imports it.
@@ -42,7 +49,6 @@ pub struct LoadOptions {
 /// The 16 bytes of the stand-in at `stub_offset` in its block, for the import `index`: `mov ecx, index`, which gives
 /// `missing_called` its first argument, then `jmp [rip + rel32]` to the 8-byte pointer at `pointer_offset`, then `int3`
 /// padding. The displacement counts from the end of the `jmp`. Gives `None` if the displacement does not fit in 32 bits.
-#[allow(dead_code, reason = "used from step 5")]
 pub(crate) fn stub_bytes(
     index: u32,
     stub_offset: usize,
@@ -59,9 +65,124 @@ pub(crate) fn stub_bytes(
     ])
 }
 
+/// The memory of the stand-ins of one load. The first 16 bytes start with the address of `missing_called`, which every
+/// stand-in jumps through, and the stand-in of import `index` follows at `16 * (index + 1)`. The memory is read-write
+/// until `protect`, and is released if the block is dropped before that.
+pub(crate) struct StubBlock {
+    memory: Reservation,
+    /// The bytes of the block.
+    size: u32,
+}
+
+impl StubBlock {
+    /// A block of `count` stand-ins, for the imports 0 to `count - 1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Refused` if the block is too large for its stand-ins to be written, and `Windows` if Windows refuses the
+    /// memory.
+    pub(crate) fn new(count: usize) -> Result<Self, LoadError> {
+        let too_large = || {
+            LoadError::Refused(
+                "the stand-ins for the missing functions do not fit in one block".to_string(),
+            )
+        };
+        let len = count
+            .checked_add(1)
+            .and_then(|cells| cells.checked_mul(STUB_LEN))
+            .ok_or_else(too_large)?;
+        let size = u32::try_from(len).map_err(|_| too_large())?;
+        let mut memory = Reservation::new(len)?;
+        let (cells, _) = memory.bytes_mut().as_chunks_mut::<STUB_LEN>();
+        let (head, stubs) = cells.split_first_mut().ok_or_else(too_large)?;
+        let target = missing_called as *const () as usize as u64;
+        *head.first_chunk_mut().ok_or_else(too_large)? = target.to_le_bytes();
+        for (index, cell) in (0u32..).zip(stubs) {
+            // The pointer is at offset 0 of the block.
+            *cell = stub_offset(index)
+                .and_then(|offset| stub_bytes(index, offset, 0))
+                .ok_or_else(too_large)?;
+        }
+        Ok(Self { memory, size })
+    }
+
+    /// The address of the stand-in of the import `index`, or `None` if the block has no such stand-in.
+    pub(crate) fn address(&self, index: u32) -> Option<u64> {
+        let size = usize::try_from(self.size).ok()?;
+        let offset = stub_offset(index).filter(|&offset| offset < size)?;
+        u64::try_from(self.memory.address().checked_add(offset)?).ok()
+    }
+
+    /// Makes the block executable and no longer writable, and keeps it for the rest of the process. A failure releases it.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Windows` if Windows refuses the protection or the flush of the instruction cache.
+    pub(crate) fn protect(self) -> Result<(), LoadError> {
+        let plan = [Protection {
+            rva: 0,
+            size: self.size,
+            flags: PAGE_EXECUTE_READ,
+        }];
+        self.memory.protect(&plan).map(|_base| ())
+    }
+}
+
+/// Where the stand-in of the import `index` starts in its block, after the 16 bytes that hold the pointer.
+fn stub_offset(index: u32) -> Option<usize> {
+    usize::try_from(index)
+        .ok()?
+        .checked_add(1)?
+        .checked_mul(STUB_LEN)
+}
+
+/// The imports that have stand-ins, in stub order, and the function that their messages go to.
+type Table = (Vec<MissingName>, fn(&str) -> !);
+
+/// The table of the loaded program. The load that succeeds sets it, and a process holds one loaded program.
+static MISSING: OnceLock<Table> = OnceLock::new();
+
+/// Keeps what the stand-ins of the loaded program report: the message of `names[i]` goes to `stop` when stand-in `i` is
+/// called.
+pub(crate) fn set_table(names: Vec<MissingName>, stop: fn(&str) -> !) {
+    MISSING.get_or_init(|| (names, stop));
+}
+
+/// What every stand-in jumps to, with its index in `ecx`, which is where the first argument goes. The stand-in changes
+/// neither the stack nor the return address, so this function is entered as if the program had called it.
+extern "system" fn missing_called(index: u32) -> ! {
+    if let Some((names, stop)) = MISSING.get()
+        && let Some(name) = usize::try_from(index).ok().and_then(|i| names.get(i))
+    {
+        stop(&name.message());
+    }
+    // Only the code of a loaded program reaches a stand-in, and its load set the table, with a name for each stand-in.
+    std::process::abort()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{MissingName, STUB_LEN, stub_bytes};
+    use std::sync::PoisonError;
+
+    use super::{MissingName, STUB_LEN, StubBlock, missing_called, stub_bytes};
+    use crate::memory::RESERVING;
+
+    #[test]
+    fn a_block_holds_the_pointer_and_then_a_stand_in_for_each_import_in_order() {
+        let _reserving = RESERVING.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut block = StubBlock::new(2).expect("Windows reserves the block");
+        let base = u64::try_from(block.memory.address()).expect("an address fits in 64 bits");
+        assert_eq!(block.address(0), Some(base.wrapping_add(16)));
+        assert_eq!(block.address(1), Some(base.wrapping_add(32)));
+        assert_eq!(block.address(2), None, "the block has two stand-ins");
+
+        let pointer = missing_called as *const () as usize as u64;
+        let bytes = block.memory.bytes_mut();
+        assert_eq!(bytes.len(), 48);
+        assert_eq!(bytes[..8], pointer.to_le_bytes());
+        assert_eq!(bytes[16..32], stub_bytes(0, 16, 0).expect("it fits"));
+        assert_eq!(bytes[32..48], stub_bytes(1, 32, 0).expect("it fits"));
+    }
 
     /// Whether the `jmp` of the stand-in at `stub_offset` reads the pointer at `pointer_offset`. The displacement of the
     /// jump counts from its end, which is 11 bytes into the stand-in, and the displacement is bytes 7 to 10 of the stand-in.

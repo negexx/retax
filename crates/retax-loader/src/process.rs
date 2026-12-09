@@ -27,6 +27,7 @@ use crate::imports::{
     PendingSlot, Slot, StandIn, Target, resolve_set, shares_a_slot, system_resolver, write_slots,
 };
 use crate::memory::Reservation;
+use crate::missing::{self, LoadOptions, StubBlock};
 use crate::modules::{FindLibrary, MAX_TOTAL_BYTES, Module, find_modules};
 use crate::threads::{
     DllEntry, HelperTls, ModuleRoutines, TlsRoutine, forward_modules, load_helper, mark_started,
@@ -185,6 +186,31 @@ pub fn load_with_libraries(
     find: &mut FindLibrary<'_>,
     helper_folder: &Path,
 ) -> Result<Loaded, LoadError> {
+    load_with_options(
+        program,
+        stand_ins,
+        find,
+        helper_folder,
+        LoadOptions::default(),
+    )
+}
+
+/// `load_with_libraries`, with `options`. With `stop_on_missing`, an import that nothing answers, of the program or of a
+/// DLL, from a library that is not beside the program, does not refuse the load: its slot gets a stand-in, which passes
+/// the message that `missing_stand_ins` gives for it to that function when the program calls it. An import that a DLL
+/// beside the program lacks is still refused.
+///
+/// # Errors
+///
+/// The same as `load_with_libraries`, except that with `stop_on_missing` the imports that get a stand-in are not
+/// `MissingImports`.
+pub fn load_with_options(
+    program: &[u8],
+    stand_ins: &[StandIn],
+    find: &mut FindLibrary<'_>,
+    helper_folder: &Path,
+    options: LoadOptions,
+) -> Result<Loaded, LoadError> {
     let claim = Claim::take()?;
     let pe = parse(program).map_err(LoadError::Parse)?;
     check_supported(&pe)?;
@@ -192,7 +218,9 @@ pub fn load_with_libraries(
     let mut problems = std::mem::take(&mut set.problems);
     let (checked, check_problems) = check_modules(&set.modules);
     problems.extend(check_problems);
-    let (pending, missing) = resolve_set(&set, stand_ins, None, &mut system_resolver());
+    let mut names = Vec::new();
+    let stubbed = options.stop_on_missing.is_some().then_some(&mut names);
+    let (pending, missing) = resolve_set(&set, stand_ins, stubbed, &mut system_resolver());
     problems.extend(missing);
     if images_over_total(set.modules.iter().map(|module| module.pe.size_of_image)) {
         problems.push(LoadError::Refused(
@@ -206,6 +234,11 @@ pub fn load_with_libraries(
             "the checks did not cover every module".to_string(),
         ));
     }
+
+    // The list of stand-ins is complete only when no problem was found, so their block is made from here on.
+    let stubs = (!names.is_empty())
+        .then(|| StubBlock::new(names.len()))
+        .transpose()?;
 
     // Every module is reserved before any is written, so each one's address is known when the import slots are made.
     let mut reservations = Vec::with_capacity(set.modules.len());
@@ -227,7 +260,7 @@ pub fn load_with_libraries(
         .zip(&mut reservations);
     for (((module, check), pending), reservation) in work {
         let base = reservation.address();
-        let outcome = make_slots(pending, &set.modules, &bases).and_then(|slots| {
+        let outcome = make_slots(pending, &set.modules, &bases, stubs.as_ref()).and_then(|slots| {
             write_image(
                 &module.pe,
                 &module.bytes,
@@ -243,14 +276,19 @@ pub fn load_with_libraries(
             Err(error) => problems.push(in_module(&module.name, error)),
         }
     }
-    // A refusal here drops `written` and `reservations`: the helper DLLs are unloaded and the memory is released.
+    // A refusal here drops `written`, `reservations` and `stubs`: the helper DLLs are unloaded and the memory is
+    // released.
     combine(problems)?;
 
-    let mapped = match protect_and_register(&set.modules, &checked, written, reservations) {
+    let mapped = match protect_and_register(&set.modules, &checked, written, reservations, stubs) {
         Ok(mapped) => mapped,
         Err((protected, error)) => return Err(refuse_late(claim, protected, error)),
     };
     claim.finish();
+    // A stand-in can be called once the program runs, so what it reports is kept.
+    if let Some(stop) = options.stop_on_missing {
+        missing::set_table(names, stop);
+    }
     // The modules can run from here on, so their helper DLLs stay loaded for the rest of the process.
     let mut modules = Vec::with_capacity(mapped.len());
     for ((module, check), (base, done)) in set.modules.iter().zip(&checked).zip(mapped) {
@@ -270,18 +308,20 @@ pub fn load_with_libraries(
     })
 }
 
-/// Protects every module, then registers every exception table. Gives each module's base with what its layout left.
+/// Protects every module, registers every exception table, then protects the stand-ins. Gives each module's base with what
+/// its layout left.
 ///
 /// # Errors
 ///
 /// Returns the refusal of Windows, with its module's name in front, and how many modules were protected when it came. A
 /// protected module stays in memory, because `protect` has kept it. The helper DLLs of the load are unloaded, because
-/// what was written drops.
+/// what was written drops, and the memory of the stand-ins is released.
 fn protect_and_register(
     modules: &[Module<'_>],
     checked: &[Checked],
     written: Vec<Written>,
     reservations: Vec<Reservation>,
+    stubs: Option<StubBlock>,
 ) -> Result<Vec<(usize, Written)>, (usize, LoadError)> {
     let mut mapped = Vec::with_capacity(modules.len());
     let protecting = modules.iter().zip(checked).zip(written).zip(reservations);
@@ -297,6 +337,10 @@ fn protect_and_register(
             register_exception_table(*base, rva, count)
                 .map_err(|error| (mapped.len(), in_module(&module.name, error)))?;
         }
+    }
+    // The stand-ins are protected last, so that a load that fails before this releases their memory.
+    if let Some(stubs) = stubs {
+        stubs.protect().map_err(|error| (mapped.len(), error))?;
     }
     Ok(mapped)
 }
@@ -377,12 +421,13 @@ fn images_over_total(sizes: impl IntoIterator<Item = u32>) -> bool {
 /// # Errors
 ///
 /// Returns `OutOfBounds("export")` for an export whose RVA is at or past the end of its module's image or whose address
-/// does not fit, and `Refused` for a target that names a module that the load does not have, which the code cannot make.
-/// It also refuses a missing function, since its stand-in is not built yet.
+/// does not fit, and `Refused` for a target that names a module that the load does not have, or a stand-in that `stubs`
+/// does not have, which the code cannot make.
 fn make_slots(
     pending: &[PendingSlot],
     modules: &[Module<'_>],
     bases: &[usize],
+    stubs: Option<&StubBlock>,
 ) -> Result<Vec<Slot>, LoadError> {
     pending
         .iter()
@@ -405,10 +450,12 @@ fn make_slots(
                         .and_then(|base| base.checked_add(u64::from(rva)))
                         .ok_or_else(outside)?
                 }
-                Target::Missing(_) => {
-                    return Err(LoadError::Refused(
-                        "the stand-in for a missing function is not built yet".to_string(),
-                    ));
+                Target::Missing(index) => {
+                    stubs
+                        .and_then(|stubs| stubs.address(index))
+                        .ok_or_else(|| {
+                            LoadError::Refused("a missing function has no stand-in".to_string())
+                        })?
                 }
             };
             Ok(Slot {
@@ -846,7 +893,7 @@ mod tests {
             },
         }];
         assert_eq!(
-            make_slots(&pending, &[], &[0x1000]),
+            make_slots(&pending, &[], &[0x1000], None),
             Err(LoadError::Refused(
                 "an import resolved to a module that is not there".to_string()
             ))
@@ -893,7 +940,7 @@ mod tests {
         };
         // The base is the one of the module that exports, not of the first or of the importer.
         assert_eq!(
-            make_slots(&slot(1, 0x1FFF), &modules, &bases),
+            make_slots(&slot(1, 0x1FFF), &modules, &bases, None),
             Ok(vec![Slot {
                 rva: 0x2000,
                 address: 0x2_0000_1FFF
@@ -901,14 +948,14 @@ mod tests {
         );
         // The same RVA is inside the first module's image and outside the second's.
         assert_eq!(
-            make_slots(&slot(0, 0x2000), &modules, &bases),
+            make_slots(&slot(0, 0x2000), &modules, &bases, None),
             Ok(vec![Slot {
                 rva: 0x2000,
                 address: 0x1_0000_2000
             }])
         );
         assert_eq!(
-            make_slots(&slot(1, 0x2000), &modules, &bases),
+            make_slots(&slot(1, 0x2000), &modules, &bases, None),
             Err(LoadError::OutOfBounds("export"))
         );
     }
@@ -920,7 +967,7 @@ mod tests {
             target: Target::Address(0x1234),
         }];
         assert_eq!(
-            make_slots(&pending, &[], &[]),
+            make_slots(&pending, &[], &[], None),
             Ok(vec![Slot {
                 rva: 0x2000,
                 address: 0x1234
@@ -929,17 +976,30 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_function_is_refused_until_its_stand_in_is_built() {
-        let pending = [PendingSlot {
-            rva: 0x2000,
-            target: Target::Missing(0),
-        }];
+    fn a_missing_function_gets_the_address_of_its_own_stand_in() {
+        let _reserving = crate::memory::RESERVING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stubs = StubBlock::new(2).expect("Windows reserves the block");
+        let pending = |index| {
+            [PendingSlot {
+                rva: 0x2000,
+                target: Target::Missing(index),
+            }]
+        };
         assert_eq!(
-            make_slots(&pending, &[], &[]),
-            Err(LoadError::Refused(
-                "the stand-in for a missing function is not built yet".to_string()
-            ))
+            make_slots(&pending(1), &[], &[], Some(&stubs)),
+            Ok(vec![Slot {
+                rva: 0x2000,
+                address: stubs.address(1).expect("the block has a second stand-in")
+            }])
         );
+        // A target with no stand-in is refused, and no slot is left out.
+        let refused = Err(LoadError::Refused(
+            "a missing function has no stand-in".to_string(),
+        ));
+        assert_eq!(make_slots(&pending(2), &[], &[], Some(&stubs)), refused);
+        assert_eq!(make_slots(&pending(0), &[], &[], None), refused);
     }
 
     #[test]
