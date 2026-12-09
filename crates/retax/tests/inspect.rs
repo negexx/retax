@@ -456,7 +456,7 @@ fn inspect_reports_the_test_program_and_the_invalid_file() {
     assert!(exceptions >= 1, "exception_entry_count is {exceptions}");
     assert_eq!(program["delay_imports"], serde_json::json!([]));
     assert_eq!(program["export_count"], 0);
-    assert_eq!(program["tls_callback_count"], 0);
+    assert_eq!(program["tls_callback_count"], 1);
     assert!(
         program["sections"]
             .as_array()

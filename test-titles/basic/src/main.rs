@@ -1,10 +1,12 @@
 #![no_std]
 #![no_main]
 
+use core::arch::asm;
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
 use core::panic::PanicInfo;
-use core::ptr::{null, null_mut, read_volatile, with_exposed_provenance};
+use core::ptr::{null, null_mut, read_volatile, with_exposed_provenance, write_volatile};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 // Public documentation for the names below. The first page is cited because it names
 // the DLL, xgameruntime.dll, not because this program imports XGameRuntimeInitializeWithOptions.
@@ -27,9 +29,6 @@ unsafe extern "system" {
 }
 
 // Windows functions from kernel32.dll. Each signature is the one in Microsoft's documentation of the function.
-// The thread functions are declared here for the second thread that the next part adds. This expectation fails
-// once they are used, and it is removed then.
-#[expect(dead_code, reason = "the thread functions are called by the next part")]
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
     fn GetModuleHandleW(module_name: *const u16) -> *mut c_void;
@@ -82,6 +81,85 @@ unsafe impl Sync for Pointer {}
 static TARGET: u32 = 0x5EED_5EED;
 static POINTER: Pointer = Pointer(&raw const TARGET);
 
+// The per-thread data. The linker places `.tls` first, the `.tls$M` sections next and `.tls$ZZZ` last. So the data runs
+// from `TLS_START` up to `TLS_END`, and `TLS_END` itself is not part of it.
+#[unsafe(link_section = ".tls")]
+#[used]
+static mut TLS_START: u8 = 0;
+#[unsafe(link_section = ".tls$M")]
+#[used]
+static mut TLS_VALUE: u64 = 0x0123_4567_89AB_CDEF;
+#[unsafe(link_section = ".tls$M")]
+#[used]
+static mut TLS_ZERO: u64 = 0;
+#[unsafe(link_section = ".tls$M")]
+#[used]
+static mut TLS_POINTER: Pointer = Pointer(&raw const TARGET);
+#[unsafe(link_section = ".tls$M")]
+#[used]
+static mut TLS_ATTACHED: u32 = 0;
+#[unsafe(link_section = ".tls$ZZZ")]
+#[used]
+static mut TLS_END: u8 = 0;
+// The slot that Windows gives the helper DLL. The loader writes it here before the program runs.
+#[used]
+static mut TLS_INDEX: u32 = 0;
+
+/// A TLS callback. Windows, and the loader for the program, call it with a module, a reason and a reserved pointer.
+type TlsCallback = unsafe extern "system" fn(*mut c_void, u32, *mut c_void);
+
+/// The reasons that Windows and the loader pass to a TLS callback.
+const DLL_PROCESS_ATTACH: u32 = 1;
+const DLL_THREAD_ATTACH: u32 = 2;
+const DLL_THREAD_DETACH: u32 = 3;
+
+/// The TLS directory, `IMAGE_TLS_DIRECTORY64`. The loader reads it from the image, and the program never does.
+#[repr(C)]
+struct TlsDirectory {
+    start: *const u8,
+    end: *const u8,
+    index: *const u32,
+    callbacks: *const TlsCallback,
+    zero_fill: u32,
+    characteristics: u32,
+}
+// SAFETY: nothing writes the directory once the image is built, so sharing it between threads is sound.
+unsafe impl Sync for TlsDirectory {} // read only by the loader
+
+// The linker gathers the `.CRT$XL*` sections in order. This array is one callback, then the zero that ends it.
+#[unsafe(link_section = ".CRT$XLB")]
+#[used]
+static TLS_CALLBACK: TlsCallback = on_thread_event;
+#[unsafe(link_section = ".CRT$XLZ")]
+#[used]
+static TLS_CALLBACKS_END: usize = 0;
+
+// The linker reads the TLS directory from `_tls_used`, so the name is fixed.
+#[allow(
+    non_upper_case_globals,
+    reason = "the linker sets the TLS directory from this exact name"
+)]
+#[unsafe(no_mangle)]
+#[used]
+static _tls_used: TlsDirectory = TlsDirectory {
+    start: &raw const TLS_START,
+    end: &raw const TLS_END,
+    index: &raw const TLS_INDEX,
+    callbacks: &raw const TLS_CALLBACK,
+    zero_fill: 0,
+    characteristics: 0,
+};
+
+// Set by the thread-event routine, and read by the checks in `start`.
+/// The module that the loader passes for the process start. Check 8 compares it with this image.
+static PROCESS_ATTACH_MODULE: AtomicUsize = AtomicUsize::new(0);
+/// The id of the second thread. It is stored before the thread runs, so the thread's own detach can be recognised.
+static SECOND_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+/// Set when Windows calls the thread-stop routine for the second thread.
+static SECOND_DETACHED: AtomicBool = AtomicBool::new(false);
+/// The address of the second thread's copy of `TLS_VALUE`.
+static SECOND_BLOCK: AtomicUsize = AtomicUsize::new(0);
+
 // The code `start` returns when every check passes.
 const PASS: u32 = 0x600D;
 
@@ -120,11 +198,151 @@ pub extern "system" fn start() -> u32 {
     if base as u64 == preferred_base(base) {
         return 7;
     }
-    // Check 14: the stack walk from here gets back into retax.
+    // Check 8: the loader called the thread-event routine for the process start, with this image's base.
+    if PROCESS_ATTACH_MODULE.load(Ordering::SeqCst) != own_base() {
+        return 8;
+    }
+    // Check 9: the main thread has its own copies of the data, at their initial values, and it was never attached. Its
+    // TLS_VALUE is then changed, so that check 11 can see whether the second thread shares it.
+    let main_value = tls(&raw const TLS_VALUE);
+    // SAFETY: the copies belong to this thread, which Windows set up when the helper DLL was loaded. Each read is of an
+    // aligned field inside those copies, and the write is to this thread's TLS_VALUE.
+    unsafe {
+        if read_volatile(main_value) != 0x0123_4567_89AB_CDEF
+            || read_volatile(tls(&raw const TLS_ZERO)) != 0
+            || read_volatile(tls(&raw const TLS_POINTER)).0 != &raw const TARGET
+            || read_volatile(tls(&raw const TLS_ATTACHED)) != 0
+        {
+            return 9;
+        }
+        write_volatile(main_value, 0xAAAA_AAAA_AAAA_AAAA);
+    }
+    // Check 10: the second thread is created suspended, so its id is stored before it runs. It must run and finish, and
+    // its exit code must be read.
+    let mut thread_id = MaybeUninit::<u32>::uninit();
+    // SAFETY: `second_thread` has the signature that CreateThread takes. The id is written only when the call returns a
+    // handle, and it is read only after a non-null handle.
+    let thread = unsafe {
+        CreateThread(
+            null(),
+            0,
+            second_thread,
+            null_mut(),
+            4, // CREATE_SUSPENDED
+            thread_id.as_mut_ptr(),
+        )
+    };
+    if thread.is_null() {
+        return 10;
+    }
+    // SAFETY: CreateThread returned a handle, so it wrote the id.
+    SECOND_THREAD_ID.store(unsafe { thread_id.assume_init() }, Ordering::SeqCst);
+    // SAFETY: `thread` is the open handle that CreateThread returned.
+    if unsafe { ResumeThread(thread) } == u32::MAX {
+        return 10;
+    }
+    // SAFETY: as above. 0xFFFF_FFFF waits without a time limit.
+    if unsafe { WaitForSingleObject(thread, 0xFFFF_FFFF) } != 0 {
+        return 10;
+    }
+    let mut exit_code = MaybeUninit::<u32>::uninit();
+    // SAFETY: as above. The code is written only when the call succeeds, and it is read only after that.
+    if unsafe { GetExitCodeThread(thread, exit_code.as_mut_ptr()) } == 0 {
+        return 10;
+    }
+    // SAFETY: GetExitCodeThread succeeded, so it wrote the code.
+    let exit_code = unsafe { exit_code.assume_init() };
+    // SAFETY: `thread` is still open, and this is its last use.
+    unsafe { CloseHandle(thread) };
+    // Checks 11 and 12: the second thread returns the number of its own failing check, and that number is returned here.
+    if exit_code != 0 {
+        return exit_code;
+    }
+    // Check 11, for the main thread: its copy still holds the value it wrote, and the second thread had another copy.
+    // SAFETY: this reads the main thread's copy, as check 9 did.
+    if unsafe { read_volatile(main_value) } != 0xAAAA_AAAA_AAAA_AAAA
+        || SECOND_BLOCK.load(Ordering::SeqCst) == main_value as usize
+    {
+        return 11;
+    }
+    // Check 13: Windows called the thread-stop routine for the second thread before that thread ended.
+    if !SECOND_DETACHED.load(Ordering::SeqCst) {
+        return 13;
+    }
+    // Check 14: the stack walk from here gets back into retax. The result is used after the call, so `start` keeps a
+    // frame of its own after `walk_outer`.
     if !walk_outer() {
         return 14;
     }
     PASS
+}
+
+/// The address, in this thread's copy of the per-thread data, of the item at `template` in the image. The item must lie in
+/// the program's per-thread data, and this thread must have a copy of that data.
+fn tls<T>(template: *const T) -> *mut T {
+    // The slot is read volatile, so the compiler cannot use a value that it saw when it built the program.
+    // SAFETY: TLS_INDEX is a static of this program, and the read is of its four bytes.
+    let index = unsafe { read_volatile(&raw const TLS_INDEX) } as usize;
+    let array: *const *mut u8;
+    // SAFETY: the mov reads this thread's TLS array pointer from the TEB, at gs:[0x58]. It writes no memory and leaves
+    // the flags alone.
+    unsafe {
+        asm!(
+            "mov {}, gs:[0x58]",
+            out(reg) array,
+            options(nostack, readonly, preserves_flags),
+        );
+    }
+    // SAFETY: the loader wrote the helper DLL's slot into TLS_INDEX, and Windows gave this thread a block for that slot,
+    // so the array has an entry for it.
+    let block = unsafe { *array.add(index) };
+    block
+        .wrapping_add((template as usize).wrapping_sub(&raw const TLS_START as usize))
+        .cast()
+}
+
+/// The routine that the loader forwards thread events to. Each of the three reasons does one thing, and any other reason
+/// does nothing.
+unsafe extern "system" fn on_thread_event(
+    module: *mut c_void,
+    reason: u32,
+    _reserved: *mut c_void,
+) {
+    match reason {
+        DLL_PROCESS_ATTACH => PROCESS_ATTACH_MODULE.store(module as usize, Ordering::SeqCst),
+        DLL_THREAD_ATTACH => {
+            // SAFETY: the loader forwards this only for a thread that Windows gave a block for the slot, and `tls`
+            // points into that block.
+            unsafe { write_volatile(tls(&raw const TLS_ATTACHED), 1) };
+        }
+        DLL_THREAD_DETACH => {
+            // SAFETY: GetCurrentThreadId takes no arguments and reads only the calling thread's id.
+            if unsafe { GetCurrentThreadId() } == SECOND_THREAD_ID.load(Ordering::SeqCst) {
+                SECOND_DETACHED.store(true, Ordering::SeqCst);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The thread that check 10 starts. It has its own copy of the per-thread data, which Windows set up before its code ran.
+unsafe extern "system" fn second_thread(_parameter: *mut c_void) -> u32 {
+    let value = tls(&raw const TLS_VALUE);
+    // SAFETY: the copies belong to this thread. Each read is of an aligned field inside them.
+    if unsafe { read_volatile(value) } != 0x0123_4567_89AB_CDEF
+        || unsafe { read_volatile(tls(&raw const TLS_ZERO)) } != 0
+        || unsafe { read_volatile(tls(&raw const TLS_POINTER)) }.0 != &raw const TARGET
+    {
+        return 11;
+    }
+    // SAFETY: as above. The thread-start call that retax forwarded set this flag before the code ran.
+    if unsafe { read_volatile(tls(&raw const TLS_ATTACHED)) } != 1 {
+        return 12;
+    }
+    SECOND_BLOCK.store(value as usize, Ordering::SeqCst);
+    // SAFETY: `value` is this thread's copy of TLS_VALUE, so no other thread reads or writes it.
+    unsafe { write_volatile(value, 0xBBBB_BBBB_BBBB_BBBB) };
+    0
 }
 
 /// The x64 `CONTEXT` record that `RtlCaptureContext` fills in and `RtlVirtualUnwind` updates. It is 1232 bytes, aligned
