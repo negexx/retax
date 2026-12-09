@@ -26,7 +26,8 @@ fn image_with_relocations(count: u32) -> TestImage {
     image.put_u32(RELOC_BLOCK, 0x1000);
     image.put_u32(RELOC_BLOCK + 4, size);
     let entries = (RELOC_BLOCK + 8) as usize..(RELOC_BLOCK + size) as usize;
-    for pair in image.bytes[entries].chunks_exact_mut(2) {
+    let (pairs, _) = image.bytes[entries].as_chunks_mut::<2>();
+    for pair in pairs {
         pair.copy_from_slice(&0xA000u16.to_le_bytes());
     }
     image.set_dir(5, RELOC_BLOCK, size);
