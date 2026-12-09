@@ -15,7 +15,7 @@ use common::pe;
 use common::program::put;
 use retax_loader::{
     LoadError, MAX_IMAGE_SIZE, TlsPlan, check_library, check_supported, entry_rva, exception_table,
-    helper_dll, layout, library_entry_rva, relocate, tls_plan,
+    helper_dll, layout, library_entry_rva, protection_plan, relocate, tls_plan,
 };
 use retax_pe::{
     DataDirectory, Export, Exports, ImportEntry, ImportLibrary, PeError, PeFile, Relocation,
@@ -995,7 +995,8 @@ fn plan_of(bytes: &[u8]) -> Result<Option<TlsPlan>, LoadError> {
 /// What `exception_table` says about the DLL in `bytes`, laid out at a base that is not the preferred one.
 fn table_of(bytes: &[u8]) -> Result<Option<(u32, u32)>, LoadError> {
     let (pe, image) = laid_out(bytes, 0x2_0000_0000);
-    exception_table(&pe, &image)
+    let plan = protection_plan(&pe).expect("the DLL has a protection plan");
+    exception_table(&pe, &image, &plan)
 }
 
 #[test]
@@ -1027,8 +1028,9 @@ fn the_loader_plans_the_per_thread_data_and_finds_the_exception_table_of_a_reloc
         assert_eq!(stored, base + u64::from(*callback));
     }
 
+    let protections = protection_plan(&pe).expect("the DLL has a protection plan");
     assert_eq!(
-        exception_table(&pe, &image),
+        exception_table(&pe, &image, &protections),
         Ok(Some((pe.data_directories[3].rva, 1)))
     );
 }

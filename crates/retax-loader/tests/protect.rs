@@ -12,7 +12,7 @@
 mod common;
 
 use common::{file, pe};
-use retax_loader::{LoadError, Protection, exception_table, layout, protection_plan};
+use retax_loader::{LoadError, Protection, layout, protection_plan};
 use retax_pe::{DataDirectory, PeFile, RuntimeFunction, Section};
 use windows_sys::Win32::System::Memory::{
     PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_NOACCESS, PAGE_READONLY,
@@ -38,6 +38,23 @@ fn fixture_plan() -> Vec<Protection> {
         protection(0x1000, 0x1000, PAGE_EXECUTE_READ),
         protection(0x2000, 0x1000, PAGE_READWRITE),
     ]
+}
+
+/// `retax_loader::exception_table` with `fixture_plan()`, for the tests whose unwind infos are all in readable memory.
+fn exception_table(pe: &PeFile, image: &[u8]) -> Result<Option<(u32, u32)>, LoadError> {
+    retax_loader::exception_table(pe, image, &fixture_plan())
+}
+
+/// `fixture_plan()` with `.text` protected by `flags` instead.
+fn text_plan(flags: u32) -> Vec<Protection> {
+    let mut plan = fixture_plan();
+    plan[1].flags = flags;
+    plan
+}
+
+/// The refusal for an unwind info that Windows could not read.
+fn unreadable() -> LoadError {
+    LoadError::Refused("an unwind info is in memory that cannot be read".to_string())
 }
 
 /// `pe()` with its exception directory at `rva`, `size` bytes long. Its list of parsed entries stays empty, so
@@ -936,4 +953,122 @@ fn the_unwind_info_that_a_chained_entry_reaches_has_its_codes_checked_too() {
         )),
         "an unsupported version in the chained unwind info"
     );
+}
+
+#[test]
+fn an_unwind_header_in_memory_that_cannot_be_read_is_refused() {
+    // The unwind info at 0x1100 is in the page of `.text`. It has no codes, handler or chained entry.
+    let pe = with_directory(0x2100, 12);
+    let parts = [
+        (0x2100, table_bytes(&[(0x1000, 0x1100, 0x1100)])),
+        (0x1100, unwind_header(0, 0)),
+    ];
+    let image = image_of_size(0x3000, &parts);
+    let mut uncovered = fixture_plan();
+    uncovered.remove(1);
+    for (name, plan) in [
+        ("execute-only", text_plan(PAGE_EXECUTE)),
+        ("no-access", text_plan(PAGE_NOACCESS)),
+        ("uncovered", uncovered),
+    ] {
+        assert_eq!(
+            retax_loader::exception_table(&pe, &image, &plan),
+            Err(unreadable()),
+            "{name} memory"
+        );
+    }
+    assert_eq!(
+        exception_table(&pe, &image),
+        Ok(Some((0x2100, 1))),
+        "readable memory"
+    );
+}
+
+#[test]
+fn unwind_codes_that_run_into_memory_that_cannot_be_read_are_refused() {
+    // The headers' page is readable and `.text` after it is execute-only. Each code is two zero bytes, which is
+    // PUSH_NONVOL in one slot. In the first case all the codes are in `.text`, and in the second they start in the
+    // headers' page and end in `.text`.
+    let pe = with_directory(0x2100, 12);
+    for (unwind, codes) in [(0x0FFC, 2), (0x0FF8, 4)] {
+        let parts = [
+            (0x2100, table_bytes(&[(0x1000, 0x1100, unwind)])),
+            (unwind, unwind_header(0, codes)),
+        ];
+        let image = image_of_size(0x3000, &parts);
+        assert_eq!(
+            retax_loader::exception_table(&pe, &image, &text_plan(PAGE_EXECUTE)),
+            Err(unreadable()),
+            "{codes} codes after {unwind:#x}"
+        );
+        assert_eq!(
+            exception_table(&pe, &image),
+            Ok(Some((0x2100, 1))),
+            "{codes} codes after {unwind:#x}, in readable memory"
+        );
+    }
+}
+
+#[test]
+fn a_handler_address_in_memory_that_cannot_be_read_is_refused() {
+    // The header ends at 0x1000 and has a handler flag and no codes, so its handler address is in `.text`. The address
+    // is zero, which is inside the image.
+    let pe = with_directory(0x2100, 12);
+    let parts = [
+        (0x2100, table_bytes(&[(0x1000, 0x1100, 0x0FFC)])),
+        (0x0FFC, unwind_header(0x1, 0)),
+    ];
+    let image = image_of_size(0x3000, &parts);
+    assert_eq!(
+        retax_loader::exception_table(&pe, &image, &text_plan(PAGE_EXECUTE)),
+        Err(unreadable())
+    );
+    assert_eq!(exception_table(&pe, &image), Ok(Some((0x2100, 1))));
+}
+
+#[test]
+fn a_chained_record_in_memory_that_cannot_be_read_is_refused() {
+    // The entry's own unwind info, at 0x2200, is readable. The one that it chains to, at 0x1100, is not.
+    let (pe, image) = chained_table((0x1000, 0x1100, 0x1100), &[(0x1100, unwind_header(0, 0))]);
+    assert_eq!(
+        retax_loader::exception_table(&pe, &image, &text_plan(PAGE_EXECUTE)),
+        Err(unreadable())
+    );
+    assert_eq!(exception_table(&pe, &image), Ok(Some((0x2100, 1))));
+}
+
+#[test]
+fn a_chained_entry_in_memory_that_cannot_be_read_is_refused() {
+    // The header ends at 0x1000 and has the chain flag and no codes, so its chained entry is in `.text`.
+    let pe = with_directory(0x2100, 12);
+    let parts = [
+        (0x2100, table_bytes(&[(0x1000, 0x1100, 0x0FFC)])),
+        (0x0FFC, chain_info((0x1000, 0x1100, 0x2300))),
+        (0x2300, unwind_header(0, 0)),
+    ];
+    let image = image_of_size(0x3000, &parts);
+    assert_eq!(
+        retax_loader::exception_table(&pe, &image, &text_plan(PAGE_EXECUTE)),
+        Err(unreadable())
+    );
+    assert_eq!(exception_table(&pe, &image), Ok(Some((0x2100, 1))));
+}
+
+#[test]
+fn an_unwind_info_across_two_readable_ranges_is_accepted() {
+    // `.text` ends at 0x2000, where `.data` starts. In the first case the header is in `.text` and the codes are in
+    // `.data`. In the second, the codes themselves are in both.
+    let pe = with_directory(0x2100, 12);
+    for (unwind, codes) in [(0x1FFC, 2), (0x1FF8, 4)] {
+        let parts = [
+            (0x2100, table_bytes(&[(0x1000, 0x1100, unwind)])),
+            (unwind, unwind_header(0, codes)),
+        ];
+        let image = image_of_size(0x3000, &parts);
+        assert_eq!(
+            exception_table(&pe, &image),
+            Ok(Some((0x2100, 1))),
+            "{codes} codes after {unwind:#x}"
+        );
+    }
 }

@@ -175,9 +175,10 @@ pub fn load(
 /// support, both before `find` is called. Then returns the problems above, as one error if there is one and as `Several` if
 /// there are more. A DLL's problems are `InModule` with its import name. A problem is `Refused` for a DLL or a module the
 /// loader does not support, for an entry point or thread routine that is not in executable memory, and for an exception
-/// table in memory that cannot be read, `OutOfBounds` for a table or address outside a module's memory, `MissingImports`
-/// listing each unresolved import, and `Windows` or `Helper` when Windows refuses a memory, module or table call. A load
-/// that fails gives the process back, unless Windows refused a protection after the first module's or a table.
+/// table or an unwind info in memory that cannot be read, `OutOfBounds` for a table or address outside a module's memory,
+/// `MissingImports` listing each unresolved import, and `Windows` or `Helper` when Windows refuses a memory, module or
+/// table call. A load that fails gives the process back, unless Windows refused a protection after the first module's or a
+/// table.
 pub fn load_with_libraries(
     program: &[u8],
     stand_ins: &[StandIn],
@@ -677,7 +678,7 @@ fn write_image(
         helper = Some(loaded);
         routines = tls.callback_rvas;
     }
-    let exceptions = exception_table(pe, image)?;
+    let exceptions = exception_table(pe, image, plan)?;
     Ok(Written {
         exceptions,
         routines,

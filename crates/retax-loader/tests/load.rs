@@ -160,6 +160,30 @@ fn an_exception_table_in_read_only_memory_passes_the_check() {
 }
 
 #[test]
+fn an_unwind_info_in_execute_only_memory_is_refused() {
+    let _serial = serial();
+    // `.text` is executable and not readable, which gives PAGE_EXECUTE. The table at RVA 0x2094 is in read-only memory, so
+    // it passes its own check, and its one entry's unwind info is at RVA 0x1018, in `.text`.
+    let mut bytes = program();
+    put(&mut bytes, 0x16C, &0x2000_0020u32.to_le_bytes());
+    put_directory(&mut bytes, 3, 0x2094, 12);
+    put(&mut bytes, 0x494, &runtime_function(0x1000, 0x1010, 0x1018));
+    for attempt in ["first", "second"] {
+        assert_eq!(
+            load_bytes(&bytes, &[answer_stand_in()])
+                .expect_err("an unwind info in execute-only memory is refused"),
+            refused("an unwind info is in memory that cannot be read"),
+            "the {attempt} load"
+        );
+    }
+    assert_eq!(
+        STAND_IN_CALLS.load(Ordering::SeqCst),
+        0,
+        "nothing ran, so no stand-in was called"
+    );
+}
+
+#[test]
 fn an_entry_point_outside_executable_memory_is_refused() {
     let _serial = serial();
     // RVA 0x2000 is in `.rdata`, which is read-only, so the entry point is not code.
@@ -522,6 +546,28 @@ fn a_dll_exception_table_outside_its_image_is_refused_with_its_name() {
     assert_dll_refused(
         dll,
         &in_module("a.dll", LoadError::OutOfBounds("exception table")),
+    );
+}
+
+#[test]
+fn a_dll_unwind_info_in_memory_that_cannot_be_read_is_refused_with_its_name() {
+    let _serial = serial();
+    // The image is a page larger than its sections need, and the unwind info is in that page. No section covers the page,
+    // so nothing gives it a protection that allows a read.
+    let dll = patched_full(|bytes, offsets, _base, size| {
+        put(bytes, offsets.size_of_image, &(size + 0x1000).to_le_bytes());
+        let at = offsets
+            .exception
+            .expect("the DLL has an exception table")
+            .unwind_info;
+        put(bytes, at, &size.to_le_bytes());
+    });
+    assert_dll_refused(
+        dll,
+        &in_module(
+            "a.dll",
+            refused("an unwind info is in memory that cannot be read"),
+        ),
     );
 }
 
