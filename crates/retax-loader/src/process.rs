@@ -20,7 +20,7 @@ use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 use crate::checks::{check_supported, entry_rva};
 use crate::error::LoadError;
 use crate::image::{Protection, exception_table, layout, protection_plan, relocate};
-use crate::imports::{StandIn, resolve_imports, system_resolver, write_slots};
+use crate::imports::{StandIn, resolve_imports, shares_a_slot, system_resolver, write_slots};
 use crate::memory::Reservation;
 use crate::threads::{TlsRoutine, forward_thread_events, load_helper, run_stop_routines};
 use crate::tls::tls_plan;
@@ -198,6 +198,13 @@ fn write_image(
     write_slots(image, &slots)?;
     let mut routines = Vec::new();
     if let Some(tls) = tls_plan(pe, image)? {
+        // The index is written after the helper DLL is loaded. An index over an import slot would overwrite part of
+        // the slot's address, so it is refused here, before a helper DLL is written.
+        if shares_a_slot(&slots, tls.index_rva, size_of::<u32>()) {
+            return Err(LoadError::Refused(
+                "the per-thread index overlaps an import slot".to_string(),
+            ));
+        }
         for &rva in &tls.callback_rvas {
             check_executable(plan, rva, "the thread routine")?;
         }

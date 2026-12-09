@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::ffi::{CString, c_void};
 use std::mem::size_of;
+use std::ops::Range;
 use std::ptr::{
     null_mut, with_exposed_provenance, with_exposed_provenance_mut, without_provenance,
 };
@@ -96,17 +97,58 @@ pub fn resolve_imports(
     }
 }
 
-/// Writes each slot's address as a little-endian u64 at its RVA in `image`.
+/// Writes each slot's address as a little-endian u64 at its RVA in `image`. Slots that share a byte are refused
+/// before any is written, so one import's address cannot overwrite another's.
 ///
 /// # Errors
 ///
-/// Returns `OutOfBounds("import slot")` if a slot's 8 bytes do not all lie inside `image`. The slots before
-/// the failing one stay written.
+/// Returns `Refused` if two slots share a byte, which is when they are equal or their 8 bytes overlap. Returns
+/// `OutOfBounds("import slot")` if a slot's 8 bytes do not all lie inside `image`. The slots before the failing
+/// one stay written.
 pub fn write_slots(image: &mut [u8], slots: &[Slot]) -> Result<(), LoadError> {
+    check_disjoint(slots)?;
     for slot in slots {
         let target = slot_bytes(image, slot.rva).ok_or(LoadError::OutOfBounds("import slot"))?;
         // `slot_bytes` returns exactly SLOT_LEN bytes, so `copy_from_slice` cannot panic.
         target.copy_from_slice(&slot.address.to_le_bytes());
+    }
+    Ok(())
+}
+
+/// Whether the `len` bytes at `rva` share a byte with one of `slots`. A range that does not fit in a `usize` is taken
+/// to share one, so the caller refuses it.
+pub(crate) fn shares_a_slot(slots: &[Slot], rva: u32, len: usize) -> bool {
+    span(rva, len).is_none_or(|bytes| {
+        slots.iter().any(|slot| {
+            span(slot.rva, SLOT_LEN).is_none_or(|slot_bytes| {
+                bytes.start < slot_bytes.end && slot_bytes.start < bytes.end
+            })
+        })
+    })
+}
+
+/// Refuses two slots that share a byte. Once the slots are sorted by their RVAs, any two that share a byte are
+/// neighbours, so each slot is compared only with the one before it. Slots that touch, such as RVAs 0x2000 and
+/// 0x2008, share no byte.
+///
+/// # Errors
+///
+/// Returns `Refused` with "two imports share an import slot" if two slots share a byte. Returns `OutOfBounds` if a
+/// slot's range does not fit in a `usize`.
+fn check_disjoint(slots: &[Slot]) -> Result<(), LoadError> {
+    let mut spans = slots
+        .iter()
+        .map(|slot| span(slot.rva, SLOT_LEN))
+        .collect::<Option<Vec<Range<usize>>>>()
+        .ok_or(LoadError::OutOfBounds("import slot"))?;
+    spans.sort_unstable_by_key(|bytes| bytes.start);
+    let shared = spans
+        .windows(2)
+        .any(|pair| matches!(pair, [first, second] if second.start < first.end));
+    if shared {
+        return Err(LoadError::Refused(
+            "two imports share an import slot".to_string(),
+        ));
     }
     Ok(())
 }
@@ -208,9 +250,14 @@ fn is_plain_library_name(name: &str) -> bool {
 
 /// The bytes of `image` that a slot at `rva` occupies, or `None` if they do not all lie inside `image`.
 fn slot_bytes(image: &mut [u8], rva: u32) -> Option<&mut [u8]> {
+    image.get_mut(span(rva, SLOT_LEN)?)
+}
+
+/// The `len` bytes that start at `rva`, as a range, or `None` if the end does not fit in a `usize`.
+fn span(rva: u32, len: usize) -> Option<Range<usize>> {
     let start = usize::try_from(rva).ok()?;
-    let end = start.checked_add(SLOT_LEN)?;
-    image.get_mut(start..end)
+    let end = start.checked_add(len)?;
+    Some(start..end)
 }
 
 /// Loads the System32 copy of `name` and returns its module handle as an address. Returns `None` if `name` is
@@ -334,7 +381,9 @@ fn proc_address(module: *mut c_void, name: *const u8) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{address_is_in_folder, escape_control, in_folder, system_folder};
+    use super::{
+        Slot, address_is_in_folder, escape_control, in_folder, shares_a_slot, system_folder,
+    };
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 
     #[test]
@@ -423,5 +472,29 @@ mod tests {
             ),
             "a folder given with a trailing backslash"
         );
+    }
+
+    #[test]
+    fn a_range_shares_a_byte_with_a_slot_only_when_the_two_overlap() {
+        // The slot covers RVAs 0x2000 to 0x2007. Four bytes from 0x1FFC end just before it, and four
+        // from 0x2008 begin just after it.
+        let slots = [Slot {
+            rva: 0x2000,
+            address: 0,
+        }];
+        for (rva, shares) in [
+            (0x1FFC, false),
+            (0x1FFD, true),
+            (0x2000, true),
+            (0x2004, true),
+            (0x2007, true),
+            (0x2008, false),
+        ] {
+            assert_eq!(
+                shares_a_slot(&slots, rva, 4),
+                shares,
+                "four bytes at RVA {rva:#x}"
+            );
+        }
     }
 }

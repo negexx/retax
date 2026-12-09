@@ -145,3 +145,29 @@ fn a_thread_routine_outside_executable_memory_is_refused_before_any_helper_is_wr
         "no helper DLL is written for a refused program"
     );
 }
+
+#[test]
+fn a_per_thread_index_that_overlaps_an_import_slot_is_refused_before_any_helper_is_written() {
+    // The program's one import slot is 8 bytes at RVA 0x2000. An index at 0x2000 has the slot's own RVA, and one at
+    // 0x2004 lies inside the slot.
+    for (index_va, case) in [(0x1_4000_2000u64, "equal"), (0x1_4000_2004, "inside")] {
+        let mut bytes = program_with_thread_routine(0x1_4000_1010);
+        // The TLS directory's AddressOfIndex is at file offset 0x1B0.
+        put(&mut bytes, 0x1B0, &index_va.to_le_bytes());
+        let folder = fresh_folder(&format!("index-{case}"));
+        let _cleanup = RemoveFolder(folder.clone());
+        assert_eq!(
+            load(&bytes, &[answer_stand_in()], &folder)
+                .expect_err("an index over an import slot is refused"),
+            refused("the per-thread index overlaps an import slot"),
+            "an index {case} the slot"
+        );
+        assert_eq!(
+            fs::read_dir(&folder)
+                .expect("the test folder can be listed")
+                .count(),
+            0,
+            "no helper DLL is written for an index over a slot"
+        );
+    }
+}

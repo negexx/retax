@@ -377,6 +377,119 @@ fn write_slots_stores_each_address_little_endian_and_refuses_a_slot_that_does_no
 }
 
 #[test]
+fn write_slots_refuses_slots_that_share_a_byte_and_writes_none_of_them() {
+    // Equal slots, and slots whose 8 bytes overlap by part of one, share a byte. Each list is refused before the
+    // first slot is written, whichever slot comes first in the list.
+    let cases = [
+        vec![
+            Slot {
+                rva: 8,
+                address: 0x11,
+            },
+            Slot {
+                rva: 8,
+                address: 0x22,
+            },
+        ],
+        vec![
+            Slot {
+                rva: 8,
+                address: 0x11,
+            },
+            Slot {
+                rva: 12,
+                address: 0x22,
+            },
+        ],
+        vec![
+            Slot {
+                rva: 12,
+                address: 0x22,
+            },
+            Slot {
+                rva: 8,
+                address: 0x11,
+            },
+        ],
+    ];
+    for slots in cases {
+        let mut image = vec![0u8; 32];
+        assert_eq!(
+            write_slots(&mut image, &slots),
+            Err(LoadError::Refused(
+                "two imports share an import slot".to_string()
+            )),
+            "slots at RVAs {:?}",
+            slots.iter().map(|slot| slot.rva).collect::<Vec<_>>()
+        );
+        assert!(image.iter().all(|&byte| byte == 0), "no slot is written");
+    }
+}
+
+#[test]
+fn write_slots_accepts_slots_that_touch_without_sharing_a_byte() {
+    // The slot at 16 begins where the slot at 8 ends. The list is out of order, which the check does not mind.
+    let mut image = vec![0u8; 32];
+    write_slots(
+        &mut image,
+        &[
+            Slot {
+                rva: 16,
+                address: 0x22,
+            },
+            Slot {
+                rva: 8,
+                address: 0x11,
+            },
+        ],
+    )
+    .expect("adjacent slots do not share a byte");
+    assert_eq!(&image[8..16], &0x11u64.to_le_bytes());
+    assert_eq!(&image[16..24], &0x22u64.to_le_bytes());
+}
+
+#[test]
+fn two_import_descriptors_that_share_an_address_table_are_refused_when_written() {
+    // Both libraries name the address table at 0x2000, so their first imports have the same slot.
+    let pe = PeFile {
+        imports: vec![
+            ImportLibrary {
+                name: "a.dll".to_string(),
+                address_table_rva: 0x2000,
+                entries: vec![by_name("X")],
+            },
+            ImportLibrary {
+                name: "b.dll".to_string(),
+                address_table_rva: 0x2000,
+                entries: vec![by_name("Y")],
+            },
+        ],
+        ..pe()
+    };
+    let stand_ins = [
+        StandIn {
+            library: "a.dll",
+            symbol: Symbol::Name("X"),
+            address: 0x1111,
+        },
+        StandIn {
+            library: "b.dll",
+            symbol: Symbol::Name("Y"),
+            address: 0x2222,
+        },
+    ];
+    let slots = resolve_imports(&pe, &stand_ins, no_system).expect("both imports have stand-ins");
+    let mut image = vec![0u8; 0x3000];
+    assert_eq!(
+        write_slots(&mut image, &slots),
+        Err(LoadError::Refused(
+            "two imports share an import slot".to_string()
+        ))
+    );
+    assert!(image.iter().all(|&byte| byte == 0), "no slot is written");
+}
+
+#[test]
 fn the_system_resolver_finds_a_kernel32_export_and_refuses_the_rest() {
     let mut resolve = system_resolver();
     let get_current_process_id = by_name("GetCurrentProcessId");
