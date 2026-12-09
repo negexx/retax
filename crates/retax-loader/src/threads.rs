@@ -6,13 +6,14 @@ use std::arch::asm;
 use std::ffi::c_void;
 use std::fs;
 use std::io::{self, Read, Write};
+use std::mem::replace;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process;
 use std::ptr::{null_mut, read_volatile, with_exposed_provenance_mut};
 use std::slice;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
 use windows_sys::Win32::Foundation::{FreeLibrary, GetLastError, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::LoadLibraryExW;
@@ -244,12 +245,80 @@ fn io_error(what: &str, err: &io::Error) -> LoadError {
 /// A routine with the signature of a TLS callback: it takes a module handle, a reason code and a reserved pointer.
 pub type TlsRoutine = unsafe extern "system" fn(*mut c_void, u32, *mut c_void);
 
-/// The routines of the one program in this process, the module handle that they are given, and whether thread events
-/// are open. They start closed, and `thread_events_open` opens them.
+/// A DLL's entry point, `DllMain`: it takes the module handle, a reason code and a reserved pointer, and returns whether it
+/// succeeded. The result matters only for the process attach, which `Loaded::run` calls itself.
+pub type DllEntry = unsafe extern "system" fn(*mut c_void, u32, *mut c_void) -> i32;
+
+/// The routines of one module: the handle that they are given (the module's base address), its thread routines in order,
+/// and its entry point, if it has one. The program has no entry point here, because `run` calls the program's own.
+pub(crate) struct ModuleRoutines {
+    pub(crate) module: usize,
+    pub(crate) tls: Vec<TlsRoutine>,
+    pub(crate) entry: Option<DllEntry>,
+}
+
+/// The routines of the modules in this process, the DLLs in start order and the program last, how many of them have
+/// started, and whether thread events are open. They start closed, with none started, and `thread_events_open` opens them.
+/// `for_each_call` reads the three lists that follow `modules`, which `new` derives from it once, so that the callback has
+/// nothing to build.
 struct Routines {
-    module: usize,
-    callbacks: Vec<TlsRoutine>,
+    modules: Vec<ModuleRoutines>,
+    /// How many thread routines each module has.
+    tls_counts: Vec<usize>,
+    /// Whether each module has an entry point.
+    has_entry: Vec<bool>,
+    /// The indices of the DLLs in the order in which Windows maps them, which is the order of a thread attach.
+    attach_order: Vec<usize>,
+    /// How many modules have finished their process attach, counted in start order. The program counts only once all
+    /// the others do. Only a process detach and a thread event read it, to leave out the modules that never started.
+    started: AtomicUsize,
+    /// The address that an entry point gets as its reserved argument at a process detach. Zero is null.
+    detach_reserved: usize,
     open: AtomicBool,
+}
+
+impl Routines {
+    /// The routines of `modules`, with `started` of them started. `started` is cut to the number of modules.
+    fn new(
+        modules: Vec<ModuleRoutines>,
+        attach_order: Vec<usize>,
+        detach_reserved: usize,
+        started: usize,
+    ) -> Self {
+        let started = started.min(modules.len());
+        Self {
+            tls_counts: modules.iter().map(|module| module.tls.len()).collect(),
+            has_entry: modules
+                .iter()
+                .map(|module| module.entry.is_some())
+                .collect(),
+            modules,
+            attach_order,
+            started: AtomicUsize::new(started),
+            detach_reserved,
+            open: AtomicBool::new(false),
+        }
+    }
+
+    /// Records that `count` modules have started. The count only grows, and it stops at the number of modules.
+    fn mark_started(&self, count: usize) {
+        self.started
+            .fetch_max(count.min(self.modules.len()), Ordering::AcqRel);
+    }
+}
+
+/// Whether `order` lists each of the DLLs once, for `module_count` modules of which the program is the last. A DLL's index
+/// is below the program's, so a list that is the right length and holds only such indices, each once, is a complete order.
+fn attach_order_is_valid(module_count: usize, order: &[usize]) -> bool {
+    let dlls = module_count.saturating_sub(1);
+    if order.len() != dlls {
+        return false;
+    }
+    let mut seen = vec![false; dlls];
+    order.iter().all(|&module| {
+        seen.get_mut(module)
+            .is_some_and(|slot| !replace(slot, true))
+    })
 }
 
 /// The stored routines. It is null until `forward_thread_events` stores some, and again once they have been
@@ -289,13 +358,85 @@ pub unsafe fn forward_thread_events(
     module: usize,
     routines: Vec<TlsRoutine>,
 ) -> Result<(), LoadError> {
+    // One module, which is the program, with no entry point, already started: its process detach is forwarded at once, as
+    // it always has been. Its routines get a null reserved argument, as always.
+    publish(
+        vec![ModuleRoutines {
+            module,
+            tls: routines,
+            entry: None,
+        }],
+        Vec::new(),
+        0,
+        1,
+    )
+}
+
+/// Forwards thread starts and exits, and the process detach, to the routines of several modules: DLLs in start order and
+/// the program last. `attach_order` holds the indices of the DLLs in the order in which Windows maps them, which is the order
+/// of a thread attach, and it must list each DLL once. The calls start with no module started, so a process detach reaches
+/// nothing until `mark_started` says that modules have started. Thread starts and exits are dropped until
+/// `thread_events_open` is called. Each module's routines are called with the module's `module` value as their first
+/// argument, the reason as the second, and null as the third, except that an entry point gets `detach_reserved` as the third
+/// at a process detach. That is the address of a block that stands for the reserved argument that Windows gives a DLL's
+/// entry point when the process ends; zero is null. The order of the calls is `for_each_call`'s, which is the order that
+/// Windows was seen to use.
+///
+/// # Errors
+///
+/// Returns `Refused` if forwarding is already active (after `run_stop_routines` has stopped it, a new start is accepted), or
+/// if `attach_order` does not list each DLL once.
+///
+/// # Safety
+///
+/// Each routine must be sound to call with `(module, reason, null)` on any thread, until the process ends, and each entry
+/// point with `(module, reason, null or detach_reserved)`. Each must also tolerate these calls:
+///
+/// - A call that arrives after `run_stop_routines` has returned. A callback that was already running on another
+///   thread can still reach a routine after the stop.
+/// - A call that overlaps a call on another thread, so the two run at the same time.
+/// - A call that re-enters the routine on the same thread. For example, a routine that calls `ExitProcess` makes
+///   Windows call the process-detach path again, and that calls the routine again.
+/// - A thread-detach that arrives after the process-detach call.
+///
+/// The images of all the modules must stay mapped for the rest of the process, because a late call lands in their code.
+/// `detach_reserved` must be zero or the address of a block that stays valid for the rest of the process.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "used by run in step 12, which removes this attribute"
+    )
+)]
+pub(crate) unsafe fn forward_modules(
+    modules: Vec<ModuleRoutines>,
+    attach_order: Vec<usize>,
+    detach_reserved: usize,
+) -> Result<(), LoadError> {
+    publish(modules, attach_order, detach_reserved, 0)
+}
+
+/// Stores the routines for the callback, with `started` of the modules started, once the attach order has been checked. The
+/// callers' `# Safety` sections are what make the stored routines sound to call.
+fn publish(
+    modules: Vec<ModuleRoutines>,
+    attach_order: Vec<usize>,
+    detach_reserved: usize,
+    started: usize,
+) -> Result<(), LoadError> {
+    if !attach_order_is_valid(modules.len(), &attach_order) {
+        return Err(LoadError::Refused(
+            "the attach order does not list each DLL once".to_string(),
+        ));
+    }
     // Referring to the callback here makes the linker keep the object file that holds it.
     std::hint::black_box(&raw const THREAD_CALLBACK);
-    let stored = Box::into_raw(Box::new(Routines {
-        module,
-        callbacks: routines,
-        open: AtomicBool::new(false),
-    }));
+    let stored = Box::into_raw(Box::new(Routines::new(
+        modules,
+        attach_order,
+        detach_reserved,
+        started,
+    )));
     FORWARD
         .compare_exchange(null_mut(), stored, Ordering::AcqRel, Ordering::Acquire)
         .map(|_| ())
@@ -318,6 +459,26 @@ pub fn thread_events_open() {
         // SAFETY: `stored` was published by `forward_thread_events`, which leaks it and never frees it, so it points at a
         // live `Routines`. Only its atomic `open` flag is written through this reference.
         unsafe { &*stored }.open.store(true, Ordering::Release);
+    }
+}
+
+/// Records that the first `count` modules have finished their process attach, in start order, so that a process detach and
+/// the thread events reach them. The program, the last module, counts only when all the modules do, so `count` equal to the
+/// number of modules includes it. The count only grows and stops at the number of modules. This does nothing if forwarding
+/// is not active.
+///
+/// Only `Loaded::run` may call this, because it alone knows which modules have finished their process attach, and a call
+/// that is early would let a process detach reach a module that never started.
+#[expect(
+    dead_code,
+    reason = "used by run in step 12, which removes this attribute"
+)]
+pub(crate) fn mark_started(count: usize) {
+    let stored = FORWARD.load(Ordering::Acquire);
+    if !stored.is_null() {
+        // SAFETY: `stored` was published by `publish`, which leaks it and never frees it, so it points at a live
+        // `Routines`. Only its atomic `started` count is written through this reference.
+        unsafe { &*stored }.mark_started(count);
     }
 }
 
@@ -344,19 +505,129 @@ fn stop_forwarding() -> bool {
     true
 }
 
-/// Calls every routine in `stored` with `reason`, the module as the first argument and null as the third.
+/// Calls the routines of the modules that have started, in the order of `for_each_call`, with `reason`, the module's handle
+/// as the first argument and null as the third. An entry point gets `detach_reserved` as the third at a process detach.
+/// This runs inside the TLS callback under the loader lock, so it allocates nothing and does not panic.
 ///
 /// # Safety
 ///
-/// `stored` must come from `forward_thread_events`, so it is never freed. Its routines must be sound to call
-/// on this thread, which `forward_thread_events` required.
+/// `stored` must come from `publish`, so it is never freed, or point at a `Routines` that lives through the call. Its
+/// routines and entry points must be sound to call on this thread, which `forward_thread_events` and `forward_modules`
+/// required.
 unsafe fn call_all(stored: *const Routines, reason: u32) {
-    // SAFETY: `stored` points at a leaked `Routines` that is never freed, so the reference stays valid (see `# Safety`).
+    // SAFETY: `stored` points at a `Routines` that is never freed or that outlives the call, so the reference stays valid
+    // (see `# Safety`).
     let stored = unsafe { &*stored };
-    let module = with_exposed_provenance_mut::<c_void>(stored.module);
-    for &routine in &stored.callbacks {
-        // SAFETY: `forward_thread_events` required each routine to be sound to call with `(module, reason, null)` on any thread.
-        unsafe { routine(module, reason, null_mut()) };
+    let started = stored.started.load(Ordering::Acquire);
+    let entry_reserved = if reason == DLL_PROCESS_DETACH {
+        with_exposed_provenance_mut::<c_void>(stored.detach_reserved)
+    } else {
+        null_mut()
+    };
+    for_each_call(
+        &stored.tls_counts,
+        &stored.has_entry,
+        &stored.attach_order,
+        started,
+        reason,
+        |call| match call {
+            Call::Tls(module, index) => {
+                let found = stored
+                    .modules
+                    .get(module)
+                    .and_then(|routines| Some((routines.module, *routines.tls.get(index)?)));
+                if let Some((handle, routine)) = found {
+                    let handle = with_exposed_provenance_mut::<c_void>(handle);
+                    // SAFETY: the routine is sound to call with `(module, reason, null)` on any thread, as the `# Safety`
+                    // section of `forward_thread_events` and `forward_modules` requires.
+                    unsafe { routine(handle, reason, null_mut()) };
+                }
+            }
+            Call::Entry(module) => {
+                let found = stored
+                    .modules
+                    .get(module)
+                    .and_then(|routines| Some((routines.module, routines.entry?)));
+                if let Some((handle, entry)) = found {
+                    let handle = with_exposed_provenance_mut::<c_void>(handle);
+                    // SAFETY: the entry point is sound to call with `(module, reason, null or the detach reserved
+                    // argument)` on any thread, as the `# Safety` section of `forward_modules` requires. Its result only
+                    // matters for a process attach, which this function never makes.
+                    unsafe { entry(handle, reason, entry_reserved) };
+                }
+            }
+        },
+    );
+}
+
+/// One call that a thread event or a process detach makes: a thread routine of a module (by its index in the module's
+/// list), or the module's entry point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Call {
+    Tls(usize, usize),
+    Entry(usize),
+}
+
+/// Gives `visit` each call that `reason` makes, in the order that Windows was seen to use (ADR 0004, from the order test).
+/// There are `tls_counts.len()` modules: the DLLs in start order, and the program last, as the module with the highest
+/// index. `tls_counts` and `has_entry` give each module's thread routines and whether it has an entry point; a module past
+/// the end of `has_entry` has none. `attach_order` holds the indices of the DLLs in the order Windows mapped them; it must
+/// list each DLL once, and an index that is not a DLL's is skipped. `started` is how many modules have finished their
+/// process attach, counted in start order, so the program counts only once all of them have.
+///
+/// - Thread attach: the started DLLs in `attach_order`, then the program. Process attach is not made here, because `run`
+///   makes it in dependency order.
+/// - Thread detach and process detach: the started DLLs in reverse start order, then the program.
+/// - Any other reason: no call.
+///
+/// Within a module the thread routines come first, in order, then the entry point.
+///
+/// This runs inside the TLS callback, under the loader lock, so it allocates nothing and does not panic.
+fn for_each_call(
+    tls_counts: &[usize],
+    has_entry: &[bool],
+    attach_order: &[usize],
+    started: usize,
+    reason: u32,
+    mut visit: impl FnMut(Call),
+) {
+    let count = tls_counts.len();
+    // The program is the last module, and the DLLs before it are the ones with an index below `dlls`.
+    let dlls = count.saturating_sub(1);
+    let started_dlls = started.min(dlls);
+    let program_started = count > 0 && started == count;
+    match reason {
+        DLL_THREAD_ATTACH => {
+            for &module in attach_order {
+                if module < started_dlls {
+                    visit_module(module, tls_counts, has_entry, &mut visit);
+                }
+            }
+        }
+        DLL_THREAD_DETACH | DLL_PROCESS_DETACH => {
+            for module in (0..started_dlls).rev() {
+                visit_module(module, tls_counts, has_entry, &mut visit);
+            }
+        }
+        _ => return,
+    }
+    if program_started {
+        visit_module(dlls, tls_counts, has_entry, &mut visit);
+    }
+}
+
+/// Gives `visit` the calls of one module: its thread routines in order, then its entry point if it has one.
+fn visit_module(
+    module: usize,
+    tls_counts: &[usize],
+    has_entry: &[bool],
+    visit: &mut impl FnMut(Call),
+) {
+    for index in 0..tls_counts.get(module).copied().unwrap_or(0) {
+        visit(Call::Tls(module, index));
+    }
+    if has_entry.get(module).copied().unwrap_or(false) {
+        visit(Call::Entry(module));
     }
 }
 
@@ -599,6 +870,350 @@ mod callback_tests {
                 DLL_PROCESS_DETACH
             ],
             "a process detach reaches the routine before the events are open"
+        );
+    }
+}
+
+/// Tests the order of the calls, which `for_each_call` gives as a pure function of the module list.
+#[cfg(test)]
+mod order_tests {
+    use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
+
+    use super::Call::{Entry, Tls};
+    use super::*;
+
+    /// Four modules: the DLLs 0, 1 and 2 in start order, and the program as module 3. Module 0 has two thread routines
+    /// and an entry point, module 1 an entry point only, module 2 one thread routine only, and the program three thread
+    /// routines and no entry point, as `run` gives it.
+    const TLS_COUNTS: [usize; 4] = [2, 0, 1, 3];
+    const HAS_ENTRY: [bool; 4] = [true, true, false, false];
+
+    /// The order in which Windows mapped the DLLs, which differs from the start order.
+    const ATTACH_ORDER: [usize; 3] = [2, 0, 1];
+
+    /// The calls that `for_each_call` makes for the four modules above.
+    fn calls(started: usize, reason: u32) -> Vec<Call> {
+        let mut seen = Vec::new();
+        for_each_call(
+            &TLS_COUNTS,
+            &HAS_ENTRY,
+            &ATTACH_ORDER,
+            started,
+            reason,
+            |call| seen.push(call),
+        );
+        seen
+    }
+
+    #[test]
+    fn a_thread_attach_goes_in_the_order_the_dlls_were_mapped_then_the_program() {
+        assert_eq!(
+            calls(4, DLL_THREAD_ATTACH),
+            [
+                Tls(2, 0),
+                Tls(0, 0),
+                Tls(0, 1),
+                Entry(0),
+                Entry(1),
+                Tls(3, 0),
+                Tls(3, 1),
+                Tls(3, 2)
+            ],
+            "every module has started"
+        );
+        assert_eq!(
+            calls(3, DLL_THREAD_ATTACH),
+            [Tls(2, 0), Tls(0, 0), Tls(0, 1), Entry(0), Entry(1)],
+            "the program has not started yet, so it gets nothing"
+        );
+        assert_eq!(
+            calls(2, DLL_THREAD_ATTACH),
+            [Tls(0, 0), Tls(0, 1), Entry(0), Entry(1)],
+            "module 2 has not started, so it is skipped, and the others keep their order"
+        );
+        assert_eq!(
+            calls(1, DLL_THREAD_ATTACH),
+            [Tls(0, 0), Tls(0, 1), Entry(0)],
+            "only module 0 has started"
+        );
+        assert_eq!(calls(0, DLL_THREAD_ATTACH), [], "nothing has started");
+    }
+
+    #[test]
+    fn a_thread_detach_and_a_process_detach_go_in_reverse_start_order_then_the_program() {
+        for reason in [DLL_THREAD_DETACH, DLL_PROCESS_DETACH] {
+            assert_eq!(
+                calls(4, reason),
+                [
+                    Tls(2, 0),
+                    Entry(1),
+                    Tls(0, 0),
+                    Tls(0, 1),
+                    Entry(0),
+                    Tls(3, 0),
+                    Tls(3, 1),
+                    Tls(3, 2)
+                ],
+                "every module has started, reason {reason}"
+            );
+            assert_eq!(
+                calls(3, reason),
+                [Tls(2, 0), Entry(1), Tls(0, 0), Tls(0, 1), Entry(0)],
+                "the program has not started yet, reason {reason}"
+            );
+            assert_eq!(
+                calls(2, reason),
+                [Entry(1), Tls(0, 0), Tls(0, 1), Entry(0)],
+                "module 2 has not started, reason {reason}"
+            );
+            assert_eq!(
+                calls(1, reason),
+                [Tls(0, 0), Tls(0, 1), Entry(0)],
+                "only module 0 has started, reason {reason}"
+            );
+            assert_eq!(calls(0, reason), [], "nothing has started, reason {reason}");
+        }
+    }
+
+    #[test]
+    fn the_started_count_decides_who_is_called() {
+        // Two started and four started differ, for every event that makes calls. A mutation that ignored `started` would
+        // give both the same list and fail here.
+        for reason in [DLL_THREAD_ATTACH, DLL_THREAD_DETACH, DLL_PROCESS_DETACH] {
+            let two = calls(2, reason);
+            let four = calls(4, reason);
+            assert_ne!(two, four, "reason {reason}");
+            assert!(
+                two.iter()
+                    .all(|call| matches!(call, Tls(0 | 1, _) | Entry(0 | 1))),
+                "modules 2 and 3 have not started, so they get no call, reason {reason}: {two:?}"
+            );
+            assert!(
+                four.iter().any(|call| matches!(call, Tls(3, _))),
+                "the program is called once all four have started, reason {reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_process_attach_and_other_reasons_make_no_call_here() {
+        // `run` makes the process-attach calls itself, in dependency order.
+        for reason in [DLL_PROCESS_ATTACH, 4, 99] {
+            assert_eq!(calls(4, reason), [], "reason {reason}");
+        }
+    }
+
+    #[test]
+    fn a_program_with_an_entry_point_gets_it_after_its_thread_routines() {
+        let calls = |reason| {
+            let mut seen = Vec::new();
+            for_each_call(&[1, 1], &[true, true], &[0], 2, reason, |call| {
+                seen.push(call);
+            });
+            seen
+        };
+        for reason in [DLL_THREAD_ATTACH, DLL_THREAD_DETACH, DLL_PROCESS_DETACH] {
+            assert_eq!(
+                calls(reason),
+                [Tls(0, 0), Entry(0), Tls(1, 0), Entry(1)],
+                "reason {reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_module_is_the_program_and_is_called_once_it_has_started() {
+        let calls = |started, reason| {
+            let mut seen = Vec::new();
+            for_each_call(&[2], &[false], &[], started, reason, |call| seen.push(call));
+            seen
+        };
+        for reason in [DLL_THREAD_ATTACH, DLL_THREAD_DETACH, DLL_PROCESS_DETACH] {
+            assert_eq!(calls(1, reason), [Tls(0, 0), Tls(0, 1)], "reason {reason}");
+            assert_eq!(calls(0, reason), [], "not started, reason {reason}");
+        }
+    }
+
+    #[test]
+    fn no_module_means_no_call() {
+        let mut seen = Vec::new();
+        for_each_call(&[], &[], &[], 0, DLL_PROCESS_DETACH, |call| seen.push(call));
+        assert_eq!(seen, []);
+    }
+
+    #[test]
+    fn a_dll_index_in_the_attach_order_that_is_not_a_started_dll_is_skipped() {
+        // The program's own index and an index past the end are never called through the attach order.
+        let mut seen = Vec::new();
+        for_each_call(
+            &[1, 1, 1],
+            &[false, false, false],
+            &[1, 2, 7, 0],
+            3,
+            DLL_THREAD_ATTACH,
+            |call| seen.push(call),
+        );
+        assert_eq!(seen, [Tls(1, 0), Tls(0, 0), Tls(2, 0)]);
+    }
+}
+
+/// Tests the calls that `call_all` makes and their arguments, on a `Routines` that lives in the test, so that these tests
+/// do not touch the process-wide forwarder that `callback_tests` uses.
+#[cfg(test)]
+mod forward_tests {
+    use std::sync::{Mutex, PoisonError};
+
+    use super::*;
+
+    /// A call that a routine recorded: the module handle, which routine, the reason and the reserved argument.
+    type Record = (usize, char, u32, usize);
+
+    /// What the routines below recorded. Only `call_all_gives_each_routine_its_arguments` uses it.
+    static LOG: Mutex<Vec<Record>> = Mutex::new(Vec::new());
+
+    fn note(handle: *mut c_void, tag: char, reason: u32, reserved: *mut c_void) {
+        LOG.lock().unwrap_or_else(PoisonError::into_inner).push((
+            handle.expose_provenance(),
+            tag,
+            reason,
+            reserved.expose_provenance(),
+        ));
+    }
+
+    /// A thread routine that records itself as `'a'`.
+    unsafe extern "system" fn tls_a(handle: *mut c_void, reason: u32, reserved: *mut c_void) {
+        note(handle, 'a', reason, reserved);
+    }
+
+    /// A thread routine that records itself as `'b'`.
+    unsafe extern "system" fn tls_b(handle: *mut c_void, reason: u32, reserved: *mut c_void) {
+        note(handle, 'b', reason, reserved);
+    }
+
+    /// An entry point that records itself as `'e'` and reports success.
+    unsafe extern "system" fn entry(
+        handle: *mut c_void,
+        reason: u32,
+        reserved: *mut c_void,
+    ) -> i32 {
+        note(handle, 'e', reason, reserved);
+        1
+    }
+
+    const RESERVED: usize = 0xD00D;
+
+    /// Two DLLs and the program. DLL 0 (handle 0x1000) has `tls_a`, `tls_b` and an entry point, DLL 1 (0x2000) has `tls_a`
+    /// and an entry point, and the program (0x3000) has `tls_b` and no entry point. Windows mapped DLL 1 first.
+    fn routines() -> Routines {
+        let module = |handle, tls: Vec<TlsRoutine>, entry| ModuleRoutines {
+            module: handle,
+            tls,
+            entry,
+        };
+        Routines::new(
+            vec![
+                module(0x1000, vec![tls_a, tls_b], Some(entry as DllEntry)),
+                module(0x2000, vec![tls_a], Some(entry as DllEntry)),
+                module(0x3000, vec![tls_b], None),
+            ],
+            vec![1, 0],
+            RESERVED,
+            0,
+        )
+    }
+
+    /// Makes the calls of `reason` and gives what the routines recorded.
+    fn recorded(routines: &Routines, reason: u32) -> Vec<Record> {
+        LOG.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        // SAFETY: `routines` lives through the call, and every routine in it only records its arguments, which is sound on
+        // any thread. It reads neither pointer.
+        unsafe { call_all(routines, reason) };
+        LOG.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    #[test]
+    fn call_all_gives_each_routine_its_arguments() {
+        let routines = routines();
+        assert_eq!(recorded(&routines, DLL_THREAD_ATTACH), [], "none started");
+
+        routines.mark_started(2);
+        assert_eq!(
+            recorded(&routines, DLL_THREAD_ATTACH),
+            [
+                (0x2000, 'a', DLL_THREAD_ATTACH, 0),
+                (0x2000, 'e', DLL_THREAD_ATTACH, 0),
+                (0x1000, 'a', DLL_THREAD_ATTACH, 0),
+                (0x1000, 'b', DLL_THREAD_ATTACH, 0),
+                (0x1000, 'e', DLL_THREAD_ATTACH, 0),
+            ],
+            "both DLLs started, the program not: attach in mapping order, null reserved for every call"
+        );
+
+        routines.mark_started(3);
+        assert_eq!(
+            recorded(&routines, DLL_THREAD_DETACH),
+            [
+                (0x2000, 'a', DLL_THREAD_DETACH, 0),
+                (0x2000, 'e', DLL_THREAD_DETACH, 0),
+                (0x1000, 'a', DLL_THREAD_DETACH, 0),
+                (0x1000, 'b', DLL_THREAD_DETACH, 0),
+                (0x1000, 'e', DLL_THREAD_DETACH, 0),
+                (0x3000, 'b', DLL_THREAD_DETACH, 0),
+            ],
+            "a thread detach: reverse start order, the program last, null reserved even for the entry points"
+        );
+        assert_eq!(
+            recorded(&routines, DLL_PROCESS_DETACH),
+            [
+                (0x2000, 'a', DLL_PROCESS_DETACH, 0),
+                (0x2000, 'e', DLL_PROCESS_DETACH, RESERVED),
+                (0x1000, 'a', DLL_PROCESS_DETACH, 0),
+                (0x1000, 'b', DLL_PROCESS_DETACH, 0),
+                (0x1000, 'e', DLL_PROCESS_DETACH, RESERVED),
+                (0x3000, 'b', DLL_PROCESS_DETACH, 0),
+            ],
+            "a process detach: the thread routines get null, the entry points get the detach reserved argument"
+        );
+    }
+
+    #[test]
+    fn the_started_count_only_grows_and_stops_at_the_module_count() {
+        let routines = routines();
+        routines.mark_started(2);
+        routines.mark_started(1);
+        assert_eq!(routines.started.load(Ordering::Acquire), 2, "never lower");
+        routines.mark_started(99);
+        assert_eq!(
+            routines.started.load(Ordering::Acquire),
+            3,
+            "never past the modules"
+        );
+    }
+
+    #[test]
+    fn the_attach_order_must_list_each_dll_once() {
+        assert!(attach_order_is_valid(4, &[2, 0, 1]));
+        assert!(attach_order_is_valid(1, &[]), "a program alone");
+        assert!(attach_order_is_valid(0, &[]), "no module");
+        assert!(!attach_order_is_valid(4, &[0, 1]), "a DLL is missing");
+        assert!(!attach_order_is_valid(4, &[0, 1, 1]), "a DLL twice");
+        assert!(!attach_order_is_valid(4, &[0, 1, 3]), "the program's index");
+        assert!(
+            !attach_order_is_valid(4, &[0, 1, 9]),
+            "an index past the end"
+        );
+        assert!(!attach_order_is_valid(4, &[0, 1, 2, 2]), "too many");
+    }
+
+    #[test]
+    fn a_bad_attach_order_is_refused_before_anything_is_published() {
+        // SAFETY: the call is refused before it stores anything, so no routine can ever be called.
+        let refused = unsafe { forward_modules(Vec::new(), vec![0], 0) };
+        assert_eq!(
+            refused,
+            Err(LoadError::Refused(
+                "the attach order does not list each DLL once".to_string()
+            ))
         );
     }
 }

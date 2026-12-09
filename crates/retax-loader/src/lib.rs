@@ -25,7 +25,7 @@ pub use imports::{
 pub use modules::{FindLibrary, MAX_MODULES, discovery_names, module_names};
 pub use process::{Loaded, load, load_with_libraries, quiet_crash_dialogs};
 pub use threads::{
-    HelperTls, TlsRoutine, forward_thread_events, load_helper, run_stop_routines,
+    DllEntry, HelperTls, TlsRoutine, forward_thread_events, load_helper, run_stop_routines,
     thread_events_open,
 };
 pub use tls::{
