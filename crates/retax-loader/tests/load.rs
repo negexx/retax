@@ -553,7 +553,7 @@ fn a_dll_exception_table_outside_its_image_is_refused_with_its_name() {
 fn a_dll_unwind_info_in_memory_that_cannot_be_read_is_refused_with_its_name() {
     let _serial = serial();
     // The image is a page larger than its sections need, and the unwind info is in that page. No section covers the page,
-    // so nothing gives it a protection that allows a read.
+    // so the loader treats it as unreadable.
     let dll = patched_full(|bytes, offsets, _base, size| {
         put(bytes, offsets.size_of_image, &(size + 0x1000).to_le_bytes());
         let at = offsets

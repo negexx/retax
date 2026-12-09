@@ -52,7 +52,7 @@ fn text_plan(flags: u32) -> Vec<Protection> {
     plan
 }
 
-/// The refusal for an unwind info that Windows could not read.
+/// The refusal for an unwind info that the loader counts as unreadable.
 fn unreadable() -> LoadError {
     LoadError::Refused("an unwind info is in memory that cannot be read".to_string())
 }
@@ -101,8 +101,8 @@ fn table_bytes(entries: &[(u32, u32, u32)]) -> Vec<u8> {
 }
 
 /// The four-byte header of an unwind info, with `flags` (the high five bits of its first byte) and `codes` as its
-/// count of codes. Version 1 is in the low three bits. The codes themselves are left as zeros, which the check does
-/// not read.
+/// count of codes. Version 1 is in the low three bits. The codes themselves are left as zeros, so the check reads each
+/// of them as `UWOP_PUSH_NONVOL`, which takes one slot.
 fn unwind_header(flags: u8, codes: u8) -> Vec<u8> {
     vec![0x01 | (flags << 3), 0, codes, 0]
 }
@@ -964,6 +964,7 @@ fn an_unwind_header_in_memory_that_cannot_be_read_is_refused() {
         (0x1100, unwind_header(0, 0)),
     ];
     let image = image_of_size(0x3000, &parts);
+    // The loader treats a page that no section covers as unreadable. The uncovered case is such a page.
     let mut uncovered = fixture_plan();
     uncovered.remove(1);
     for (name, plan) in [
@@ -1010,6 +1011,25 @@ fn unwind_codes_that_run_into_memory_that_cannot_be_read_are_refused() {
 }
 
 #[test]
+fn the_padding_slot_after_an_odd_count_of_codes_must_be_readable() {
+    // One code lies at 0x0FFC..0x0FFE and its padding slot at 0x0FFE..0x1000. The headers' range of this plan stops
+    // between them. `protection_plan` makes no such range, since it ends each one on a page or at the end of the image.
+    let pe = with_directory(0x2100, 12);
+    let parts = [
+        (0x2100, table_bytes(&[(0x1000, 0x1100, 0x0FF8)])),
+        (0x0FF8, unwind_header(0, 1)),
+    ];
+    let image = image_of_size(0x3000, &parts);
+    let mut plan = fixture_plan();
+    plan[0].size = 0x0FFE;
+    assert_eq!(
+        retax_loader::exception_table(&pe, &image, &plan),
+        Err(unreadable())
+    );
+    assert_eq!(exception_table(&pe, &image), Ok(Some((0x2100, 1))));
+}
+
+#[test]
 fn a_handler_address_in_memory_that_cannot_be_read_is_refused() {
     // The header ends at 0x1000 and has a handler flag and no codes, so its handler address is in `.text`. The address
     // is zero, which is inside the image.
@@ -1044,6 +1064,24 @@ fn a_chained_entry_in_memory_that_cannot_be_read_is_refused() {
     let parts = [
         (0x2100, table_bytes(&[(0x1000, 0x1100, 0x0FFC)])),
         (0x0FFC, chain_info((0x1000, 0x1100, 0x2300))),
+        (0x2300, unwind_header(0, 0)),
+    ];
+    let image = image_of_size(0x3000, &parts);
+    assert_eq!(
+        retax_loader::exception_table(&pe, &image, &text_plan(PAGE_EXECUTE)),
+        Err(unreadable())
+    );
+    assert_eq!(exception_table(&pe, &image), Ok(Some((0x2100, 1))));
+}
+
+#[test]
+fn a_chained_entry_that_runs_into_memory_that_cannot_be_read_is_refused() {
+    // The header at 0x0FF4 has the chain flag and no codes, so its chained entry lies at 0x0FF8..0x1004. It starts in
+    // the headers' page, which is readable, and ends in `.text`.
+    let pe = with_directory(0x2100, 12);
+    let parts = [
+        (0x2100, table_bytes(&[(0x1000, 0x1100, 0x0FF4)])),
+        (0x0FF4, chain_info((0x1000, 0x1100, 0x2300))),
         (0x2300, unwind_header(0, 0)),
     ];
     let image = image_of_size(0x3000, &parts);

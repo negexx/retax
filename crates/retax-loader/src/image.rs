@@ -210,9 +210,9 @@ pub fn protection_plan(pe: &PeFile) -> Result<Vec<Protection>, LoadError> {
 /// to 32 of them: each chained entry's code range and its unwind info are checked the same way as the entry's own.
 ///
 /// `plan` is the module's protection plan, from `protection_plan`. Windows reads the unwind infos once the pages have
-/// these protections, so each header, its codes and the handler address or chained entry after them, of every unwind info
-/// in a chain too, must lie in memory that the plan lets it read. The handler's own exception data is not checked for
-/// this either. Whether the table itself can be read is `check_table_readable`'s check.
+/// these protections, so each header, its codes with their padding and the handler address or chained entry after them, of
+/// every unwind info in a chain too, must lie in memory that the plan lets it read. The handler's own exception data is not
+/// checked for this either. Whether the table itself can be read is `check_table_readable`'s check.
 ///
 /// # Errors
 ///
@@ -224,10 +224,16 @@ pub fn protection_plan(pe: &PeFile) -> Result<Vec<Protection>, LoadError> {
 /// multiple of 12, if the table's RVA is not a multiple of 4, if an unwind info's RVA is not a multiple of 4, if an
 /// unwind info's version is not 1 or 2, if a code has an opcode that the loader does not know for its version or an
 /// operation info that its opcode does not allow, if an unwind info has both a handler and a chained entry, if a chain
-/// has more than 32 chained entries or comes back to an unwind info it already reached, if a byte that Windows reads of
-/// an unwind info is in memory whose protection in `plan` does not allow a read or that no range of `plan` covers, or if
-/// the entries are not sorted by begin address or two of them overlap. The loader refuses disorder because a lookup over
-/// the table would miss entries.
+/// has more than 32 chained entries or comes back to an unwind info it already reached, if a byte of an unwind info's
+/// header, codes with their padding, handler address or chained entry does not count as readable, or if the entries are not
+/// sorted by begin address or two of them overlap. The loader refuses disorder because a lookup over the table would miss
+/// entries.
+///
+/// A byte counts as readable only if a range of `plan` covers it with a protection that allows a read, so a page that no
+/// section covers counts as unreadable. The ranges of `plan` must not overlap, as `protection_plan` guarantees. Each part of
+/// an unwind info is checked for this before its bytes are used: the header before the version and flag checks, the codes
+/// before the opcode checks, and the handler address or chained entry before the handler address and chain checks. So a part
+/// that is both malformed and unreadable reports the readability refusal.
 pub fn exception_table(
     pe: &PeFile,
     image: &[u8],
@@ -317,8 +323,9 @@ pub(crate) fn check_table_readable(pe: &PeFile, plan: &[Protection]) -> Result<(
     }
 }
 
-/// Whether every byte of `[start, end)` lies in a range of `plan` whose protection allows a read. The bytes may cross
-/// from one readable range into another. A byte that no range covers is not readable. An empty range is readable.
+/// Whether every byte of `[start, end)` counts as readable. A byte does only if a range of `plan` covers it with a
+/// protection that allows a read. So a byte that no range covers does not, although `Reservation` commits it read-write and
+/// `protect` leaves it so. The bytes may cross from one readable range into another. A range with `start >= end` is true.
 fn is_readable(plan: &[Protection], start: u64, end: u64) -> bool {
     let mut at = start;
     while at < end {
@@ -456,8 +463,8 @@ fn check_unwind_info(
     // The codes take `codes` slots from `code_start`, which the tail check has shown lie inside the image.
     let code_len = u64::from(codes).checked_mul(2).ok_or_else(outside)?;
     let unwind_codes = bytes_at(image, code_start, code_len).ok_or_else(outside)?;
-    let code_end = code_start.checked_add(code_len).ok_or_else(outside)?;
-    if !is_readable(plan, code_start, code_end) {
+    // The read runs to `tail`, so it covers the padding slot after an odd count of codes.
+    if !is_readable(plan, code_start, tail) {
         return Err(unreadable());
     }
     check_unwind_codes(unwind_codes, codes, version)?;
