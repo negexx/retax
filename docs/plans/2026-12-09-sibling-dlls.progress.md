@@ -44,3 +44,6 @@ Ruling: M1 — only the FIRST loop found is reported; any loop refuses the run a
 Ruling: m1 — total bytes of all admitted DLL files are capped at 4 GiB (`MAX_TOTAL_BYTES`), one refusal "the DLL files together are over 4 GiB", then no more asks, and step 10 adds the same cap to the sum of SizeOfImage — a cap the spec did not name; it stops 255 files of 1 GiB from exhausting memory; the spec's per-file 1 GiB and 256-module limits stand.
 Ruling: m2 — `is_plain_library_name` also rejects a name that ends in `.` or a space — Windows would drop them and answer from another file — such an import is then listed as missing.
 Ruling: m3 and m5 are fixed in the same pass; m4 is accepted.
+Step 8: fixes done (commit 5302a8d): first loop only, 4 GiB total cap (`MAX_TOTAL_BYTES`, pure `over_total` tested; the wiring in `ask` cannot be tested without 4 GiB), names ending in `.` or a space are not plain, docs say the order is seen for two DLLs only, test for a DLL imported twice.
+Step 8: complete (commits 51d6dff..5302a8d, check: cargo test -p retax-loader, cargo test --workspace, clippy, fmt -> pass).
+Note for step 16: the plan's step 8 line "Each loop is reported once" now means the first loop only; the `resolve_imports` doc in imports.rs still lists the plain-name rule incompletely — point it at `is_plain_library_name`.
