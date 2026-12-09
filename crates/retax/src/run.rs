@@ -34,6 +34,8 @@ pub enum Outcome {
     EndedItself(u32),
     /// The program crashed with this exception code.
     Crashed(u32),
+    /// The child crashed with this exception code before it wrote `loaded`, so the program never started.
+    ChildCrashed(u32),
     /// The program never started.
     NotLoaded,
 }
@@ -44,18 +46,26 @@ pub enum Outcome {
 /// 0. With any other exit code, a crash code makes the outcome `Crashed`, and any other code means the program
 /// ended itself. A crash code is `0xC000_0000` or more (an NTSTATUS exception), or one of `0x8000_0001` to
 /// `0x8000_0004` (a guard page, a misalignment, a breakpoint or a single step). A missing exit code is a crash
-/// too. Without a `returned` line, a `loaded` line means the program started and then ended, and its exit code
-/// decides as above. With neither line, the program never started.
+/// too. Only a line that a newline ends counts, since a status read that the cap cut short can end in the middle
+/// of a line. Without a `returned` line, a `loaded` line means the program started and then ended, and its exit code
+/// decides as above. With neither line, the program never started: a crash code makes the outcome `ChildCrashed`,
+/// and any other code leaves it `NotLoaded`.
 pub fn classify(status: &str, exit_code: Option<i32>) -> Outcome {
     let code = exit_code.map_or(u32::MAX, i32::cast_unsigned);
-    let returned = status
+    // The text up to the last newline. A line that the cap cut short has no newline after it, so it is left out.
+    let complete = status.rsplit_once('\n').map_or("", |(lines, _)| lines);
+    let returned = complete
         .lines()
         .find_map(|line| line.strip_prefix("returned ")?.parse::<u32>().ok());
     if let (Some(0), Some(value)) = (exit_code, returned) {
         return Outcome::Returned(value);
     }
-    if returned.is_none() && !status.lines().any(|line| line == "loaded") {
-        return Outcome::NotLoaded;
+    if returned.is_none() && !complete.lines().any(|line| line == "loaded") {
+        return if is_crash_code(code) {
+            Outcome::ChildCrashed(code)
+        } else {
+            Outcome::NotLoaded
+        };
     }
     if is_crash_code(code) {
         Outcome::Crashed(code)
@@ -180,6 +190,10 @@ fn report(outcome: &Outcome) -> ExitCode {
         }
         Outcome::Crashed(code) => {
             eprintln!("error: program crashed with exception {code:#010x}");
+            ExitCode::from(1)
+        }
+        Outcome::ChildCrashed(code) => {
+            eprintln!("error: retax crashed before the program started (exception {code:#010x})");
             ExitCode::from(1)
         }
         Outcome::NotLoaded => {
@@ -338,6 +352,41 @@ mod tests {
     #[test]
     fn a_missing_exit_code_is_a_crash() {
         assert_eq!(classify("loaded\n", None), Outcome::Crashed(u32::MAX));
+    }
+
+    #[test]
+    fn a_returned_line_cut_short_is_not_a_result() {
+        // The status read stopped in the middle of the result, so the line has no newline and is not a result.
+        assert_eq!(
+            classify("loaded\nreturned 12", Some(0)),
+            Outcome::EndedItself(0)
+        );
+    }
+
+    #[test]
+    fn a_loaded_line_cut_short_is_not_loaded() {
+        assert_eq!(classify("loaded", Some(3)), Outcome::NotLoaded);
+    }
+
+    #[test]
+    fn a_crash_before_the_loaded_line_is_a_child_crash() {
+        assert_eq!(
+            classify("", Some(0xC000_0005_u32.cast_signed())),
+            Outcome::ChildCrashed(0xC000_0005)
+        );
+    }
+
+    #[test]
+    fn a_missing_exit_code_before_the_loaded_line_is_a_child_crash() {
+        assert_eq!(classify("", None), Outcome::ChildCrashed(u32::MAX));
+    }
+
+    #[test]
+    fn a_returned_line_without_a_loaded_line_still_counts_as_started() {
+        assert_eq!(
+            classify("returned 7\n", Some(0xC000_0005_u32.cast_signed())),
+            Outcome::Crashed(0xC000_0005)
+        );
     }
 
     #[test]
