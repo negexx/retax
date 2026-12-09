@@ -1,3 +1,9 @@
+#![allow(
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    reason = "the helpers lay out test tables at constant offsets and slice the image they build; a bad offset is a test bug that should panic"
+)]
+
 mod common;
 
 use common::{
@@ -176,7 +182,7 @@ fn header_only_blocks_are_dropped_and_bounded_by_the_directory() {
     }
     image.set_dir(5, RELOC_BLOCK, 4096);
     let pe = parse(&image.bytes).expect("image parses");
-    assert!(pe.relocations.is_empty());
+    assert_eq!(pe.relocations, Vec::new());
 }
 
 #[test]

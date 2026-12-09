@@ -1,5 +1,12 @@
 //! End-to-end tests for `retax inspect`. Each test builds its folders under the target temp directory.
 
+#![allow(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "the helpers fail the test with a panic when a setup step or the test program fails"
+)]
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -228,7 +235,7 @@ fn missing_out_is_a_usage_error() {
     let output = inspect(&root, &[path_str(&folder)]);
 
     assert_eq!(output.status.code(), Some(2));
-    assert!(!stderr(&output).is_empty());
+    assert_ne!(stderr(&output), "");
 }
 
 #[test]

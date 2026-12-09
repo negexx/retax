@@ -54,7 +54,7 @@ pub struct PeFile {
     // Later steps add fields here.
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DataDirectory {
     pub rva: u32,
     pub size: u32,
@@ -106,6 +106,12 @@ struct OptionalHeader {
 }
 
 /// Parses a PE32+ image. Every read is bounds-checked, and no allocation is sized from a value in the file.
+///
+/// # Errors
+///
+/// Returns the first problem found, as a `PeError`: a bad signature, a machine or format that is not
+/// supported, a header, table or name that is truncated or malformed, a range that maps outside the
+/// image, or a count over its limit.
 pub fn parse(bytes: &[u8]) -> Result<PeFile, PeError> {
     let mut view = View::new(bytes);
     let coff = read_coff_header(&view)?;
@@ -293,8 +299,8 @@ fn section_name(raw: [u8; 8]) -> String {
 impl PeFile {
     /// Data directory `index`, or `None` if it is out of range or empty (RVA or size is 0).
     fn dir(&self, index: usize) -> Option<DataDirectory> {
-        let directory = self.data_directories.get(index)?;
-        (directory.rva != 0 && directory.size != 0).then(|| directory.clone())
+        let directory = *self.data_directories.get(index)?;
+        (directory.rva != 0 && directory.size != 0).then_some(directory)
     }
 }
 

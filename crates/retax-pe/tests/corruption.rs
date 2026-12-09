@@ -2,7 +2,7 @@
 //! thread. It fails on a panic, on a hang, and on a result that `Case::must_succeed` forbids:
 //!
 //! - Every truncation must be an error.
-//! - A `SectionCut` is a truncation that also sets the section's SizeOfRawData to the bytes left, so the
+//! - A `SectionCut` is a truncation that also sets the section's `SizeOfRawData` to the bytes left, so the
 //!   readers see the cut. It must be an error exactly when it removes a byte a reader needs. The last such
 //!   byte is at file offset 0x3417: the exception table is 24 bytes at RVA 0x3400, and the section maps
 //!   RVA to file offset, so it ends at 0x3418. The other readers need bytes only up to 0x300E (relocation
@@ -14,6 +14,14 @@
 //! `target/tmp/`, which is `CARGO_TARGET_TMPDIR`. Each sweep writes `<test name>.case` there before every
 //! parse, so that file names the input that was running. It holds the case's description, and
 //! `full_image()` rebuilds the input from it.
+
+#![allow(
+    clippy::arithmetic_side_effects,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    reason = "the sweep helpers fail by panicking, and they index the image they build; a bad index is a test bug that should panic"
+)]
 
 mod common;
 
@@ -39,7 +47,7 @@ const WORD_VALUES: [u32; 3] = [0xFFFF_FFFF, 0x8000_0000, 0x7FFF_FFFF];
 /// File offset where the section's raw data starts in `full_image()`, which is also its RVA.
 const SECTION_START: usize = 0x1000;
 
-/// File offset of the section's SizeOfRawData field.
+/// File offset of the section's `SizeOfRawData` field.
 const SIZE_OF_RAW_DATA: usize = SECTION_TABLE as usize + 16;
 
 /// The exception directory's size, as `common::write_exceptions` sets it.
@@ -57,7 +65,7 @@ enum Case {
     /// The first `len` bytes of the image. The section still claims its full raw size, so the
     /// section data check rejects every such cut before any reader runs.
     Truncated { len: usize },
-    /// The first `len` bytes of the image, with SizeOfRawData set to the raw data that remains.
+    /// The first `len` bytes of the image, with `SizeOfRawData` set to the raw data that remains.
     SectionCut { len: usize },
     /// The image with the byte at `offset` replaced by `value`.
     Corrupted { offset: usize, value: u8 },
@@ -126,10 +134,10 @@ type Outcome = Result<bool, String>;
 /// or returns a result that `Case::must_succeed` forbids. The worker sends one outcome per case, in
 /// order, so the case with no outcome when the timeout expires is the one that hangs. Before each
 /// parse, the worker writes the case to `<test>.case` in `CARGO_TARGET_TMPDIR`.
-fn sweep(test: &str, image: Vec<u8>, cases: Vec<Case>) {
+fn sweep(test: &str, image: Vec<u8>, cases: &[Case]) {
     let record_path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{test}.case"));
     let (tx, rx) = mpsc::channel::<Outcome>();
-    let worker_cases = cases.clone();
+    let worker_cases = cases.to_vec();
     thread::spawn(move || {
         let mut record = File::create(&record_path).expect("the case file can be created");
         for case in worker_cases {
@@ -143,7 +151,7 @@ fn sweep(test: &str, image: Vec<u8>, cases: Vec<Case>) {
         }
     });
 
-    for &case in &cases {
+    for &case in cases {
         match rx.recv_timeout(HANG_TIMEOUT) {
             Ok(Err(message)) => panic!("parse panicked on {case}: {message}"),
             Ok(Ok(accepted)) => match case.must_succeed() {
@@ -187,40 +195,40 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
 #[test]
 fn every_truncation_is_an_error() {
     let image = full_image().bytes;
-    let cases = (0..image.len())
+    let cases: Vec<Case> = (0..image.len())
         .map(|len| Case::Truncated { len })
         .collect();
-    sweep("every_truncation_is_an_error", image, cases);
+    sweep("every_truncation_is_an_error", image, &cases);
 }
 
 #[test]
 fn section_cut_is_an_error_only_below_the_last_needed_byte() {
     let image = full_image().bytes;
-    let cases = (SECTION_START..=image.len())
+    let cases: Vec<Case> = (SECTION_START..=image.len())
         .map(|len| Case::SectionCut { len })
         .collect();
     sweep(
         "section_cut_is_an_error_only_below_the_last_needed_byte",
         image,
-        cases,
+        &cases,
     );
 }
 
 #[test]
 fn single_byte_corruptions_never_panic_or_hang() {
     let image = full_image().bytes;
-    let cases = (0..image.len())
+    let cases: Vec<Case> = (0..image.len())
         .flat_map(|offset| CORRUPT_VALUES.map(|value| Case::Corrupted { offset, value }))
         .collect();
-    sweep("single_byte_corruptions_never_panic_or_hang", image, cases);
+    sweep("single_byte_corruptions_never_panic_or_hang", image, &cases);
 }
 
 #[test]
 fn word_overwrites_never_panic_or_hang() {
     let image = full_image().bytes;
-    let cases = (0..image.len())
+    let cases: Vec<Case> = (0..image.len())
         .step_by(4)
         .flat_map(|offset| WORD_VALUES.map(|value| Case::Word { offset, value }))
         .collect();
-    sweep("word_overwrites_never_panic_or_hang", image, cases);
+    sweep("word_overwrites_never_panic_or_hang", image, &cases);
 }

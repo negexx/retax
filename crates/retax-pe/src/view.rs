@@ -106,7 +106,7 @@ impl<'a> View<'a> {
         let section = self.sections.iter().find(|section| {
             let start = u64::from(section.virtual_address);
             let span = u64::from(section.virtual_size.max(section.raw_size));
-            (start..start + span).contains(&rva)
+            (start..start.saturating_add(span)).contains(&rva)
         })?;
         let delta = rva.checked_sub(u64::from(section.virtual_address))?;
         let offset = u64::from(section.raw_offset).checked_add(delta)?;
@@ -221,7 +221,10 @@ mod tests {
         let mut bytes = vec![b'a'; 0x10 + len + 1];
         bytes[0x10 + len] = 0;
         let mut view = View::new(&bytes);
-        view.set_layout(BASE, bytes.len() as u32);
+        view.set_layout(
+            BASE,
+            u32::try_from(bytes.len()).expect("test image fits in 32 bits"),
+        );
         let name = view
             .name_at(0x10, "export name")
             .expect("name fits the limit");
@@ -234,7 +237,10 @@ mod tests {
         let mut bytes = vec![b'a'; 0x10 + len + 1];
         bytes[0x10 + len] = 0;
         let mut view = View::new(&bytes);
-        view.set_layout(BASE, bytes.len() as u32);
+        view.set_layout(
+            BASE,
+            u32::try_from(bytes.len()).expect("test image fits in 32 bits"),
+        );
         assert_eq!(
             view.name_at(0x10, "export name"),
             Err(PeError::UnterminatedName {
@@ -267,9 +273,13 @@ mod tests {
         let mut bytes = vec![0x80u8; 0x10 + len + 1];
         bytes[0x10 + len] = 0;
         let mut view = View::new(&bytes);
-        view.set_layout(BASE, bytes.len() as u32);
+        view.set_layout(
+            BASE,
+            u32::try_from(bytes.len()).expect("test image fits in 32 bits"),
+        );
         // The raw length fits in what is left of the budget, but the stored length does not.
-        view.name_bytes = MAX_TOTAL_NAME_BYTES - len as u32;
+        view.name_bytes =
+            MAX_TOTAL_NAME_BYTES - u32::try_from(len).expect("len is a small test length");
         assert_eq!(
             view.name_at(0x10, "export name"),
             Err(PeError::TooMany {

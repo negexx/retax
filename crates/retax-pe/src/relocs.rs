@@ -6,7 +6,7 @@ use crate::{MAX_RELOCATIONS, PeFile};
 
 /// Directory index of the base relocation table.
 const BASE_RELOCATION_DIRECTORY: usize = 5;
-/// The PageRVA and SizeOfBlock fields that start each block.
+/// The `PageRVA` and `SizeOfBlock` fields that start each block.
 const BLOCK_HEADER_SIZE: u32 = 8;
 const ENTRY_SIZE: u64 = 2;
 
@@ -67,7 +67,8 @@ pub(crate) fn read_relocations(
                     limit: MAX_RELOCATIONS,
                 });
             }
-            kept += 1;
+            // The limit check above keeps `kept` below MAX_RELOCATIONS, so this never saturates.
+            kept = kept.saturating_add(1);
             entries.push(Relocation {
                 kind,
                 offset: entry & 0x0FFF,

@@ -171,7 +171,7 @@ fn name_ordinals_are_not_biased_by_ordinal_base() {
     let functions = pe.exports.expect("exports present").functions;
     assert_eq!(functions[0].names, vec!["Exported".to_string()]);
     assert_eq!(functions[0].ordinal, 5);
-    assert!(functions[1].names.is_empty());
+    assert_eq!(functions[1].names, Vec::<String>::new());
 }
 
 #[test]

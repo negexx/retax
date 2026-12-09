@@ -1,3 +1,8 @@
+#![allow(
+    clippy::arithmetic_side_effects,
+    reason = "the helpers lay out small test tables with constant offsets, and an overflow there is a test bug"
+)]
+
 mod common;
 
 use common::{A_INT, DELAY_DESCRIPTOR, IMPORT_DESCRIPTOR, SECTION_TABLE, TestImage, write_imports};

@@ -149,7 +149,8 @@ fn read_thunks(
             read_hint_name(view, thunk)?
         };
         entries.push(entry);
-        *total += 1;
+        // check_room above keeps the total below MAX_TOTAL_IMPORTS, so this never reaches usize::MAX.
+        *total = total.saturating_add(1);
         rva = next_rva(rva, THUNK_SIZE, "import thunk")?;
     }
 }

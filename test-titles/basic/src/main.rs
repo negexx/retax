@@ -29,7 +29,7 @@ static FUNCTIONS: [unsafe extern "system" fn() -> u32; 3] =
 
 #[unsafe(no_mangle)]
 pub extern "system" fn start() -> u32 {
-    let mut total = unsafe { XGameRuntimeInitialize() } as u32;
+    let mut total = unsafe { XGameRuntimeInitialize() }.cast_unsigned();
     let functions = unsafe { core::ptr::read_volatile(&raw const FUNCTIONS) };
     for function in functions {
         total = total.wrapping_add(unsafe { function() });

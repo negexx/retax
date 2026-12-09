@@ -1,4 +1,9 @@
-#![allow(dead_code)]
+#![allow(dead_code, reason = "each test file uses only some of these helpers")]
+#![allow(
+    clippy::arithmetic_side_effects,
+    clippy::indexing_slicing,
+    reason = "the helpers write at fixed offsets into a test image, and a bad offset is a test bug that should panic"
+)]
 
 pub const IMAGE_BASE: u64 = 0x1_4000_0000;
 
@@ -66,8 +71,8 @@ impl TestImage {
         self.bytes[start..start + data.len()].copy_from_slice(data);
     }
 
-    pub fn set_dir(&mut self, index: usize, rva: u32, size: u32) {
-        let at = DIRECTORIES + 8 * index as u32;
+    pub fn set_dir(&mut self, index: u32, rva: u32, size: u32) {
+        let at = DIRECTORIES + 8 * index;
         self.put_u32(at, rva);
         self.put_u32(at + 4, size);
     }
@@ -75,7 +80,7 @@ impl TestImage {
 
 /// Import descriptor array: `a.dll`, then the all-zero terminator.
 pub const IMPORT_DESCRIPTOR: u32 = 0x1000;
-/// `a.dll`'s OriginalFirstThunk table: `Foo` by name, then ordinal 7.
+/// `a.dll`'s `OriginalFirstThunk` table: `Foo` by name, then ordinal 7.
 pub const A_INT: u32 = 0x1100;
 /// Delay descriptor array: `d.dll`, then the all-zero terminator.
 pub const DELAY_DESCRIPTOR: u32 = 0x1300;
@@ -110,11 +115,11 @@ pub fn write_imports(image: &mut TestImage) {
 
 /// Export directory of `write_exports`. Its Base is 5 and it has 3 functions and 1 name.
 pub const EXPORT_DIRECTORY: u32 = 0x2000;
-/// AddressOfFunctions table of `write_exports`.
+/// `AddressOfFunctions` table of `write_exports`.
 pub const EXPORT_FUNCTIONS: u32 = 0x2040;
-/// AddressOfNames table of `write_exports`.
+/// `AddressOfNames` table of `write_exports`.
 pub const EXPORT_NAMES: u32 = 0x2050;
-/// AddressOfNameOrdinals table of `write_exports`.
+/// `AddressOfNameOrdinals` table of `write_exports`.
 pub const EXPORT_NAME_ORDINALS: u32 = 0x2060;
 
 /// Writes an export directory for `e.dll` at 0x2000 and sets directory 0 to it with size 0x800, but

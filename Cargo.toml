@@ -9,3 +9,14 @@ version = "0.1.0"
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+indexing_slicing = "warn"
+panic = "warn"
+arithmetic_side_effects = "warn"
+allow_attributes_without_reason = "warn"
+# Names such as name_rva and names_rva mirror two different PE fields, so the similar-names lint is wrong here.
+similar_names = "allow"

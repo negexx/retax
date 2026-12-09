@@ -1,0 +1,6 @@
+# Test functions and #[cfg(test)] modules may fail loudly. Helper functions in integration tests are
+# not covered by these keys; their test files allow the lints they need, with a reason.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-panic-in-tests = true

@@ -1,3 +1,8 @@
+#![allow(
+    clippy::arithmetic_side_effects,
+    reason = "the helper lays out test callbacks at constant offsets, and an overflow there is a test bug"
+)]
+
 mod common;
 
 use common::{IMAGE_BASE, SECTION_TABLE, TLS_DIRECTORY, TestImage, write_tls};

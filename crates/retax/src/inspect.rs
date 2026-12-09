@@ -193,7 +193,8 @@ fn is_pe_file(path: &Path) -> bool {
     };
     let lower = name.to_lowercase();
     let trimmed = lower.trim_end_matches(['.', ' ']);
-    trimmed.ends_with(".exe") || trimmed.ends_with(".dll")
+    // The extension is the text after the last dot, so a name that is only `.dll` still counts.
+    matches!(trimmed.rsplit_once('.'), Some((_, "exe" | "dll")))
 }
 
 fn inspect_file(path: &Path, relative_path: String, max_len: u64) -> FileReport {
