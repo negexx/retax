@@ -63,7 +63,7 @@ pub struct Slot {
 
 /// Finds an address for each import in `pe`, and the slot that holds it. Entry `i` of a library goes to the
 /// slot at `address_table_rva + 8 * i`. A stand-in answers an import first. Otherwise `system` is asked, but
-/// only about a plain library name: one with no `\`, `/`, `:` or NUL, and at most 255 UTF-16 units. Writing
+/// only about a plain library name (see `is_plain_library_name`). Writing
 /// the slots is left to `write_slots`.
 ///
 /// # Errors
