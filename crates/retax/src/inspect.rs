@@ -37,18 +37,33 @@ pub fn run(folder: &Path, out: &Path) -> Result<usize, String> {
     Ok(report.files.len())
 }
 
+/// Writes the report with the guard, and with hooks that do nothing.
+fn check_and_write_report(folder: &Path, out: &Path, bytes: &[u8]) -> Result<(), String> {
+    check_and_write_report_with(folder, out, bytes, || {}, || {})
+}
+
 /// Checks `out`, holds the folder the report is written to, checks `out` again and requires the
 /// same result, then writes `bytes` to the path that check returned. The scan before this call can
 /// take long, and a folder on the way to `out` can be replaced by a junction during it. While the
 /// hold is open, that folder and its parent cannot be renamed or removed. Writing to the checked
-/// path, never to `out`, keeps the report out of the folder.
-fn check_and_write_report(folder: &Path, out: &Path, bytes: &[u8]) -> Result<(), String> {
+/// path, never to `out`, keeps the report out of the folder. `before_hold` runs after the first
+/// check and `before_write` after the second; the tests use them to change the folder at those
+/// points.
+fn check_and_write_report_with(
+    folder: &Path,
+    out: &Path,
+    bytes: &[u8],
+    before_hold: impl FnOnce(),
+    before_write: impl FnOnce(),
+) -> Result<(), String> {
     let path = check_out_path(folder, out)?;
     let dir = path.parent().ok_or("output path has no parent")?;
+    before_hold();
     let _held = hold_folder(dir).map_err(|err| format!("cannot write report: {err}"))?;
     if check_out_path(folder, out)? != path {
         return Err("output path changed during the run".to_string());
     }
+    before_write();
     write_report(&path, bytes).map_err(|err| format!("cannot write report: {err}"))
 }
 
@@ -418,6 +433,85 @@ mod tests {
         );
         assert!(written.is_ok(), "{written:?}");
         cleanup.unwrap();
+    }
+
+    /// A path as `mklink` reads it. Its switches begin with `/`, so each `/` in a path is made `\`.
+    fn mklink_path(path: &Path) -> String {
+        path.to_string_lossy().replace('/', "\\")
+    }
+
+    #[test]
+    fn junction_put_in_place_of_the_output_folder_is_refused_and_nothing_is_written() {
+        let root = scratch_dir("guard_junction");
+        let folder = root.join("folder");
+        let reports = root.join("reports");
+        fs::create_dir_all(&folder).unwrap();
+        fs::create_dir_all(&reports).unwrap();
+        fs::write(folder.join("a.dll"), b"x").unwrap();
+        let out = reports.join("report.json");
+
+        let result = check_and_write_report_with(
+            &folder,
+            &out,
+            b"{}",
+            || {
+                fs::remove_dir(&reports).unwrap();
+                let made = process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(mklink_path(&reports))
+                    .arg(mklink_path(&folder))
+                    .output()
+                    .unwrap();
+                assert!(made.status.success(), "mklink failed");
+            },
+            || {},
+        );
+
+        let entries = fs::read_dir(&folder).unwrap().count();
+        fs::remove_dir(&reports).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        assert!(
+            matches!(&result, Err(err) if err == "output path changed during the run"
+                || err == "--out must be outside the inspected folder"),
+            "{result:?}"
+        );
+        assert_eq!(
+            entries, 1,
+            "something was written under the inspected folder"
+        );
+    }
+
+    #[test]
+    fn output_folder_cannot_be_renamed_while_the_report_is_written() {
+        let root = scratch_dir("guard_rename");
+        let folder = root.join("folder");
+        let reports = root.join("reports");
+        fs::create_dir_all(&folder).unwrap();
+        fs::create_dir_all(&reports).unwrap();
+        fs::write(folder.join("a.dll"), b"x").unwrap();
+        let out = reports.join("report.json");
+        let mut renamed = None;
+
+        let result = check_and_write_report_with(
+            &folder,
+            &out,
+            b"{}",
+            || {},
+            || {
+                renamed = Some(fs::rename(&reports, root.join("moved")));
+            },
+        );
+
+        let written = out.is_file();
+        let moved = root.join("moved").exists();
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(result, Ok(()));
+        assert!(
+            matches!(renamed, Some(Err(_))),
+            "the output folder was renamed: {renamed:?}"
+        );
+        assert!(written, "the report was not written");
+        assert!(!moved);
     }
 
     #[test]
