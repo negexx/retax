@@ -119,7 +119,7 @@ fn an_end_before_the_start_is_refused() {
 }
 
 #[test]
-fn a_start_or_end_below_the_image_base_is_refused() {
+fn a_start_below_the_image_base_is_refused() {
     let cases = [
         directory(BASE - 0x10, BASE + 0x2018, BASE + 0x2020, 0, Vec::new()),
         directory(BASE - 0x20, BASE - 0x10, BASE + 0x2020, 0, Vec::new()),
@@ -133,11 +133,38 @@ fn a_start_or_end_below_the_image_base_is_refused() {
 }
 
 #[test]
+fn a_valid_start_with_an_end_below_the_image_base_is_refused() {
+    for end in [BASE - 0x10, BASE - 1] {
+        assert_eq!(
+            plan_for(directory(BASE + 0x2010, end, BASE + 0x2020, 0, Vec::new())),
+            Err(LoadError::OutOfBounds("per-thread data")),
+            "end VA {end:#x}"
+        );
+    }
+}
+
+#[test]
 fn a_va_whose_rva_does_not_fit_in_32_bits_is_refused_rather_than_truncated() {
     // Truncated to 32 bits, this start would be RVA 0x2010, which lies inside the image.
     let tls = directory(
         BASE + 0x1_0000_2010,
         BASE + 0x2018,
+        BASE + 0x2020,
+        0,
+        Vec::new(),
+    );
+    assert_eq!(
+        plan_for(tls),
+        Err(LoadError::OutOfBounds("per-thread data"))
+    );
+}
+
+#[test]
+fn a_valid_start_with_an_end_whose_rva_does_not_fit_in_32_bits_is_refused_rather_than_truncated() {
+    // Truncated to 32 bits, this end would be RVA 0x2018, which lies inside the image.
+    let tls = directory(
+        BASE + 0x2010,
+        BASE + 0x1_0000_2018,
         BASE + 0x2020,
         0,
         Vec::new(),

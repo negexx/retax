@@ -30,7 +30,8 @@ const FILE_ALIGNMENT: u32 = 0x200;
 /// The helper DLL's bytes. Its one section holds the TLS directory, the index slot, a relocation block
 /// for the directory's three address fields, `template`, and an empty import directory after the
 /// template. It was observed that Windows assigned no TLS slot until the import directory was added.
-/// `characteristics` goes into the directory unchanged.
+/// `characteristics` goes into the directory unchanged. The template must already hold its zero-fill bytes,
+/// and the directory's `SizeOfZeroFill` is written as 0.
 ///
 /// # Errors
 ///
@@ -191,7 +192,8 @@ pub struct TlsPlan {
     /// The data that each thread starts with: the image's bytes from the directory's start to its end,
     /// then the zero fill.
     pub template: Vec<u8>,
-    /// The RVA of the index slot, where Windows writes the program's slot number when it loads the program.
+    /// The RVA of the program's index slot. Windows assigns the slot number to the helper DLL, and retax writes
+    /// it into this location after the program is laid out.
     pub index_rva: u32,
     /// The RVAs of the thread routines, in the order that the directory lists them.
     pub callback_rvas: Vec<u32>,
@@ -225,7 +227,8 @@ pub fn tls_plan(pe: &PeFile, image: &[u8]) -> Result<Option<TlsPlan>, LoadError>
 
     let index_rva =
         rva_of(tls.address_of_index_va, base).ok_or(LoadError::OutOfBounds("per-thread index"))?;
-    // Windows writes the program's slot number into these four bytes when it loads the program.
+    // Windows assigns the slot number to the helper DLL, and retax writes it into these four bytes after the
+    // program is laid out.
     bytes_at(image, index_rva, 4).ok_or(LoadError::OutOfBounds("per-thread index"))?;
 
     let mut callback_rvas = Vec::with_capacity(tls.callbacks.len());
@@ -235,11 +238,8 @@ pub fn tls_plan(pe: &PeFile, image: &[u8]) -> Result<Option<TlsPlan>, LoadError>
         callback_rvas.push(rva);
     }
 
-    // Two 32-bit sizes always fit in 64 bits, so the sum cannot overflow. The addition is checked anyway,
-    // and an overflow would be refused.
-    let total = u64::from(data_len)
-        .checked_add(u64::from(tls.size_of_zero_fill))
-        .ok_or_else(|| over_limit(u64::MAX))?;
+    // Two 32-bit sizes always fit in 64 bits, so the saturating sum is the exact sum.
+    let total = u64::from(data_len).saturating_add(u64::from(tls.size_of_zero_fill));
     if total > u64::from(MAX_TLS_TEMPLATE) {
         return Err(over_limit(total));
     }
