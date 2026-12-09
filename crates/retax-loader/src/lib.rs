@@ -13,6 +13,7 @@ mod imports;
 mod memory;
 mod modules;
 mod process;
+mod stop;
 mod threads;
 mod tls;
 
@@ -24,6 +25,7 @@ pub use imports::{
 };
 pub use modules::{FindLibrary, MAX_MODULES, discovery_names, module_names};
 pub use process::{Loaded, load, load_with_libraries, quiet_crash_dialogs};
+pub use stop::end_now;
 pub use threads::{
     DllEntry, HelperTls, TlsRoutine, forward_thread_events, load_helper, run_stop_routines,
     thread_events_open,
