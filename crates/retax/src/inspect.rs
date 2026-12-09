@@ -50,9 +50,9 @@ fn check_and_write_report(folder: &Path, out: &Path, bytes: &[u8]) -> Result<(),
     write_report(&path, bytes).map_err(|err| format!("cannot write report: {err}"))
 }
 
-/// Opens `dir` without sharing delete. While the file is open, `dir` and its ancestors cannot be
-/// renamed or removed, because a rename or delete needs a handle that allows it. Files inside `dir`
-/// can still be written and renamed.
+/// Opens `dir` without sharing delete. While the file is open, `dir` and the folders above it cannot
+/// be renamed, and `dir` cannot be removed, because those need a handle that allows delete. Files
+/// inside `dir` can still be written and renamed.
 fn hold_folder(dir: &Path) -> io::Result<fs::File> {
     fs::OpenOptions::new()
         .read(true)
@@ -353,24 +353,29 @@ mod tests {
     }
 
     #[test]
-    fn held_folder_and_its_parent_cannot_be_renamed_until_the_guard_is_dropped() {
-        let root = scratch_dir("held_folder");
-        let parent = root.join("parent");
+    fn held_folder_and_its_ancestors_cannot_be_renamed_or_removed_until_the_guard_is_dropped() {
+        let base = scratch_dir("held_folder");
+        let tree = base.join("tree");
+        let parent = tree.join("parent");
         let dir = parent.join("dir");
         fs::create_dir_all(&dir).unwrap();
         let guard = hold_folder(&dir).unwrap();
 
-        assert!(fs::rename(&dir, root.join("moved_dir")).is_err());
-        assert!(fs::rename(&parent, root.join("moved_parent")).is_err());
+        assert!(fs::rename(&dir, tree.join("moved_dir")).is_err());
+        assert!(fs::rename(&parent, tree.join("moved_parent")).is_err());
+        assert!(fs::rename(&tree, base.join("moved_tree")).is_err());
+        assert!(fs::remove_dir(&dir).is_err());
         write_report(&dir.join("report.json"), b"{}").unwrap();
         assert!(dir.join("report.json").is_file());
 
         drop(guard);
-        let renamed_dir = fs::rename(&dir, root.join("moved_dir"));
-        let renamed_parent = fs::rename(&parent, root.join("moved_parent"));
-        fs::remove_dir_all(&root).unwrap();
+        let renamed_dir = fs::rename(&dir, tree.join("moved_dir"));
+        let renamed_parent = fs::rename(&parent, tree.join("moved_parent"));
+        let renamed_tree = fs::rename(&tree, base.join("moved_tree"));
+        fs::remove_dir_all(&base).unwrap();
         assert!(renamed_dir.is_ok(), "{renamed_dir:?}");
         assert!(renamed_parent.is_ok(), "{renamed_parent:?}");
+        assert!(renamed_tree.is_ok(), "{renamed_tree:?}");
     }
 
     #[test]
