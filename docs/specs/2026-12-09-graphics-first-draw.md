@@ -63,8 +63,17 @@ Rejected: returning the PC objects themselves, because console objects have meth
 | What | Source |
 |---|---|
 | PC Direct3D 12 calls and objects | Microsoft's public documentation and DirectX-Headers (MIT) |
-| Console-only calls and differences | Mostly observing the owner's own copy of the game on their PC, written down in words. Microsoft's detailed pages for these calls [need an NDA](https://docs.xbox.com/nda/nda-topic-directory); a few public pages name some of them, and only those may be used |
-| Never | NDA pages, the console SDK, game bytes, addresses or disassembly, other projects' code |
+| Console-only calls and differences | Mostly observing the owner's own copy of the game on their PC, which includes reading its code there, written down in words. Microsoft's detailed pages for these calls [need an NDA](https://docs.xbox.com/nda/nda-topic-directory); a few public pages name some of them, and only those may be used |
+| Never a source | NDA pages, the console SDK, other projects' code |
+| Never in the repository | Game bytes, addresses or disassembly |
+
+**Observed on 2026-12-09** (agreed with the owner: read the device setup in the game's code, locally). The code is plain, not packed. Nothing was run.
+
+- `D3D12XboxCreateDevice` takes four arguments: no adapter, a console-only parameter structure, an interface ID and the place for the device. It returns an `HRESULT`, negative on failure.
+- The interface ID it asks for is the PC's `ID3D12Device11`. The command queue, command allocator, descriptor heap and command signature are also asked for by their PC IDs. The command list is created by a console-only method, which asks for an ID that is not a PC one.
+- These methods are at their PC positions: `Release`; on the device `CreateCommandQueue`, `CreateCommandAllocator`, `CreateDescriptorHeap`, `GetDescriptorHandleIncrementSize`, `GetCustomHeapProperties` and `CreateCommandSignature`; on the command list `Close`; on the descriptor heap the two heap start methods. The queue and heap descriptions are laid out as on the PC.
+- **Returned values are passed differently from the PC.** The console's methods follow the plain C rule: a descriptor handle comes back directly as the return value, and for a larger structure the caller passes the result's place first and the object second.
+- The console adds methods after the PC's: positions 48, 49, 73 and 79 on the device, and 131 and 132 on the command list.
 
 **Performance target machine** (decided with the owner): this PC, which has a Ryzen 5 5600, a Radeon RX 6650 XT with 8 GB and 16 GB of RAM. A title is to be told it runs on a Series S, which [gives games about 8 GB of its 10 GB](https://www.windowscentral.com/gaming/xbox/microsoft-game-development-kit-update-can-improve-performance-on-xbox-series-s).
 
@@ -79,7 +88,7 @@ Nothing. Slice 3 (issue 5) is not needed, because the test program has no DLL be
 | Risk | Mitigation |
 |---|---|
 | The console orders methods differently from the PC, and the test program shares retax's wrong assumption, so the test still passes | Each method's source note says "observed" or "assumed from PC"; an unimplemented position stops the run instead of doing something else |
-| The undocumented parameters of `D3D12XboxCreateDevice` are wrong | Take them from the observed call in the owner's game; retax reads only the interface asked for and writes only the result |
+| The undocumented parameters of `D3D12XboxCreateDevice` are wrong | Taken from the game's own call (see above); retax reads only the interface asked for and writes only the result |
 | Direct3D 12 cannot express a console behaviour a title needs | Graphics code stays in one crate; the choice is revisited with Vulkan as the fallback |
 | A console program shares its memory with the GPU, and Microsoft limits Direct3D 12's way of doing that to diagnostics | This slice does not use it. The memory-handling slice measures it and decides, with copying the data or Vulkan as the other ways |
 | This PC is too small for a title, even as a Series S, or the owner's copy has no Series S mode | Accepted for now; checked when real frames can be timed |

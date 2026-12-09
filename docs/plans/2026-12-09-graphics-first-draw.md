@@ -5,36 +5,40 @@ Plan check: claude-opus-5-5 (medium); 3 blockers and 3 majors fixed in steps 1, 
 
 Implementer (owner's rule, replaces the spec's risk line "a step Haiku fails twice moves to Sonnet"): Haiku by default; `sonnet` at effort `high` for a step that changes unsafe code, or after Haiku fails a step's check once. Review fixes always go to Haiku.
 
-## Assumptions about the console (not observed)
+## What is known about the console, and what is assumed
 
-retax cannot run the game as far as creating a device yet, so nothing about the console calls can be watched. The slice runs on the assumptions below. The test program shares each one, so it cannot catch a wrong one. An unimplemented position stops the run and names the object and position, and an unknown interface ID stops the run and prints it; those two are how a later slice watches. Disassembly is never a source.
+The spec's "Observed on 2026-12-09" list is the source: read from the game's device setup code, nothing was run. It changed this plan in three places (struct returns, table size, device interface ID). Disassembly never enters the repository.
+
+Observed: the device call's four arguments; PC interface IDs for the device (`ID3D12Device11`), queue, allocator, heap and command signature; the PC positions of `Release`, `CreateCommandQueue` 8, `CreateCommandAllocator` 9, `CreateDescriptorHeap` 14, `GetDescriptorHandleIncrementSize` 15, `GetCustomHeapProperties` 26, `CreateCommandSignature` 41, command list `Close` 9, heap starts 9 and 10; the plain C rule for returned values.
+
+Still assumed from the PC, and the test program shares each assumption, so it cannot catch a wrong one:
 
 | # | Assumed | If wrong |
 |---|---|---|
-| 1 | `D3D12XboxCreateDevice` takes four arguments shaped like the PC's `D3D12CreateDevice`; the third is the interface ID, the fourth receives the device, nothing reads the first two | The game crashes on its first device call |
-| 2 | Titles ask for the PC's interface IDs | The run stops and prints the ID |
-| 3 | Method positions, description structures, blob methods and the hidden-pointer return of a structure are as on the PC | Calls can go wrong silently (the spec's first risk) |
+| 1 | The other positions the test program uses (device 10, 12, 16, 20, 27, 36; the other list, queue, resource and fence methods) | Calls can go wrong silently (the spec's first risk) |
+| 2 | The other description structures and the blob's methods are as on the PC | The same |
+| 3 | PC interface IDs for the other objects. The game's command list is made by a console-only method with a non-PC ID, so position 12 is the least certain | The run stops and prints the ID, or names the position |
 | 4 | A title touches a graphics object only through its method table | retax's own fields are overwritten |
 
 ## Approach
 
 A new crate, `crates/retax-gpu`, holds every object the program gets. Each is a heap block (`#[repr(C)]`):
 
-- offset 0: a pointer to a static method table of 128 8-byte entries;
+- offset 0: a pointer to a static method table of 512 8-byte entries;
 - then an `AtomicU32` reference count and the function that frees this block as its real type;
 - then the PC interface it owns (a `windows` crate type).
 
-**Positions.** Position N is at byte 8·N, numbered as in the PC header `d3d12.h` (Windows Kits 10.0.26100). Device: 44 positions, `CreateFence` = 36. Command list: 60. Descriptor heap `GetCPUDescriptorHandleForHeapStart` = 9. Resource `Map`/`Unmap` = 8/9. Fence `GetCompletedValue`/`SetEventOnCompletion` = 8/9. Queue `ExecuteCommandLists`/`Signal` = 10/14.
+**Positions.** Position N is at byte 8·N, numbered as in the PC header `d3d12.h` (Windows Kits 10.0.26100). Device: 44 PC positions, `CreateFence` = 36. Command list: 60 PC positions. Descriptor heap `GetCPUDescriptorHandleForHeapStart` = 9. Resource `Map`/`Unmap` = 8/9. Fence `GetCompletedValue`/`SetEventOnCompletion` = 8/9. Queue `ExecuteCommandLists`/`Signal` = 10/14.
 
-**Unimplemented positions.** Every position retax does not implement, up to 127, holds `stop::<N>`. It finds the kind by comparing the table pointer in `this` with the known tables, and stops with "`<object> method <N> is not implemented`". The table has 128 entries because console tables may be longer than the PC's.
+**Unimplemented positions.** Every position retax does not implement, up to 511, holds `stop::<N>`. It finds the kind by comparing the table pointer in `this` with the known tables, and stops with "`<object> method <N> is not implemented`". The table has 512 entries because the console's tables are longer than the PC's: position 132 is the highest the game was seen to use.
 
 **The stop.** It prints to stderr and never returns. In the child, the command's hook writes a `stopped` line to the status file, prints `error: <message>` and calls `process::exit(4)` (`ExitProcess`, so the DLL end calls still run, ADR 0004). With no hook set (crate tests), it exits with code 4.
 
 **Inside a loaded program.** Stand-ins run on the program's threads. They never panic or unwind (a panic in an `extern "system"` function aborts and is reported as a crash). They may allocate and print, with `let _ = writeln!(io::stderr(), ...)` because `eprintln!` panics when stderr cannot be written. They never return to the program after a stop.
 
-**Methods that return a structure** use MSVC's x64 member-function rule: `extern "system" fn(this, out: *mut T) -> *mut T`, write `*out`, return `out`, as `d3d12.h` declares it. The `windows` crate's table field for the same method returns nothing, which is enough to call the PC.
+**Returned values (console rule, not the PC's).** A console method that returns a value follows the plain C rule. A result of 8 bytes, such as a descriptor handle, is the return value: `extern "system" fn(this) -> u64`. A larger one is passed as `fn(out: *mut T, this) -> *mut T`; this slice implements none. retax still calls the PC method the PC way, through the `windows` crate.
 
-**Calling the PC.** Methods call the PC method through its `windows` table field (`Interface::vtable(pc).Method`), so the compiler checks signatures. Every object pointer the program passes is checked: its table pointer must be the expected kind's table, else the run stops; it is then swapped for the PC pointer. Structures that hold objects (pipeline description, barriers, copy locations, the list array) are copied first. Each interface ID asked for is compared with the PC ID of the object retax returns.
+**Calling the PC.** Methods call the PC method through its `windows` table field (`Interface::vtable(pc).Method`), so the compiler checks signatures. Every object pointer the program passes is checked: its table pointer must be the expected kind's table, else the run stops; it is then swapped for the PC pointer. Structures that hold objects (pipeline description, barriers, copy locations, the list array) are copied first. Each interface ID asked for is compared with the PC ID of the object retax returns; for the device, `ID3D12Device` and `ID3D12Device11` are both accepted.
 
 **Device choice.** `--software-device` selects WARP. Otherwise retax uses the first non-software adapter with vendor 0x1002. With none, it prints why and returns `DXGI_ERROR_NOT_FOUND`.
 
@@ -83,16 +87,16 @@ Interface (`GUID`, `HRESULT` from `windows::core`):
 - `pub fn set_device_choice(DeviceChoice)`, `pub fn set_stop_hook(fn(&str) -> !)`: a `OnceLock` each, first call wins.
 - `pub fn amd_adapter_present() -> bool`
 - `pub unsafe fn create_device(choice: DeviceChoice, riid: *const GUID, device: *mut *mut c_void) -> HRESULT`: `CreateDXGIFactory2`, then `EnumAdapters1` + `GetDesc1` + `pick_amd`, or `EnumWarpAdapter`, then `D3D12CreateDevice` at `D3D_FEATURE_LEVEL_12_0`. With no AMD card it prints `error: {NO_AMD_CARD}` and returns `DXGI_ERROR_NOT_FOUND`. Any other PC failure prints `error: cannot create the graphics device: {hresult}` and returns it. `*device` is written only on success.
-- Stand-in: `extern "system" fn d3d12_xbox_create_device(_adapter: *mut c_void, _parameters: *const c_void, riid: *const GUID, device: *mut *mut c_void) -> HRESULT`. Source note: "assumed: four arguments as D3D12CreateDevice; not observed".
+- Stand-in: `extern "system" fn d3d12_xbox_create_device(_adapter: *mut c_void, _parameters: *const c_void, riid: *const GUID, device: *mut *mut c_void) -> HRESULT`. Source note: "observed: four arguments, the third the interface ID, the fourth the result".
 - `kind.rs`: `pub(crate) enum Kind`, with only the variant `Device` in this step (later steps add theirs); `name()`; `table_of(kind) -> *const Table` and `of_table(*const Table) -> Option<Kind>`; `pub(crate) fn stop_message(kind: Kind, position: usize) -> String`: `"{name} method {position} is not implemented"`.
 - `object.rs`:
-  - `type Method = *const ();`, `#[repr(transparent)] struct Table([Method; 128])` with `unsafe impl Sync` (immutable data). Each kind's table is a `static`, so each has its own address.
-  - `const STOPS: [Method; 128]` holds `stop_at::<N> as *const ()`, written out by a macro as 8 rows of 16 (a const loop cannot vary a const generic). `const fn table(implemented: &[(usize, Method)]) -> Table` copies `STOPS` and overwrites the implemented positions in a `while` loop.
+  - `type Method = *const ();`, `#[repr(transparent)] struct Table([Method; 512])` with `unsafe impl Sync` (immutable data). Each kind's table is a `static`, so each has its own address.
+  - `const STOPS: [Method; 512]` holds `stop_at::<N> as *const ()`, written out by nested macros (a const loop cannot vary a const generic). `const fn table(implemented: &[(usize, Method)]) -> Table` copies `STOPS` and overwrites the implemented positions in a `while` loop.
   - `#[repr(C)] struct Header { table: *const Table, refs: AtomicU32, free: unsafe fn(*mut Header) }`, `#[repr(C)] struct Wrapped<T> { header: Header, pc: T }`.
   - `fn wrap<T>(kind, pc: T) -> *mut c_void`: a `Box` with count 1 and `free` set to `free_wrapped::<T>`, which drops the `Box<Wrapped<T>>`.
   - Positions 1 and 2 (`AddRef`/`Release`) are shared by every kind and return the new count. `AddRef` is `fetch_add(1, Relaxed)`. `Release` is `fetch_sub(1, Release)`; when the old count was 1 it does `fence(Acquire)` and calls `free`.
   - `unsafe extern "system" fn stop_at<const N: usize>(this: *const Header) -> !`: reads only the table pointer; one that `of_table` does not know stops with `"method {N} was called on an object retax did not make"`.
-  - `fn check_interface(riid: *const GUID, expected: &GUID, method: &str)`: null or another ID stops with `"{method} was asked for interface {guid:?}, which retax does not make"`.
+  - `fn check_interface(riid: *const GUID, accepted: &[GUID], method: &str)`: null or an ID not in `accepted` stops with `"{method} was asked for interface {guid:?}, which retax does not make"`.
   - The device choice used by `D3D12XboxCreateDevice` is `Amd` when `set_device_choice` was never called.
 - `stop.rs`: `pub(crate) fn stop(message: &str) -> !`: calls the hook, or prints `error: {message}` and calls `process::exit(4)`.
 - Device table in this step: positions 1 and 2.
@@ -103,7 +107,7 @@ Check: `cargo test -p retax-gpu` passes on WARP, covering:
 - `create_device` returns `S_OK` and a non-null pointer; after `set_device_choice(Software)` the `D3D12XboxCreateDevice` stand-in returns `S_OK`; AddRef through the table returns 2, Release returns 1; a clone of `pc` taken before the last Release shows its count one lower afterwards.
 - 8 threads × 10,000 AddRef+Release leave the count unchanged.
 - `create_device(Amd, ..)` returns `S_OK` if `amd_adapter_present()`, else `DXGI_ERROR_NOT_FOUND`.
-- `tests/stops.rs` re-runs its own binary as a child, chosen by an environment variable; the child fails and stderr holds: device position 17 → `error: device method 17 is not implemented`; position 127 → `device method 127 is not implemented`; unknown interface ID → `D3D12XboxCreateDevice was asked for interface`.
+- `tests/stops.rs` re-runs its own binary as a child, chosen by an environment variable; the child fails and stderr holds: device position 17 → `error: device method 17 is not implemented`; position 511 → `device method 511 is not implemented`; `create_device` accepts both `ID3D12Device::IID` and `ID3D12Device11::IID`; unknown interface ID → `D3D12XboxCreateDevice was asked for interface`.
 - `stop_message(Device, 17) == "device method 17 is not implemented"`.
 
 ### 3. Command wiring: option, stop outcome, stand-ins
@@ -143,7 +147,7 @@ Files:
 
 The program:
 - `#![no_std]`, entry `start`; raw-dylib imports: `d3d12_xs` (`D3D12XboxCreateDevice`, `D3D12SerializeVersionedRootSignature`) and `kernel32` (`GetEnvironmentVariableW`).
-- Table positions are named constants; structures are hand-declared `#[repr(C)]` from Microsoft's PC documentation.
+- Table positions are named constants; structures are hand-declared `#[repr(C)]` from Microsoft's PC documentation. It asks for the device as `ID3D12Device11`, as the game does. It calls `GetCPUDescriptorHandleForHeapStart` the console way: only the object goes in, the handle is the return value.
 - If the link reports `memset`/`memcpy`/`memmove`/`memcmp` unresolved, import them from `ntdll.dll` by raw-dylib; do not write them. Keep every stack frame under 4 KiB, or import `__chkstk` from `ntdll.dll` the same way.
 - Target 64×64 `R8G8B8A8_UNORM`, cleared to (0,0,1,1). Readback buffer 16,384 bytes, row pitch 256. Cull none. No vertex buffer. Wait with `SetEventOnCompletion(1, null)`.
 - `const PASS: u32 = 0x3D12` (15634). A failed step returns its number: 1 device, 2 queue, 3 allocator, 4 serialize, 5 root signature, 6 pipeline, 7 list, 8 RTV heap, 9 render target, 10 readback buffer, 11 fence, 12 close, 13 signal, 14 wait, 15 completed value < 1, 16 map, 17 pixel (32,32) is not `FF 00 00 FF`, 18 any of (2,2), (61,2), (2,61), (61,61) is not `00 00 FF FF`.
@@ -160,11 +164,11 @@ Files:
 - Create `crates/retax-gpu/src/queue.rs`, `src/list.rs`, `src/resource.rs` (resource, descriptor heap, fence, allocator).
 - Create `crates/retax-gpu/tests/clear.rs`.
 
-Positions, each with a one-line `Source: assumed from PC <Interface>::<Method>, position N` note:
+Positions, each with a one-line `Source:` note, `observed` for the positions listed as observed above and `assumed from PC <Interface>::<Method>, position N` for the rest:
 - device: 8 `CreateCommandQueue`, 9 `CreateCommandAllocator`, 12 `CreateCommandList` (initial pipeline may be null), 14 `CreateDescriptorHeap`, 20 `CreateRenderTargetView`, 27 `CreateCommittedResource`, 36 `CreateFence`;
 - queue: 10 `ExecuteCommandLists` (copy into a `Vec` of PC lists), 14 `Signal`;
 - list: 9 `Close`, 16 `CopyTextureRegion` (copies both locations), 26 `ResourceBarrier` (copies; swaps transition, aliasing and UAV resources), 48 `ClearRenderTargetView`;
-- descriptor heap: 9 `GetCPUDescriptorHandleForHeapStart` (hidden-pointer form);
+- descriptor heap: 9 `GetCPUDescriptorHandleForHeapStart` as `fn(this) -> u64` (the console rule);
 - resource: 8 `Map`, 9 `Unmap`;
 - fence: 8 `GetCompletedValue`, 9 `SetEventOnCompletion`.
 
@@ -172,7 +176,7 @@ This step adds to `object.rs` `unsafe fn pc_of<'a, T>(object: *mut c_void, kind:
 
 A null result pointer is passed to the PC as the PC allows, and nothing is wrapped.
 
-Check: `cargo test -p retax-gpu` passes on WARP, all through the tables: clear a 64×64 target to green, transition, copy to readback, close, execute, signal, wait, and every pixel is `00 FF 00 FF`; heap position 9 returns its `out` argument holding the PC heap's start value; in `tests/stops.rs`, a fence passed as a barrier's resource stops with `command list method 26 was passed an object that retax did not make as a resource`.
+Check: `cargo test -p retax-gpu` passes on WARP, all through the tables: clear a 64×64 target to green, transition, copy to readback, close, execute, signal, wait, and every pixel is `00 FF 00 FF`; heap position 9, called with only the object, returns the PC heap's start value; in `tests/stops.rs`, a fence passed as a barrier's resource stops with `command list method 26 was passed an object that retax did not make as a resource`.
 
 ### 6. Draw
 
@@ -195,7 +199,7 @@ Check: `cargo test -p retax --test graphics`, both written first: (c) `retax run
 Unsafe: **no**. Blocked by: 6.
 
 Files:
-- Create `docs/decisions/0005-graphics-through-direct3d-12.md`, holding: Direct3D 12 and the conditions that reopen Vulkan; wrapped objects (layout, 128-entry static tables, PC positions, object-type and interface-ID checks, hidden-pointer return, unwrapped PC blob); sources and the one-line source notes, with the four assumptions above as open; AMD only, or WARP by `--software-device`; the stop protocol (`stopped` line and exit 4), which extends ADR 0003; shaders compiled at build time by `d3dcompiler_47.dll`; a new unsafe crate (ADR 0002 applies); `retax.exe` imports `d3d12.dll` and `dxgi.dll`; releasing an object too often is undefined; one command list used from two threads at once is the program's own mistake, as on the PC; a stop raised in a DLL's thread-detach routine ends as a crash, not as stopped (ADR 0004).
+- Create `docs/decisions/0005-graphics-through-direct3d-12.md`, holding: Direct3D 12 and the conditions that reopen Vulkan; wrapped objects (layout, 512-entry static tables, positions, object-type and interface-ID checks, the console's return rule, unwrapped PC blob); sources and the one-line source notes, with what was observed and the four assumptions still open; AMD only, or WARP by `--software-device`; the stop protocol (`stopped` line and exit 4), which extends ADR 0003; shaders compiled at build time by `d3dcompiler_47.dll`; a new unsafe crate (ADR 0002 applies); `retax.exe` imports `d3d12.dll` and `dxgi.dll`; releasing an object too often is undefined; one command list used from two threads at once is the program's own mistake, as on the PC; a stop raised in a DLL's thread-detach routine ends as a crash, not as stopped (ADR 0004).
 
 Check: every implemented position and both functions have a `Source:` note; full workspace test, clippy and fmt pass; CI is green.
 
@@ -216,7 +220,7 @@ Check: every implemented position and both functions have a `Source:` note; full
 
 ## Review focus
 
-An object retax did not make (step 5); an unknown interface ID (step 2); concurrent AddRef/Release (step 2); a null optional object, the initial pipeline (step 5); a position past the PC table length (step 2). Memory ordering of the reference count cannot be tested; the branch review reads it.
+An object retax did not make (step 5); an unknown interface ID (step 2); concurrent AddRef/Release (step 2); a null optional object, the initial pipeline (step 5); a position far past the PC table length (step 2). Memory ordering of the reference count cannot be tested; the branch review reads it.
 
 ## Risks
 
