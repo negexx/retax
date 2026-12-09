@@ -92,3 +92,5 @@ Ruling: keep retax calling DLL TLS routines at process detach on the return path
 Step 12 review (Haiku): 0 blockers, 0 majors, 6 minors. Verdict PASS.
 Step 12: complete (commits 0bddeb6..de229f5, check: cargo test --workspace, clippy, fmt -> pass).
 Ruling: step 12 minors 1 to 4 (the reserved-block doc claims a CONTEXT pointer; forwarder docs still say "a program's routines"; `start_failure` records only c's TLS routine and has a line that checks nothing) go into one fix pass with the step 13 review's findings; 5 (a DLL entry can get a thread detach for a thread whose attach it never saw) goes to ADR 0004; 6 (ExitProcess from the program or a DLL's TLS routine) stays untested.
+Step 15 implemented (commit 5675044, Sonnet at high effort; check re-run by the orchestrator: workspace tests, the release run test, clippy, fmt -> pass). No retax bug found. Mutations in a scratch copy made the "beside wins" and path-name tests fail.
+Ruling: in case 2 the admitted hub DLL imports `lower` and `upper` (a refused DLL is not explored, so a refused one importing them would load nothing) — accepted. CI on Windows is checked after the push.
