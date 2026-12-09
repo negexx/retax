@@ -3,17 +3,22 @@
 //! to a `system` resolver. `system_resolver` loads each library with `LoadLibraryExW` and answers from it with
 //! `GetProcAddress`. `LOAD_LIBRARY_SEARCH_SYSTEM32` limits where Windows searches for a file, but it does not
 //! stop Windows from returning a module of the same name that is already loaded from another folder. So a
-//! loaded module is used only when its file lies in the system folder.
+//! loaded module is used only when its file lies in the system folder, and an address is answered only when the
+//! module that holds it does too: a forwarded export's address lies in the module that it forwards to.
 
 use std::collections::HashMap;
 use std::ffi::{CString, c_void};
 use std::mem::size_of;
-use std::ptr::{null_mut, with_exposed_provenance_mut, without_provenance};
+use std::ptr::{
+    null_mut, with_exposed_provenance, with_exposed_provenance_mut, without_provenance,
+};
 
 use retax_pe::{ImportEntry, ImportLibrary, PeFile};
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{
-    GetModuleFileNameW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    GetModuleFileNameW, GetModuleHandleExW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    LoadLibraryExW,
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
@@ -109,7 +114,8 @@ pub fn write_slots(image: &mut [u8], slots: &[Slot]) -> Result<(), LoadError> {
 /// A resolver for `resolve_imports` that asks Windows for the System32 copy of each library, and for each
 /// import from it with `GetProcAddress`. Each library name is looked up once, ignoring ASCII case, and a
 /// failed lookup is remembered too. A name that is not a plain library name is refused without a call to
-/// Windows. A module that Windows returns from outside the system folder counts as not found. A loaded library
+/// Windows. A module that Windows returns from outside the system folder counts as not found. So does an
+/// address that lies in a module outside the system folder, which a forwarded export can have. A loaded library
 /// is never freed, so its addresses stay valid until the process ends.
 pub fn system_resolver() -> impl FnMut(&str, &ImportEntry) -> Option<u64> {
     let system = system_folder();
@@ -122,7 +128,11 @@ pub fn system_resolver() -> impl FnMut(&str, &ImportEntry) -> Option<u64> {
                     .as_deref()
                     .and_then(|folder| load_system_library(library, folder))
             });
-        procedure_address(module?, entry)
+        let address = procedure_address(module?, entry)?;
+        // A forwarded export answers with an address in the module that it forwards to, which may lie outside the
+        // system folder. `module` is found only when `system` is known, so this `?` does not refuse a found address.
+        let folder = system.as_deref()?;
+        address_is_in_folder(address, folder).then_some(address)
     }
 }
 
@@ -162,7 +172,8 @@ fn stand_in_address(stand_ins: &[StandIn], library: &str, entry: &ImportEntry) -
 }
 
 /// The line that names an import that nothing resolved: `"{library} {name}"`, or `"{library} ordinal {n}"`. The
-/// names come from the file, so their control characters are escaped, and a name cannot start a new line.
+/// names come from the file, so `escape_control` writes each character that could split or hide the line as an
+/// escape, and no name can start a new line.
 fn missing_line(library: &str, entry: &ImportEntry) -> String {
     let library = escape_control(library);
     match entry {
@@ -171,15 +182,18 @@ fn missing_line(library: &str, entry: &ImportEntry) -> String {
     }
 }
 
-/// `text` with each control character written as an escape, such as `\n`, `\0` or `\u{1b}`. Other characters are
-/// kept.
+/// `text` with each character that `char::escape_debug` changes written as its escape, such as `\n`, `\0`, `\\`
+/// or `\u{1b}`. The backslash is one of them, so a backslash and an n do not print like a newline. The line and
+/// paragraph separators and the bidirectional controls, U+2028, U+2029, U+202A to U+202E and U+2066 to U+2069, are
+/// written as `\u{..}`. Other characters are kept.
 fn escape_control(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for c in text.chars() {
-        if c.is_control() {
-            escaped.extend(c.escape_debug());
-        } else {
-            escaped.push(c);
+        match c {
+            '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => {
+                escaped.extend(c.escape_unicode());
+            }
+            _ => escaped.extend(c.escape_debug()),
         }
     }
     escaped
@@ -216,8 +230,9 @@ fn load_system_library(name: &str, folder: &str) -> Option<usize> {
     } else if module_is_in_folder(module, folder) {
         Some(module as usize)
     } else {
-        // SAFETY: `module` is the handle that `LoadLibraryExW` returned above, and this call releases the reference
-        // that call took. The handle is not used again.
+        // SAFETY: `module` is a handle that `LoadLibraryExW` returned above and that nothing has freed, which is what
+        // `FreeLibrary` requires. The handle is not used again.
+        // The result is discarded. If `FreeLibrary` fails, the module stays loaded, and the answer is still None.
         unsafe { FreeLibrary(module) };
         None
     }
@@ -235,6 +250,24 @@ fn in_folder(file: &str, folder: &str) -> bool {
 /// Whether the file of `module` lies in `folder`. A module whose file Windows does not name is in no folder.
 fn module_is_in_folder(module: HMODULE, folder: &str) -> bool {
     module_file_name(module).is_some_and(|file| in_folder(&file, folder))
+}
+
+/// Whether the module that holds `address` lies in `folder`. `GetModuleHandleExW` names that module from an address
+/// inside it, and with `UNCHANGED_REFCOUNT` it takes no reference, so there is no handle to free. An address that no
+/// module holds lies in no folder.
+fn address_is_in_folder(address: u64, folder: &str) -> bool {
+    let Ok(address) = usize::try_from(address) else {
+        return false;
+    };
+    let flags =
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+    let mut module: HMODULE = null_mut();
+    // SAFETY: with `FROM_ADDRESS`, the name is an address, which Windows only compares with the ranges of the loaded
+    // modules. `UNCHANGED_REFCOUNT` takes no reference, so `module` needs no `FreeLibrary`. `module` is a place for the
+    // handle, and it is read only when the call succeeds.
+    let found =
+        unsafe { GetModuleHandleExW(flags, with_exposed_provenance(address), &raw mut module) };
+    found != 0 && module_is_in_folder(module, folder)
 }
 
 /// The Windows system folder, such as `C:\Windows\System32`, with no trailing backslash. `None` if Windows does
@@ -301,7 +334,59 @@ fn proc_address(module: *mut c_void, name: *const u8) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::in_folder;
+    use super::{address_is_in_folder, escape_control, in_folder, system_folder};
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+
+    #[test]
+    fn an_address_is_in_the_system_folder_only_when_the_module_that_holds_it_is() {
+        let system = system_folder().expect("Windows names the system folder");
+        let kernel32: Vec<u16> = "kernel32.dll".encode_utf16().chain(Some(0)).collect();
+        // SAFETY: `kernel32` is NUL-terminated and lives until the call returns. `GetModuleHandleW` loads nothing.
+        let module = unsafe { GetModuleHandleW(kernel32.as_ptr()) };
+        // SAFETY: `module` is the handle of kernel32.dll, which is loaded, and the name is NUL-terminated.
+        let export = unsafe { GetProcAddress(module, c"GetCurrentProcessId".as_ptr().cast()) };
+        let Some(export) = export else {
+            panic!("kernel32.dll exports GetCurrentProcessId");
+        };
+        assert!(
+            address_is_in_folder(export as usize as u64, &system),
+            "an export of kernel32.dll lies in the system folder"
+        );
+        // The code of this test program lies in a module outside the system folder.
+        let code = address_is_in_folder as fn(u64, &str) -> bool;
+        assert!(
+            !address_is_in_folder(code as usize as u64, &system),
+            "the code of this program lies outside the system folder"
+        );
+        // A stack address lies in no module.
+        let local = 0u8;
+        assert!(
+            !address_is_in_folder((&raw const local).addr() as u64, &system),
+            "a stack address lies in no module"
+        );
+    }
+
+    #[test]
+    fn escape_control_writes_each_character_that_could_split_or_hide_a_line_as_an_escape() {
+        for (text, escaped) in [
+            ("a", "a"),
+            ("\u{e9}", "\u{e9}"),
+            ("\\", "\\\\"),
+            ("\n", "\\n"),
+            ("\u{1b}", "\\u{1b}"),
+            ("\"", "\\\""),
+            ("'", "\\'"),
+            ("\u{301}", "\\u{301}"),
+            ("\u{2028}", "\\u{2028}"),
+            ("\u{2029}", "\\u{2029}"),
+            ("\u{202A}", "\\u{202a}"),
+            ("\u{202E}", "\\u{202e}"),
+            ("\u{2066}", "\\u{2066}"),
+            ("\u{2069}", "\\u{2069}"),
+        ] {
+            assert_eq!(escape_control(text), escaped, "the escape of {text:?}");
+        }
+    }
 
     #[test]
     fn a_file_is_in_a_folder_only_when_its_folder_is_that_folder_ignoring_ascii_case() {

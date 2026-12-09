@@ -11,7 +11,8 @@ use crate::error::LoadError;
 /// The base address the helper DLL asks for. Windows relocates the DLL, so this only has to be a valid,
 /// 64 KiB aligned address.
 pub const HELPER_IMAGE_BASE: u64 = 0x1_8000_0000;
-/// The RVA of the TLS index slot. Windows writes the program's slot number here when it loads the DLL.
+/// The RVA of the TLS index slot. Windows writes the DLL's own slot number there when it loads the helper DLL;
+/// retax reads it and writes the program's index separately.
 pub const HELPER_INDEX_RVA: u32 = 0x1028;
 /// The largest per-thread template the loader accepts, in bytes.
 pub const MAX_TLS_TEMPLATE: u32 = 1 << 20;
@@ -238,8 +239,11 @@ pub fn tls_plan(pe: &PeFile, image: &[u8]) -> Result<Option<TlsPlan>, LoadError>
         callback_rvas.push(rva);
     }
 
-    // Two 32-bit sizes always fit in 64 bits, so the saturating sum is the exact sum.
-    let total = u64::from(data_len).saturating_add(u64::from(tls.size_of_zero_fill));
+    // Two 32-bit sizes always fit in 64 bits, so the sum cannot overflow. The addition is checked anyway,
+    // and an overflow would be refused.
+    let total = u64::from(data_len)
+        .checked_add(u64::from(tls.size_of_zero_fill))
+        .ok_or_else(|| over_limit(u64::MAX))?;
     if total > u64::from(MAX_TLS_TEMPLATE) {
         return Err(over_limit(total));
     }

@@ -10,10 +10,10 @@
 
 mod common;
 
-use std::ffi::OsStr;
+use std::ffi::{CString, OsStr};
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process;
 use std::ptr::{null_mut, with_exposed_provenance};
 
@@ -25,7 +25,7 @@ use retax_pe::{ImportEntry, ImportLibrary, PeFile};
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-    GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW, LoadLibraryExW,
+    GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW, GetProcAddress, LoadLibraryExW,
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
@@ -232,6 +232,33 @@ fn control_characters_in_a_missing_import_line_are_escaped() {
 }
 
 #[test]
+fn a_line_separator_and_a_bidirectional_control_in_a_missing_import_line_are_escaped() {
+    // U+2028 and U+202E are not control characters, but they would split the line or reorder its text.
+    let pe = with_imports("a\u{2028}b.dll", 0x2000, vec![by_name("X\u{202E}Y")]);
+    assert_eq!(
+        resolve_imports(&pe, &[], no_system),
+        Err(LoadError::MissingImports(vec![
+            "a\\u{2028}b.dll X\\u{202e}Y".to_string()
+        ]))
+    );
+}
+
+#[test]
+fn a_backslash_in_a_missing_import_line_is_escaped_so_that_it_differs_from_a_newline() {
+    // The name written with a backslash and an n must not print like a name with a newline in its place.
+    let backslash = with_imports("a\\nb.dll", 0x2000, vec![by_name("X")]);
+    assert_eq!(
+        resolve_imports(&backslash, &[], no_system),
+        Err(LoadError::MissingImports(vec!["a\\\\nb.dll X".to_string()]))
+    );
+    let newline = with_imports("a\nb.dll", 0x2000, vec![by_name("X")]);
+    assert_eq!(
+        resolve_imports(&newline, &[], no_system),
+        Err(LoadError::MissingImports(vec!["a\\nb.dll X".to_string()]))
+    );
+}
+
+#[test]
 fn a_slot_past_the_end_of_the_image_is_refused_at_once() {
     // Two 8-byte slots from 0x2FF8 end at 0x3008, past SizeOfImage 0x3000. The first import is missing,
     // but the refusal for the slot comes first and is the only error returned.
@@ -273,7 +300,7 @@ fn a_library_name_that_is_not_plain_is_missing_and_the_system_is_never_asked() {
     let too_long = "a".repeat(256);
     let too_long_line = format!("{too_long} Answer");
     for (name, line) in [
-        ("..\\x.dll", "..\\x.dll Answer"),
+        ("..\\x.dll", "..\\\\x.dll Answer"),
         ("C:x.dll", "C:x.dll Answer"),
         ("..//x.dll", "..//x.dll Answer"),
         // The NUL is a control character, so the line shows it escaped.
@@ -402,6 +429,35 @@ fn the_system_resolver_finds_a_kernel32_export_by_ordinal_and_refuses_ordinal_ff
 }
 
 #[test]
+fn a_forwarded_export_is_answered_from_its_target_in_the_system_folder() {
+    // An export whose RVA lies inside the export directory is a forwarder: the RVA gives text such as "NTDLL.name",
+    // which Windows resolves to an export of another module. kernel32.dll forwards some of its names.
+    let system = system_folder();
+    let bytes = fs::read(Path::new(&system).join("kernel32.dll")).expect("kernel32.dll is read");
+    let image = retax_pe::parse(&bytes).expect("kernel32.dll parses");
+    let exports = image.exports.as_ref().expect("kernel32.dll has exports");
+    let directory = &image.data_directories[0];
+    let directory_end = directory.rva.saturating_add(directory.size);
+    let forwarder = exports
+        .functions
+        .iter()
+        .find(|export| {
+            (directory.rva..directory_end).contains(&export.rva) && !export.names.is_empty()
+        })
+        .expect("kernel32.dll has a forwarder with a name");
+    let name = &forwarder.names[0];
+
+    let mut resolve = system_resolver();
+    let address =
+        resolve("kernel32.dll", &by_name(name)).expect("the forwarded export is answered");
+    let owner = file_of_module_at(address).expect("the module that holds the address has a file");
+    assert!(
+        in_system_folder(&owner, &system),
+        "{name} is answered from {owner}, which is not in {system}"
+    );
+}
+
+#[test]
 fn the_system_resolver_never_passes_a_path_or_a_nul_to_windows() {
     // Each name would load kernel32.dll if Windows were given it as written, so a None is the refusal. There is no
     // colon case here: a drive-relative name such as "C:kernel32.dll" depends on the current folder, so it would not
@@ -430,6 +486,27 @@ const GUARD_CANDIDATES: [(&str, &str); 2] = [
     ("msimg32.dll", "AlphaBlend"),
 ];
 
+/// Frees a copy of a DLL that a test loaded, and removes the folder that holds the copy, when the test ends. Both
+/// happen even if an assertion fails. Neither step panics: a failure to remove the folder is ignored, because the
+/// test does not check it.
+struct LoadedCopy {
+    /// The handle that `LoadLibraryExW` returned for the copy, or null if the copy did not load.
+    module: HMODULE,
+    folder: PathBuf,
+}
+
+impl Drop for LoadedCopy {
+    fn drop(&mut self) {
+        if !self.module.is_null() {
+            // SAFETY: `module` is the handle that `LoadLibraryExW` returned for this copy, and nothing else frees it.
+            // The result is ignored, because a failure leaves the copy loaded and the test has no way to act on it.
+            unsafe { FreeLibrary(self.module) };
+        }
+        // Windows does not remove a file that a loaded module holds, so the copy is freed before its folder goes.
+        let _ = fs::remove_dir_all(&self.folder);
+    }
+}
+
 #[test]
 fn a_module_of_the_same_name_from_another_folder_is_not_answered_from() {
     let system = system_folder();
@@ -440,16 +517,20 @@ fn a_module_of_the_same_name_from_another_folder_is_not_answered_from() {
         let loaded = unsafe { GetModuleHandleW(wanted.as_ptr()) };
         loaded.is_null() && Path::new(&system).join(name).is_file()
     }) else {
-        eprintln!(
-            "skipped: none of {GUARD_CANDIDATES:?} is in {system} and unloaded in this process"
+        panic!(
+            "no guard candidate is in {system} and unloaded in this process: {GUARD_CANDIDATES:?}"
         );
-        return;
     };
 
     let folder = std::env::temp_dir().join(format!("retax-loader-guard-{}", process::id()));
     // A folder that an earlier run with the same process id left behind is removed first.
     let _ = fs::remove_dir_all(&folder);
     fs::create_dir_all(&folder).expect("the test folder is created");
+    // The guard is made before the copy, so the folder is removed even if copying or loading fails.
+    let mut loaded = LoadedCopy {
+        module: null_mut(),
+        folder: folder.clone(),
+    };
     let copy = folder.join(name);
     fs::copy(Path::new(&system).join(name), &copy).expect("the System32 DLL is copied");
 
@@ -458,6 +539,7 @@ fn a_module_of_the_same_name_from_another_folder_is_not_answered_from() {
     // null, and no flags are given, so Windows loads the copy from this full path.
     let module = unsafe { LoadLibraryExW(wanted.as_ptr(), null_mut(), 0) };
     assert!(!module.is_null(), "the copy loads from {}", copy.display());
+    loaded.module = module;
     let loaded_from = file_of_module(module).unwrap_or_default();
     assert!(
         loaded_from.rsplit_once('\\').is_some_and(|(dir, file)| {
@@ -466,11 +548,30 @@ fn a_module_of_the_same_name_from_another_folder_is_not_answered_from() {
         "LoadLibraryExW did not load the copy from the temporary folder; it gave {loaded_from:?}"
     );
 
+    // GetProcAddress answers from the copy itself, so the export is a real function and not a forwarder.
+    let export_name = CString::new(export).expect("an export name has no NUL");
+    // SAFETY: `module` is the handle that `LoadLibraryExW` returned above, and it is still loaded. `export_name` is
+    // NUL-terminated and lives until the call returns.
+    let function = unsafe { GetProcAddress(module, export_name.as_ptr().cast()) };
+    let Some(function) = function else {
+        panic!("the copy does not export {export}");
+    };
+    let address = function as usize;
+    // The copy's image is SizeOfImage bytes long, from the base address, which is the module handle.
+    let bytes = fs::read(&copy).expect("the copy is read");
+    let image = retax_pe::parse(&bytes).expect("the copy parses");
+    let size = usize::try_from(image.size_of_image).expect("a 32-bit size fits in usize");
+    let base = module.addr();
+    let end = base
+        .checked_add(size)
+        .expect("the copy's image ends in range");
+    assert!(
+        (base..end).contains(&address),
+        "{export} of the copy answers at {address:#x}, outside the copy's image at {base:#x}..{end:#x}"
+    );
+
     let mut resolve = system_resolver();
     let answer = resolve(name, &by_name(export));
-    // SAFETY: `module` is the handle that `LoadLibraryExW` returned above, and this call releases that reference.
-    unsafe { FreeLibrary(module) };
-    let removed = fs::remove_dir_all(&folder);
 
     let answered_from_system = match answer {
         None => true,
@@ -482,5 +583,4 @@ fn a_module_of_the_same_name_from_another_folder_is_not_answered_from() {
         answered_from_system,
         "the resolver answered {export} from a module outside {system}"
     );
-    removed.expect("the test folder is removed once the copy is freed");
 }
