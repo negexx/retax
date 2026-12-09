@@ -2,7 +2,7 @@
 
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::process;
 
@@ -10,6 +10,9 @@ use crate::report::{FileReport, Report, SCHEMA_VERSION, summarize};
 
 /// Files longer than this are reported with an error and not read into memory.
 const MAX_FILE_LEN: u64 = 1 << 30;
+
+/// The error for a file over the limit.
+const TOO_LARGE: &str = "file is larger than 1 GiB";
 
 /// Inspects `folder` and writes the JSON report to `out`, replacing any file there.
 /// Returns the number of files reported.
@@ -168,16 +171,22 @@ fn inspect_file(path: &Path, relative_path: String, max_len: u64) -> FileReport 
         return FileReport {
             path: relative_path,
             pe: None,
-            error: Some("file is larger than 1 GiB".to_string()),
+            error: Some(TOO_LARGE.to_string()),
         };
     }
-    match fs::read(path) {
+    match fs::File::open(path).and_then(|file| read_capped(file, max_len)) {
         Err(err) => FileReport {
             path: relative_path,
             pe: None,
             error: Some(format!("read failed: {err}")),
         },
-        Ok(bytes) => match retax_pe::parse(&bytes) {
+        // The file grew after its length was checked.
+        Ok(None) => FileReport {
+            path: relative_path,
+            pe: None,
+            error: Some(TOO_LARGE.to_string()),
+        },
+        Ok(Some(bytes)) => match retax_pe::parse(&bytes) {
             Ok(pe) => FileReport {
                 path: relative_path,
                 pe: Some(summarize(&pe)),
@@ -190,6 +199,16 @@ fn inspect_file(path: &Path, relative_path: String, max_len: u64) -> FileReport 
             },
         },
     }
+}
+
+/// Reads `reader` to its end, but no more than `max_len` bytes. Returns `None` when it holds more.
+/// It reads at most one byte past the limit, so an endless or growing input is never read in full.
+fn read_capped(reader: impl Read, max_len: u64) -> io::Result<Option<Vec<u8>>> {
+    let mut bytes = Vec::new();
+    reader
+        .take(max_len.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= max_len).then_some(bytes))
 }
 
 #[cfg(test)]
@@ -224,6 +243,24 @@ mod tests {
                 .error
                 .is_some_and(|error| error != "file is larger than 1 GiB")
         );
+    }
+
+    #[test]
+    fn endless_input_is_cut_off_one_byte_past_the_limit() {
+        assert_eq!(read_capped(io::repeat(7), 4).unwrap(), None);
+    }
+
+    #[test]
+    fn input_of_exactly_the_limit_is_returned_whole() {
+        assert_eq!(
+            read_capped(&b"0123"[..], 4).unwrap(),
+            Some(b"0123".to_vec())
+        );
+    }
+
+    #[test]
+    fn input_one_byte_past_the_limit_is_refused() {
+        assert_eq!(read_capped(&b"01234"[..], 4).unwrap(), None);
     }
 
     #[test]
