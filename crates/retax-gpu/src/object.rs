@@ -1,0 +1,167 @@
+//! The objects the program gets. Each is a heap block that begins with a pointer to a method table of the console's
+//! shape, followed by a reference count and the PC interface the object stands for.
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, Ordering, fence};
+
+use windows::core::GUID;
+
+use crate::kind::{self, Kind};
+use crate::stop::stop;
+
+/// How many methods a table holds. The console's tables are longer than the PC's.
+const METHODS: usize = 512;
+
+/// The address of one method. Each is called with its own signature, not this one.
+pub(crate) type Method = *const ();
+
+/// The method table of one kind of object.
+#[repr(transparent)]
+pub(crate) struct Table([Method; METHODS]);
+
+// SAFETY: a table is never written, and its entries are addresses of functions, which any thread may call.
+unsafe impl Sync for Table {}
+
+/// Builds the list `stop_at::<0>` to `stop_at::<511>`. A loop cannot vary a const generic, so each recursion repeats
+/// the positions it has, moved up by the next step, which doubles the list.
+macro_rules! stops {
+    ([$($position:expr),*]) => {
+        [$(stop_at::<{ $position }> as *const ()),*]
+    };
+    ([$($position:expr),*] $step:literal $($rest:literal)*) => {
+        stops!([$($position,)* $($position + $step),*] $($rest)*)
+    };
+}
+
+/// For every position, the method that stops the run and names that position.
+const STOPS: [Method; METHODS] = stops!([0] 1 2 4 8 16 32 64 128 256);
+
+/// A table with the `implemented` methods at their positions, and a stop at every other position.
+#[allow(
+    clippy::indexing_slicing,
+    reason = "`get_mut` is not usable in a const fn, and an index out of range fails the build"
+)]
+pub(crate) const fn table(implemented: &[(usize, Method)]) -> Table {
+    let mut methods = STOPS;
+    let mut rest = implemented;
+    while let [(position, method), tail @ ..] = rest {
+        // A position outside the table fails the build, because tables are built in `static`s.
+        methods[*position] = *method;
+        rest = tail;
+    }
+    Table(methods)
+}
+
+/// The start of every object.
+#[repr(C)]
+pub(crate) struct Header {
+    table: *const Table,
+    refs: AtomicU32,
+    /// Frees the block as the type it was made with.
+    free: unsafe fn(*mut Header),
+}
+
+/// A heap block the program holds a pointer to.
+#[repr(C)]
+pub(crate) struct Wrapped<T> {
+    header: Header,
+    #[allow(
+        dead_code,
+        reason = "held so that dropping the block releases the PC object; no method reads it yet"
+    )]
+    pub(crate) pc: T,
+}
+
+/// Makes an object of `kind` that owns `pc`, with one reference, and gives the pointer the program gets.
+pub(crate) fn wrap<T>(kind: Kind, pc: T) -> *mut c_void {
+    let block = Box::new(Wrapped {
+        header: Header {
+            table: kind::table_of(kind),
+            refs: AtomicU32::new(1),
+            free: free_wrapped::<T>,
+        },
+        pc,
+    });
+    Box::into_raw(block).cast()
+}
+
+/// # Safety
+///
+/// `header` must come from `wrap::<T>`, and nothing may use the object afterwards.
+unsafe fn free_wrapped<T>(header: *mut Header) {
+    // SAFETY: `wrap::<T>` made this pointer from a `Box<Wrapped<T>>`, whose first field is the header.
+    drop(unsafe { Box::from_raw(header.cast::<Wrapped<T>>()) });
+}
+
+/// Stops unless `riid` names one of the `accepted` interfaces, which are those of the object `method` is about to
+/// return.
+///
+/// # Safety
+///
+/// `riid` must be null or point to a readable `GUID`.
+pub(crate) unsafe fn check_interface(riid: *const GUID, accepted: &[GUID], method: &str) {
+    let asked = if riid.is_null() {
+        None
+    } else {
+        // SAFETY: `riid` is not null, so it points to a `GUID`. The read does not assume alignment.
+        Some(unsafe { riid.read_unaligned() })
+    };
+    if asked.is_some_and(|asked| accepted.contains(&asked)) {
+        return;
+    }
+    let asked = asked.map_or_else(|| "(null)".to_owned(), |asked| format!("{asked:?}"));
+    stop(&format!(
+        "{method} was asked for interface {asked}, which retax does not make"
+    ));
+}
+
+/// Position 1 of every kind: takes a reference and gives the new count.
+///
+/// # Safety
+///
+/// `this` must be a live object that `wrap` made.
+pub(crate) unsafe extern "system" fn add_ref(this: *mut Header) -> u32 {
+    // SAFETY: the caller gives a live object. Only the counter is borrowed, and it is atomic.
+    let refs = unsafe { &(*this).refs };
+    // Relaxed is enough: the caller already holds a reference, so nothing can free the block meanwhile.
+    refs.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+}
+
+/// Position 2 of every kind: gives a reference back, frees the object with the last one and gives the new count.
+///
+/// # Safety
+///
+/// `this` must be a live object that `wrap` made, and the caller gives up one reference it holds.
+pub(crate) unsafe extern "system" fn release(this: *mut Header) -> u32 {
+    // SAFETY: the caller gives a live object. Only the counter is borrowed, and it is atomic.
+    let refs = unsafe { &(*this).refs };
+    // Release, so that what this thread did with the object is visible to the thread that frees it.
+    let before = refs.fetch_sub(1, Ordering::Release);
+    if before == 1 {
+        // Acquire, to see what every other thread did before giving its reference back.
+        fence(Ordering::Acquire);
+        // SAFETY: this was the last reference, so no other thread uses the block, and it is still allocated.
+        let free = unsafe { (*this).free };
+        // SAFETY: `free` is the function `wrap` stored for this block's type, and nothing uses `this` afterwards.
+        unsafe { free(this) };
+    }
+    before.wrapping_sub(1)
+}
+
+/// The method at every position retax does not implement. It takes only `this`: the other arguments of the real method
+/// are left unread, which the x64 calling convention allows for a function that never returns.
+///
+/// # Safety
+///
+/// `this` must point to a readable pointer: the object the program called the method on.
+unsafe extern "system" fn stop_at<const N: usize>(this: *const Header) -> ! {
+    // SAFETY: the caller gives a pointer to a readable pointer. The read does not assume alignment, so a misaligned
+    // one cannot cause a panic here.
+    let table = unsafe { this.cast::<*const Table>().read_unaligned() };
+    match kind::of_table(table) {
+        Some(kind) => stop(&kind::stop_message(kind, N)),
+        None => stop(&format!(
+            "method {N} was called on an object retax did not make"
+        )),
+    }
+}

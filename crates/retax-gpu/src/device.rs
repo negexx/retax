@@ -1,0 +1,355 @@
+//! The console's device creation, made on a PC Direct3D 12 device.
+
+use std::ffi::c_void;
+use std::io::{self, Write};
+use std::sync::OnceLock;
+
+use windows::Win32::Foundation::{S_FALSE, S_OK};
+use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device, ID3D12Device11};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS,
+    DXGI_ERROR_NOT_FOUND, IDXGIAdapter1, IDXGIFactory4,
+};
+use windows::core::{GUID, HRESULT, Interface};
+
+use crate::kind::Kind;
+use crate::object::{self, Table};
+use crate::stop::stop;
+use crate::{AdapterInfo, DeviceChoice, NO_AMD_CARD, pick_amd};
+
+/// The DLL the console's graphics functions are imported from.
+pub const LIBRARY: &str = "d3d12_xs.dll";
+
+/// The device that `D3D12XboxCreateDevice` creates.
+static CHOICE: OnceLock<DeviceChoice> = OnceLock::new();
+
+pub(crate) static DEVICE_TABLE: Table = object::table(&[
+    (1, object::add_ref as *const ()),
+    (2, object::release as *const ()),
+]);
+
+/// The functions of `LIBRARY` that retax answers: each name with the address of its stand-in.
+#[must_use]
+pub fn functions() -> Vec<(&'static str, usize)> {
+    vec![
+        (
+            "D3D12XboxCreateDevice",
+            d3d12_xbox_create_device as *const () as usize,
+        ),
+        (
+            "D3D12SerializeVersionedRootSignature",
+            d3d12_serialize_versioned_root_signature as *const () as usize,
+        ),
+    ]
+}
+
+/// Sets the device that `D3D12XboxCreateDevice` creates. Without a call it is the AMD card. The first call wins.
+pub fn set_device_choice(choice: DeviceChoice) {
+    // A later call is ignored, as documented.
+    let _ = CHOICE.set(choice);
+}
+
+/// Whether there is an AMD graphics card that retax can use.
+#[must_use]
+pub fn amd_adapter_present() -> bool {
+    factory()
+        .and_then(|factory| amd_adapter(&factory))
+        .is_ok_and(|adapter| adapter.is_some())
+}
+
+/// The console's device creation.
+///
+/// Source: observed: four arguments, the third the interface ID, the fourth the result.
+///
+/// # Safety
+///
+/// `riid` and `device` are as `create_device` asks. The other two arguments are not read.
+unsafe extern "system" fn d3d12_xbox_create_device(
+    _adapter: *mut c_void,
+    _parameters: *const c_void,
+    riid: *const GUID,
+    device: *mut *mut c_void,
+) -> HRESULT {
+    let choice = CHOICE.get().copied().unwrap_or(DeviceChoice::Amd);
+    // SAFETY: the program passes the pointers its own call to the console function would take.
+    unsafe { create_device(choice, riid, device) }
+}
+
+/// Registered so that a program which imports it loads. It stops the run, and so reads none of its arguments.
+///
+/// Source: assumed to be the PC function of the same name.
+extern "system" fn d3d12_serialize_versioned_root_signature() -> ! {
+    stop("D3D12SerializeVersionedRootSignature is not implemented")
+}
+
+/// A DXGI factory, which lists the graphics adapters.
+fn factory() -> windows::core::Result<IDXGIFactory4> {
+    // SAFETY: the call has no pointer arguments of ours; the binding owns the factory it returns.
+    unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
+}
+
+/// The first AMD graphics card, if there is one.
+fn amd_adapter(factory: &IDXGIFactory4) -> windows::core::Result<Option<IDXGIAdapter1>> {
+    let mut adapters = Vec::new();
+    let mut infos = Vec::new();
+    for index in 0..u32::MAX {
+        // SAFETY: any index may be asked for; one past the last adapter gives `DXGI_ERROR_NOT_FOUND`.
+        let adapter = match unsafe { factory.EnumAdapters1(index) } {
+            Ok(adapter) => adapter,
+            Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
+            Err(error) => return Err(error),
+        };
+        // SAFETY: `adapter` is a live adapter, and the binding gives the structure to write to.
+        let description = unsafe { adapter.GetDesc1() }?;
+        infos.push(AdapterInfo {
+            vendor_id: description.VendorId,
+            software: description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0.cast_unsigned() != 0,
+        });
+        adapters.push(adapter);
+    }
+    Ok(pick_amd(&infos).and_then(|index| adapters.into_iter().nth(index)))
+}
+
+/// The PC device on the adapter `choice` asks for; `None` when there is no such adapter.
+fn pc_device(choice: DeviceChoice) -> windows::core::Result<Option<ID3D12Device>> {
+    let factory = factory()?;
+    let adapter = match choice {
+        DeviceChoice::Amd => amd_adapter(&factory)?,
+        // SAFETY: the factory is live; the binding passes the interface ID that matches the type asked for.
+        DeviceChoice::Software => Some(unsafe { factory.EnumWarpAdapter::<IDXGIAdapter1>() }?),
+    };
+    let Some(adapter) = adapter else {
+        return Ok(None);
+    };
+    let mut device = None;
+    // SAFETY: `adapter` is a live adapter, and `device` is a local the binding writes the new device to.
+    unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &raw mut device) }?;
+    Ok(device)
+}
+
+/// Creates a Direct3D 12 device and writes retax's own object for it to `device`.
+///
+/// `riid` is only checked, because the object is the same whichever interface was asked for; an interface retax does
+/// not make stops the run. As on the PC, a null `device` creates nothing and gives `S_FALSE` if a device could be
+/// created.
+///
+/// # Safety
+///
+/// `riid` must be null or point to a `GUID`, and `device` must be null or valid for writing a pointer.
+pub unsafe fn create_device(
+    choice: DeviceChoice,
+    riid: *const GUID,
+    device: *mut *mut c_void,
+) -> HRESULT {
+    let accepted = [ID3D12Device::IID, ID3D12Device11::IID];
+    // SAFETY: the caller gives a null `riid` or one that points to a `GUID`.
+    unsafe { object::check_interface(riid, &accepted, "D3D12XboxCreateDevice") };
+    match pc_device(choice) {
+        // Only a missing AMD card gives no device: a successful `D3D12CreateDevice` always gives one.
+        Ok(None) => {
+            let _ = writeln!(io::stderr(), "error: {NO_AMD_CARD}");
+            DXGI_ERROR_NOT_FOUND
+        }
+        Ok(Some(_)) if device.is_null() => S_FALSE,
+        Ok(Some(pc)) => {
+            // SAFETY: `device` is not null, so the caller says it is valid for writing.
+            unsafe { device.write(object::wrap(Kind::Device, pc)) };
+            S_OK
+        }
+        Err(error) => {
+            let result = error.code();
+            let _ = writeln!(
+                io::stderr(),
+                "error: cannot create the graphics device: {result}"
+            );
+            result
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Device11};
+    use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_NOT_FOUND, IDXGIAdapter1};
+    use windows::core::{GUID, HRESULT, Interface};
+
+    use super::{amd_adapter_present, create_device, factory, functions, set_device_choice};
+    use crate::DeviceChoice;
+    use crate::object::Wrapped;
+
+    type CreateDevice = unsafe extern "system" fn(
+        *mut c_void,
+        *const c_void,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT;
+
+    /// Direct3D has one device per adapter in a process, so tests that create devices take turns: one reads the PC
+    /// device's reference count.
+    static PC_DEVICE: Mutex<()> = Mutex::new(());
+
+    fn one_at_a_time() -> MutexGuard<'static, ()> {
+        PC_DEVICE.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    type RefMethod = unsafe extern "system" fn(*mut c_void) -> u32;
+
+    /// The method at `position` of the table that `object` points to.
+    fn method(object: *mut c_void, position: usize) -> RefMethod {
+        // SAFETY: the object begins with the pointer to its table of 512 methods.
+        let table = unsafe { object.cast::<*const [usize; 512]>().read() };
+        // SAFETY: that table is a static array.
+        let table = unsafe { &*table };
+        // SAFETY: the positions asked for here are AddRef and Release, which have this signature.
+        unsafe { std::mem::transmute::<usize, RefMethod>(table[position]) }
+    }
+
+    /// The references the PC object has, counted by taking one and giving it back.
+    fn pc_count(pc: &ID3D12Device) -> u32 {
+        let vtable = &Interface::vtable(pc).base__.base__;
+        // SAFETY: `pc` is a live COM object, and the reference taken is given back below.
+        unsafe { (vtable.AddRef)(pc.as_raw()) };
+        // SAFETY: gives back the reference taken above.
+        unsafe { (vtable.Release)(pc.as_raw()) }
+    }
+
+    #[test]
+    fn references_taken_and_given_back_by_many_threads_cancel_out() {
+        let _turn = one_at_a_time();
+        let mut device = null_mut();
+        // SAFETY: both pointers are to locals of the right types.
+        let result =
+            unsafe { create_device(DeviceChoice::Software, &ID3D12Device::IID, &raw mut device) };
+        assert_eq!(result.0, 0);
+        let (add_ref, release) = (method(device, 1), method(device, 2));
+
+        let address = device.expose_provenance();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(move || {
+                    let device = std::ptr::with_exposed_provenance_mut::<c_void>(address);
+                    for _ in 0..10_000 {
+                        // SAFETY: the test's own reference keeps the object alive.
+                        unsafe { add_ref(device) };
+                        // SAFETY: gives back the reference taken above.
+                        unsafe { release(device) };
+                    }
+                });
+            }
+        });
+
+        // SAFETY: the test still holds its one reference.
+        assert_eq!(unsafe { add_ref(device) }, 2);
+        // SAFETY: gives back the reference taken above.
+        assert_eq!(unsafe { release(device) }, 1);
+        // SAFETY: the last reference; `device` is not used again.
+        assert_eq!(unsafe { release(device) }, 0);
+    }
+
+    #[test]
+    fn a_null_result_pointer_creates_nothing() {
+        let _turn = one_at_a_time();
+        // SAFETY: a null result pointer is allowed.
+        let result =
+            unsafe { create_device(DeviceChoice::Software, &ID3D12Device::IID, null_mut()) };
+        assert_eq!(result.0, 1);
+    }
+
+    /// Whether the PC device behind `device` is Windows' software device.
+    fn is_software(device: *mut c_void) -> bool {
+        // SAFETY: `device` is a live object that retax made as a `Wrapped<ID3D12Device>`.
+        let pc = unsafe { &(*device.cast::<Wrapped<ID3D12Device>>()).pc };
+        let factory = factory().unwrap();
+        // SAFETY: the factory is live.
+        let warp = unsafe { factory.EnumWarpAdapter::<IDXGIAdapter1>() }.unwrap();
+        // SAFETY: `warp` is a live adapter.
+        let warp = unsafe { warp.GetDesc1() }.unwrap().AdapterLuid;
+        // SAFETY: `pc` is a live device.
+        let luid = unsafe { pc.GetAdapterLuid() };
+        luid == warp
+    }
+
+    #[test]
+    fn the_console_call_creates_the_device_that_was_chosen_first() {
+        let _turn = one_at_a_time();
+        set_device_choice(DeviceChoice::Software);
+        set_device_choice(DeviceChoice::Amd);
+        let (_, address) = functions()
+            .into_iter()
+            .find(|(name, _)| *name == "D3D12XboxCreateDevice")
+            .unwrap();
+        // SAFETY: that name's address is a function of this type.
+        let stand_in = unsafe {
+            std::mem::transmute::<*const (), CreateDevice>(std::ptr::with_exposed_provenance(
+                address,
+            ))
+        };
+
+        let mut device = null_mut();
+        // SAFETY: the unused arguments may be null, and the others point to locals of the right types.
+        let result = unsafe {
+            stand_in(
+                null_mut(),
+                std::ptr::null(),
+                &ID3D12Device11::IID,
+                &raw mut device,
+            )
+        };
+        assert_eq!(result.0, 0);
+        assert!(is_software(device));
+        // SAFETY: the last reference; `device` is not used again.
+        assert_eq!(unsafe { method(device, 2)(device) }, 0);
+    }
+
+    #[test]
+    fn only_an_amd_card_is_used_when_the_software_device_is_not_asked_for() {
+        let _turn = one_at_a_time();
+        let mut device = null_mut();
+        // SAFETY: both pointers are to locals of the right types.
+        let result =
+            unsafe { create_device(DeviceChoice::Amd, &ID3D12Device::IID, &raw mut device) };
+        if amd_adapter_present() {
+            assert_eq!(result.0, 0);
+            assert!(!is_software(device));
+            // SAFETY: the last reference; `device` is not used again.
+            assert_eq!(unsafe { method(device, 2)(device) }, 0);
+        } else {
+            assert_eq!(result, DXGI_ERROR_NOT_FOUND);
+            assert!(device.is_null());
+        }
+    }
+
+    #[test]
+    fn a_device_counts_its_references_and_releases_the_pc_device() {
+        let _turn = one_at_a_time();
+        let mut device = null_mut();
+        // SAFETY: both pointers are to locals of the right types.
+        let result = unsafe {
+            create_device(
+                DeviceChoice::Software,
+                &ID3D12Device11::IID,
+                &raw mut device,
+            )
+        };
+        assert_eq!(result.0, 0);
+        assert!(!device.is_null());
+
+        // SAFETY: `create_device` made this object as a `Wrapped<ID3D12Device>`, and it is still alive.
+        let pc = unsafe { &(*device.cast::<Wrapped<ID3D12Device>>()).pc }.clone();
+        let before = pc_count(&pc);
+
+        // SAFETY: `device` is the live object.
+        assert_eq!(unsafe { method(device, 1)(device) }, 2);
+        // SAFETY: as above.
+        assert_eq!(unsafe { method(device, 2)(device) }, 1);
+        assert_eq!(pc_count(&pc), before);
+        // SAFETY: the last reference; `device` is not used again.
+        assert_eq!(unsafe { method(device, 2)(device) }, 0);
+        assert_eq!(pc_count(&pc), before - 1);
+    }
+}

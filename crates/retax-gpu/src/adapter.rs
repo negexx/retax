@@ -7,6 +7,7 @@ pub const AMD_VENDOR_ID: u32 = 0x1002;
 pub const NO_AMD_CARD: &str = "no AMD graphics card was found; retax uses only AMD cards, or Windows' software device with --software-device";
 
 /// The graphics device that retax creates.
+#[derive(Clone, Copy)]
 pub enum DeviceChoice {
     /// The first AMD graphics card that is not a software device.
     Amd,
