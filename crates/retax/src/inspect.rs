@@ -23,7 +23,8 @@ const FILE_SHARE_WRITE: u32 = 0x2;
 /// Inspects `folder` and writes the JSON report to `out`, replacing any file there.
 /// Returns the number of files reported.
 pub fn run(folder: &Path, out: &Path) -> Result<usize, String> {
-    if !folder.is_dir() {
+    let metadata = fs::metadata(folder).map_err(|err| folder_check_error(&err))?;
+    if !metadata.is_dir() {
         return Err("folder not found".to_string());
     }
     check_out_path(folder, out)?;
@@ -91,10 +92,7 @@ fn temp_path(out: &Path) -> PathBuf {
 /// name. It may not exist yet; then its parent must. Returns the entry, the path the report is
 /// written to. Only a path that does not exist is reported as missing; any other error refuses it.
 pub fn check_out_path(folder: &Path, out: &Path) -> Result<PathBuf, String> {
-    let folder = fs::canonicalize(folder).map_err(|err| match err.kind() {
-        io::ErrorKind::NotFound => "folder not found".to_string(),
-        _ => format!("cannot check folder: {err}"),
-    })?;
+    let folder = fs::canonicalize(folder).map_err(|err| folder_check_error(&err))?;
     let name = out.file_name().ok_or("output path has no file name")?;
     let parent = match out.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -122,6 +120,15 @@ pub fn check_out_path(folder: &Path, out: &Path) -> Result<PathBuf, String> {
         }
     }
     Ok(entry)
+}
+
+/// The error for a folder that cannot be read. Only a missing folder is reported as missing; any
+/// other error, such as an invalid name or access denied, is reported with its own message.
+fn folder_check_error(err: &io::Error) -> String {
+    match err.kind() {
+        io::ErrorKind::NotFound => "folder not found".to_string(),
+        _ => format!("cannot check folder: {err}"),
+    }
 }
 
 /// Whether two canonical paths can be compared with `starts_with`. A network path (UNC) is only
@@ -416,6 +423,24 @@ mod tests {
         let err = check_out_path(&folder, &out).unwrap_err();
         fs::remove_dir_all(&root).unwrap();
         assert_eq!(err, "output folder does not exist");
+    }
+
+    #[test]
+    fn run_does_not_report_a_folder_it_cannot_check_as_missing() {
+        let root = scratch_dir("run_folder_bad_name");
+        let err = run(&root.join("bad?dir"), &root.join("report.json")).unwrap_err();
+        fs::remove_dir_all(&root).unwrap();
+        assert!(err.starts_with("cannot check folder: "), "{err}");
+    }
+
+    #[test]
+    fn run_reports_a_file_in_place_of_the_folder_as_folder_not_found() {
+        let root = scratch_dir("run_folder_is_file");
+        let file = root.join("a.dll");
+        fs::write(&file, b"x").unwrap();
+        let err = run(&file, &root.join("report.json")).unwrap_err();
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(err, "folder not found");
     }
 
     fn comparable(folder: &str, out: &str) -> bool {
