@@ -1,5 +1,6 @@
-//! End-to-end tests for `retax run`. Each test writes a hand-made program into its own folder, using the builder in this
-//! file, and runs the built `retax` on it. No program binary is in the repository, and no game file is read.
+//! End-to-end tests for `retax run`. Each test runs the built `retax` on a program in its own folder. Most write a
+//! hand-made program with the builder in this file. The failure tests change a copy of the test program that
+//! `test_program()` builds. No program binary is in the repository, and no game file is read.
 
 #![allow(
     clippy::arithmetic_side_effects,
@@ -10,11 +11,15 @@
 
 mod common;
 
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::thread;
+use std::time::Duration;
 
 use common::{file_bytes, fresh_dir, stderr, test_program};
+use retax_pe::PeFile;
 
 /// The import that a hand-made program calls from its entry point.
 enum Import {
@@ -173,13 +178,87 @@ fn entries(folder: &Path) -> usize {
     fs::read_dir(folder).expect("read the folder").count()
 }
 
+/// The bytes of the test program that `test_program()` builds.
+fn test_program_bytes() -> Vec<u8> {
+    fs::read(test_program()).expect("read the test program")
+}
+
+/// A `u32` from a header, as a file offset.
+fn offset_of(value: u32) -> usize {
+    usize::try_from(value).expect("a u32 fits in usize")
+}
+
+/// The little-endian `u16` at file offset `at`.
+fn read_u16(file: &[u8], at: usize) -> u16 {
+    u16::from_le_bytes([file[at], file[at + 1]])
+}
+
+/// The little-endian `u32` at file offset `at`.
+fn read_u32(file: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([file[at], file[at + 1], file[at + 2], file[at + 3]])
+}
+
+/// The file offset of the PE signature, which `e_lfanew` at 0x3C names.
+fn nt_offset(file: &[u8]) -> usize {
+    offset_of(read_u32(file, 0x3C))
+}
+
+/// The file offset of data directory `index`. The optional header follows the 4-byte signature and the 20-byte COFF
+/// header, and its 112 standard fields come before the directories. Each directory is an RVA and a size.
+fn directory_offset(file: &[u8], index: usize) -> usize {
+    nt_offset(file) + 24 + 112 + 8 * index
+}
+
+/// A copy of `file` with each `(offset, bytes)` written over it.
+fn patched(file: &[u8], edits: &[(usize, &[u8])]) -> Vec<u8> {
+    let mut copy = file.to_vec();
+    for (at, bytes) in edits {
+        put(&mut copy, *at, bytes);
+    }
+    copy
+}
+
+/// The file offset of `needle`. It must occur exactly once, so that a test changes the one place it means.
+fn find_unique(file: &[u8], needle: &[u8]) -> usize {
+    let found: Vec<usize> = file
+        .windows(needle.len())
+        .enumerate()
+        .filter(|(_, window)| *window == needle)
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(
+        found.len(),
+        1,
+        "{:?} must occur exactly once in the test program",
+        String::from_utf8_lossy(needle)
+    );
+    found[0]
+}
+
+/// The file offset of the byte at `rva`. The loader copies that byte to `rva`, so it lies in the raw data of the section
+/// that holds `rva`, within the section's virtual size.
+fn file_offset(pe: &PeFile, rva: u32) -> usize {
+    let section = pe
+        .sections
+        .iter()
+        .find(|section| {
+            rva >= section.virtual_address
+                && rva - section.virtual_address < section.raw_size.min(section.virtual_size)
+        })
+        .expect("the RVA lies in a section's raw data");
+    offset_of(section.raw_offset + (rva - section.virtual_address))
+}
+
 #[test]
 fn run_without_a_program_is_a_usage_error() {
     let root = fresh_dir("run", "no_program");
+    let tmp = temp_folder(&root);
 
     let output = Command::new(env!("CARGO_BIN_EXE_retax"))
         .arg("run")
         .current_dir(&root)
+        .env("TMP", &tmp)
+        .env("TEMP", &tmp)
         .output()
         .expect("run retax");
 
@@ -190,6 +269,7 @@ fn run_without_a_program_is_a_usage_error() {
         stderr(&output)
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+    assert_eq!(entries(&tmp), 0, "a run folder was left behind");
 }
 
 #[test]
@@ -383,4 +463,195 @@ fn the_test_program_returns_its_result_and_its_folder_is_not_written() {
     assert_eq!(stderr(&output), "");
     assert_eq!(entries(&tmp), 0, "a run folder was left behind");
     assert_eq!(file_bytes(&title), before, "the program's folder changed");
+}
+
+#[test]
+fn missing_imports_are_listed_and_a_dll_beside_the_program_is_not_loaded() {
+    // The program imports from a library that no stand-in or system DLL has. A copy of ws2_32.dll beside the program,
+    // under that library's name, exports the two ordinals the program imports. The loader must not load it, so both
+    // imports are still listed as missing.
+    let root = fresh_dir("run", "missing_imports");
+    let tmp = temp_folder(&root);
+    let title = root.join("title");
+    fs::create_dir_all(&title).expect("create the title folder");
+    let original = test_program_bytes();
+    // Each new name is as long as the one it replaces, so no offset in the file moves.
+    let library_name = find_unique(&original, b"retax_synthetic_ordinals.dll\0");
+    let function_name = find_unique(&original, b"CloseHandle\0");
+    let program = patched(
+        &original,
+        &[
+            (library_name, b"retax_nosuchlib_ordinals.dll\0"),
+            (function_name, b"CloseHandlX\0"),
+        ],
+    );
+    write_file(&title, "basic.exe", &program);
+    let system_root = env::var_os("SystemRoot").expect("SystemRoot is set on Windows");
+    let ws2 = fs::read(Path::new(&system_root).join("System32").join("ws2_32.dll"))
+        .expect("read ws2_32.dll");
+    let exports = retax_pe::parse(&ws2)
+        .expect("parse ws2_32.dll")
+        .exports
+        .expect("ws2_32.dll has an export directory");
+    for ordinal in [1, 7] {
+        assert!(
+            exports
+                .functions
+                .iter()
+                .any(|export| export.ordinal == ordinal),
+            "ws2_32.dll does not export ordinal {ordinal}"
+        );
+    }
+    let copy = write_file(&title, "retax_nosuchlib_ordinals.dll", &ws2);
+    let before = file_bytes(&title);
+
+    let output = run(&title, &title.join("basic.exe"), &tmp);
+
+    let errors = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "stderr: {errors}");
+    for line in [
+        "error: missing import retax_nosuchlib_ordinals.dll ordinal 1",
+        "error: missing import retax_nosuchlib_ordinals.dll ordinal 7",
+        "error: missing import kernel32.dll CloseHandlX",
+        "error: program was not started",
+    ] {
+        assert!(
+            errors.lines().any(|found| found == line),
+            "stderr has no {line:?} line: {errors}"
+        );
+    }
+    assert_eq!(errors.lines().count(), 4, "stderr: {errors}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+    assert_eq!(entries(&tmp), 0, "a run folder was left behind");
+    assert_eq!(file_bytes(&title), before, "the program's folder changed");
+    // Deleting the copy shows that no process still holds it. A virus scanner can hold a new file for a moment, so the
+    // deletion is retried for up to five seconds, as the run folder's removal is.
+    let deleted = (0..50).any(|attempt| {
+        if attempt > 0 {
+            thread::sleep(Duration::from_millis(100));
+        }
+        fs::remove_file(&copy).is_ok()
+    });
+    assert!(deleted, "the copy beside the program is still held");
+}
+
+#[test]
+fn the_test_program_that_crashes_on_entry_is_reported_with_its_exception_code() {
+    let root = fresh_dir("run", "test_program_crash");
+    let tmp = temp_folder(&root);
+    let title = root.join("title");
+    fs::create_dir_all(&title).expect("create the title folder");
+    let original = test_program_bytes();
+    let pe = retax_pe::parse(&original).expect("parse the test program");
+    // `ud2` is the two bytes 0F 0B. Written over the entry point, they make its first instruction an illegal one.
+    let entry = file_offset(&pe, pe.entry_point_rva);
+    write_file(
+        &title,
+        "basic.exe",
+        &patched(&original, &[(entry, &[0x0F, 0x0B])]),
+    );
+    let before = file_bytes(&title);
+
+    let output = run(&root, &title.join("basic.exe"), &tmp);
+
+    assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr(&output));
+    assert_eq!(
+        stderr(&output),
+        "error: program crashed with exception 0xc000001d\n"
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+    assert_eq!(entries(&tmp), 0, "a run folder was left behind");
+    assert_eq!(file_bytes(&title), before, "the program's folder changed");
+}
+
+#[test]
+fn the_test_program_without_an_exception_table_returns_14() {
+    let root = fresh_dir("run", "test_program_no_table");
+    let tmp = temp_folder(&root);
+    let title = root.join("title");
+    fs::create_dir_all(&title).expect("create the title folder");
+    let original = test_program_bytes();
+    // Data directory 3 is the exception table. Without it the loader registers no unwind data, so the stack walk finds
+    // no function at its first frame, and check 14 returns 14.
+    write_file(
+        &title,
+        "basic.exe",
+        &patched(&original, &[(directory_offset(&original, 3), &[0; 8])]),
+    );
+    let before = file_bytes(&title);
+
+    let output = run(&root, &title.join("basic.exe"), &tmp);
+
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "program returned 14\n"
+    );
+    assert_eq!(stderr(&output), "");
+    assert_eq!(entries(&tmp), 0, "a run folder was left behind");
+    assert_eq!(file_bytes(&title), before, "the program's folder changed");
+}
+
+#[test]
+fn refused_programs_are_not_started_and_leave_nothing_behind() {
+    let original = test_program_bytes();
+    let machine = nt_offset(&original) + 4;
+    let characteristics = machine + 18;
+    let dll = read_u16(&original, characteristics) | 0x2000;
+    // Each case gives the file and the reason that retax prints. The machine's reason names the value it refuses.
+    let cases: [(&str, Vec<u8>, &str); 4] = [
+        (
+            "not_a_pe",
+            b"not a pe".to_vec(),
+            "error: not a supported program: bad DOS signature",
+        ),
+        (
+            "machine",
+            patched(&original, &[(machine, &0x014Cu16.to_le_bytes())]),
+            "error: not a supported program: unsupported machine 0x014c",
+        ),
+        (
+            "dll",
+            patched(&original, &[(characteristics, &dll.to_le_bytes())]),
+            "error: refused: the program is a DLL",
+        ),
+        (
+            "no_relocations",
+            patched(&original, &[(directory_offset(&original, 5), &[0; 8])]),
+            "error: refused: the program has no relocation information",
+        ),
+    ];
+    for (name, bytes, reason) in cases {
+        let root = fresh_dir("run", &format!("refused_{name}"));
+        let tmp = temp_folder(&root);
+        let title = root.join("title");
+        fs::create_dir_all(&title).expect("create the title folder");
+        write_file(&title, "refused.exe", &bytes);
+        let before = file_bytes(&title);
+
+        let output = run(&root, &title.join("refused.exe"), &tmp);
+
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{name}: stderr: {}",
+            stderr(&output)
+        );
+        assert_eq!(
+            stderr(&output),
+            format!("{reason}\nerror: program was not started\n"),
+            "{name}: stderr"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "",
+            "{name}: stdout"
+        );
+        assert_eq!(entries(&tmp), 0, "{name}: a run folder was left behind");
+        assert_eq!(
+            file_bytes(&title),
+            before,
+            "{name}: the program's folder changed"
+        );
+    }
 }

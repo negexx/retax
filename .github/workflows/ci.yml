@@ -27,3 +27,6 @@ jobs:
         run: cargo clippy --locked --manifest-path test-titles/basic/Cargo.toml --target-dir target/test-title-lint -- -D warnings
       - name: Test
         run: cargo test --locked --workspace
+      # A release link can drop a thread routine that nothing refers to, so the end-to-end tests also run on a release build.
+      - name: Test end to end, release build
+        run: cargo test --locked --release -p retax --test run
