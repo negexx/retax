@@ -27,6 +27,14 @@ const FIXUP_LEN: u64 = 8;
 const PAGE_SIZE: u64 = 0x1000;
 /// The index of the exception directory.
 const EXCEPTION_DIRECTORY: usize = 3;
+/// The protections that let Windows read a table: read-only, read-write, and the two that also execute. `PAGE_EXECUTE`
+/// alone and `PAGE_NOACCESS` do not let it read.
+const READABLE: [u32; 4] = [
+    PAGE_READONLY,
+    PAGE_READWRITE,
+    PAGE_EXECUTE_READ,
+    PAGE_EXECUTE_READWRITE,
+];
 /// The bytes of one `RUNTIME_FUNCTION`: its begin RVA, its end RVA and the RVA of its unwind info.
 const RUNTIME_FUNCTION_LEN: u32 = 12;
 /// The fixed four-byte header of an unwind info, which must lie inside the image.
@@ -265,6 +273,46 @@ pub fn exception_table(pe: &PeFile, image: &[u8]) -> Result<Option<(u32, u32)>, 
         previous_end = Some(function.end_rva);
     }
     Ok(Some((directory.rva, count)))
+}
+
+/// Refuses an exception table that Windows cannot read. The table is the entries that the data directory lists, 12
+/// bytes each, and each of its bytes inside the image must lie in a range of `plan` whose protection allows a read. A
+/// part of the table past the end of the image is left to `exception_table`, which refuses it as out of bounds. The
+/// table's location is in the data directory, so this can run before the helper DLL is loaded and before the image is
+/// protected.
+///
+/// # Errors
+///
+/// Returns `Refused` if a byte of the table that lies inside the image is in memory whose protection does not allow a
+/// read.
+pub(crate) fn check_table_readable(pe: &PeFile, plan: &[Protection]) -> Result<(), LoadError> {
+    let Some(directory) = pe.data_directories.get(EXCEPTION_DIRECTORY).copied() else {
+        return Ok(());
+    };
+    let unreadable =
+        || LoadError::Refused("the exception table is in memory that cannot be read".to_string());
+    let count = directory.size / RUNTIME_FUNCTION_LEN;
+    // A table whose end does not fit in 32 bits lies past the image, which `exception_table` refuses.
+    let Some(end) = count
+        .checked_mul(RUNTIME_FUNCTION_LEN)
+        .and_then(|len| directory.rva.checked_add(len))
+    else {
+        return Ok(());
+    };
+    let end = end.min(pe.size_of_image);
+    let mut at = directory.rva;
+    while at < end {
+        let covering = plan.iter().find(|range| {
+            READABLE.contains(&range.flags)
+                && at
+                    .checked_sub(range.rva)
+                    .is_some_and(|offset| offset < range.size)
+        });
+        let range = covering.ok_or_else(unreadable)?;
+        // `range` holds `at`, so its end is past `at`. The walk goes on from there, and ends at the end of the table.
+        at = range.rva.saturating_add(range.size);
+    }
+    Ok(())
 }
 
 /// The `RUNTIME_FUNCTION` at the start of `bytes`: its begin RVA, its end RVA and the RVA of its unwind info.

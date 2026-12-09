@@ -19,7 +19,9 @@ use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 
 use crate::checks::{check_supported, entry_rva};
 use crate::error::LoadError;
-use crate::image::{Protection, exception_table, layout, protection_plan, relocate};
+use crate::image::{
+    Protection, check_table_readable, exception_table, layout, protection_plan, relocate,
+};
 use crate::imports::{StandIn, resolve_imports, shares_a_slot, system_resolver, write_slots};
 use crate::memory::Reservation;
 use crate::threads::{
@@ -101,10 +103,11 @@ struct Written {
 /// # Errors
 ///
 /// Returns `Refused` if a program has already been loaded in this process, or another load is working. Returns `Parse`
-/// if the bytes are not a supported PE image. Returns `Refused` for a program the loader does not support, and for an
-/// entry point or thread routine that is not in executable memory. Returns `OutOfBounds` for a table or address outside
-/// the program's memory, `MissingImports` listing each unresolved import, and `Windows` or `Helper` when Windows refuses
-/// a memory, module or table call. A load that fails gives the process back.
+/// if the bytes are not a supported PE image. Returns `Refused` for a program the loader does not support, for an entry
+/// point or thread routine that is not in executable memory, and for an exception table in memory that cannot be read.
+/// Returns `OutOfBounds` for a table or address outside the program's memory, `MissingImports` listing each unresolved
+/// import, and `Windows` or `Helper` when Windows refuses a memory, module or table call. A load that fails gives the
+/// process back.
 pub fn load(
     program: &[u8],
     stand_ins: &[StandIn],
@@ -116,6 +119,9 @@ pub fn load(
     let entry = entry_rva(&pe)?;
     let plan = protection_plan(&pe)?;
     check_executable(&plan, entry, "the entry point")?;
+    // The table's location is in the data directory, so it is checked before any memory is reserved or the helper DLL
+    // is written.
+    check_table_readable(&pe, &plan)?;
     let size = usize::try_from(pe.size_of_image).map_err(|_| LoadError::OutOfBounds("image"))?;
     let mut reservation = Reservation::new(size)?;
     let written = write_image(

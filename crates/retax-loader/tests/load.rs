@@ -109,6 +109,51 @@ fn an_exception_table_past_the_image_is_refused() {
 }
 
 #[test]
+fn an_exception_table_in_memory_with_no_access_is_refused() {
+    let _serial = serial();
+    // `.rdata` has no characteristics, so its pages get no access, and the table at RVA 0x2094 lies in them. Its entry
+    // is past the image, so the load would be refused for that too if the check did not refuse it first.
+    let mut bytes = program();
+    put(&mut bytes, 0x194, &0u32.to_le_bytes());
+    put_directory(&mut bytes, 3, 0x2094, 12);
+    put(&mut bytes, 0x494, &runtime_function(0x1000, 0x3001, 0x2FF0));
+    assert_eq!(
+        load_bytes(&bytes, &[answer_stand_in()])
+            .expect_err("a table in memory with no access is refused"),
+        refused("the exception table is in memory that cannot be read")
+    );
+}
+
+#[test]
+fn an_exception_table_in_execute_only_memory_is_refused() {
+    let _serial = serial();
+    // `.rdata` is executable and not readable, which gives PAGE_EXECUTE, and the table at RVA 0x2094 lies in it.
+    let mut bytes = program();
+    put(&mut bytes, 0x194, &0x2000_0000u32.to_le_bytes());
+    put_directory(&mut bytes, 3, 0x2094, 12);
+    put(&mut bytes, 0x494, &runtime_function(0x1000, 0x3001, 0x2FF0));
+    assert_eq!(
+        load_bytes(&bytes, &[answer_stand_in()])
+            .expect_err("a table in execute-only memory is refused"),
+        refused("the exception table is in memory that cannot be read")
+    );
+}
+
+#[test]
+fn an_exception_table_in_read_only_memory_passes_the_check() {
+    let _serial = serial();
+    // `.rdata` is read-only, so the table passes the check, and the load goes on to the imports. With no stand-ins, the
+    // import is missing, which is the refusal that shows the check passed.
+    let mut bytes = program();
+    put_directory(&mut bytes, 3, 0x2094, 12);
+    put(&mut bytes, 0x494, &runtime_function(0x1000, 0x3001, 0x2FF0));
+    assert_eq!(
+        load_bytes(&bytes, &[]).expect_err("the missing import is refused"),
+        LoadError::MissingImports(vec!["standin.dll Answer".to_string()])
+    );
+}
+
+#[test]
 fn an_entry_point_outside_executable_memory_is_refused() {
     let _serial = serial();
     // RVA 0x2000 is in `.rdata`, which is read-only, so the entry point is not code.
