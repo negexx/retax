@@ -11,6 +11,7 @@
 mod common;
 
 use std::ffi::c_void;
+use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::thread;
@@ -116,10 +117,16 @@ fn a_thread_that_process_attach_starts_gets_no_event_and_one_that_the_entry_poin
         symbol: Symbol::Name("Answer"),
         address: stand_in as *const () as usize,
     }];
+    // An empty folder of this run's own. A helper's file name holds the process id, which Windows gives out again, so a
+    // shared folder could still hold the file of an earlier run.
+    let folder =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("run-events-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(&folder).expect("the test folder can be created");
     let loaded = load(
         &program_with_thread_routine(0x1_4000_1010),
         &stand_ins,
-        Path::new(env!("CARGO_TARGET_TMPDIR")),
+        &folder,
     )
     .expect("the program loads");
     // SAFETY: the program is the hand-made test program. Its thread routine and its entry point both reach `stand_in`,
