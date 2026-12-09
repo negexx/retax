@@ -22,7 +22,9 @@ use crate::error::LoadError;
 use crate::image::{Protection, exception_table, layout, protection_plan, relocate};
 use crate::imports::{StandIn, resolve_imports, shares_a_slot, system_resolver, write_slots};
 use crate::memory::Reservation;
-use crate::threads::{TlsRoutine, forward_thread_events, load_helper, run_stop_routines};
+use crate::threads::{
+    TlsRoutine, forward_thread_events, load_helper, run_stop_routines, thread_events_open,
+};
 use crate::tls::tls_plan;
 
 /// The program's entry point: a function with no arguments that returns a `u32`.
@@ -99,8 +101,9 @@ pub fn load(
 }
 
 impl Loaded {
-    /// Runs the program. Its thread routines are forwarded, and each gets the process-start call. Then the entry point
-    /// is called, and the stop routines run. Returns what the entry point returns.
+    /// Runs the program. Its thread routines are forwarded, and each gets the process-start call. Thread events open
+    /// once those calls have returned. Then the entry point is called, and the stop routines run. Returns what the
+    /// entry point returns.
     ///
     /// # Errors
     ///
@@ -121,6 +124,9 @@ impl Loaded {
             // the process-start call that the program's routines expect.
             unsafe { routine(module, DLL_PROCESS_ATTACH, null_mut()) };
         }
+        // Thread starts and exits are forwarded from here on. Those that came during the process-start calls were dropped,
+        // so no routine sees a thread event until every process-start call has returned.
+        thread_events_open();
         // SAFETY: the entry point's address is the image base plus an RVA that `entry_rva` checked to lie inside the image,
         // and that `load` checked to lie in executable memory of it. The image stays mapped. The loader cannot check what
         // the program does, so calling the entry point is what the user asked for, with the program's full rights.

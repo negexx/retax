@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
 
-use retax_loader::{LoadError, TlsRoutine, forward_thread_events, run_stop_routines};
+use retax_loader::{
+    LoadError, TlsRoutine, forward_thread_events, run_stop_routines, thread_events_open,
+};
 use windows_sys::Win32::System::SystemServices::{
     DLL_PROCESS_DETACH, DLL_THREAD_ATTACH, DLL_THREAD_DETACH,
 };
@@ -53,6 +55,9 @@ fn routines_see_thread_starts_and_exits_once_forwarding_starts() {
     // The module value is passed on and never read.
     unsafe { forward_thread_events(0x1234, vec![record as TlsRoutine]) }
         .expect("forwarding starts");
+    // `run` opens thread events once the process-start routines have returned. This test has no process-start
+    // call, so it opens them here, after forwarding starts.
+    thread_events_open();
 
     let late = thread::spawn(current_thread)
         .join()

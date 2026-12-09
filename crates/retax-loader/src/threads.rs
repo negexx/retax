@@ -12,7 +12,7 @@ use std::path::Path;
 use std::process;
 use std::ptr::{null_mut, read_volatile, with_exposed_provenance_mut};
 use std::slice;
-use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 use windows_sys::Win32::Foundation::{GetLastError, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::LoadLibraryExW;
@@ -217,10 +217,12 @@ fn io_error(what: &str, err: &io::Error) -> LoadError {
 /// A routine with the signature of a TLS callback: it takes a module handle, a reason code and a reserved pointer.
 pub type TlsRoutine = unsafe extern "system" fn(*mut c_void, u32, *mut c_void);
 
-/// The routines of the one program in this process, and the module handle that they are given.
+/// The routines of the one program in this process, the module handle that they are given, and whether thread events
+/// are open. They start closed, and `thread_events_open` opens them.
 struct Routines {
     module: usize,
-    routines: Vec<TlsRoutine>,
+    callbacks: Vec<TlsRoutine>,
+    open: AtomicBool,
 }
 
 /// The stored routines. It is null until `forward_thread_events` stores some, and again once they have been
@@ -235,7 +237,8 @@ static FORWARD: AtomicPtr<Routines> = AtomicPtr::new(null_mut());
 static THREAD_CALLBACK: TlsRoutine = on_thread_event;
 
 /// Forwards thread starts and exits to `routines`, and the process detach that ends the program. Each routine
-/// is called with `module` as its first argument, the reason as its second and null as its third.
+/// is called with `module` as its first argument, the reason as its second and null as its third. Thread starts
+/// and exits are dropped until `thread_events_open` is called. The process detach is forwarded at once.
 ///
 /// # Errors
 ///
@@ -261,7 +264,11 @@ pub unsafe fn forward_thread_events(
 ) -> Result<(), LoadError> {
     // Referring to the callback here makes the linker keep the object file that holds it.
     std::hint::black_box(&raw const THREAD_CALLBACK);
-    let stored = Box::into_raw(Box::new(Routines { module, routines }));
+    let stored = Box::into_raw(Box::new(Routines {
+        module,
+        callbacks: routines,
+        open: AtomicBool::new(false),
+    }));
     FORWARD
         .compare_exchange(null_mut(), stored, Ordering::AcqRel, Ordering::Acquire)
         .map(|_| ())
@@ -271,6 +278,20 @@ pub unsafe fn forward_thread_events(
             drop(unsafe { Box::from_raw(stored) });
             LoadError::Refused("a program has already been loaded in this process".to_string())
         })
+}
+
+/// Opens thread events, so that from this call on a thread start or exit reaches the routines. `run` calls it once the
+/// process-start routines have all returned. Until then, thread starts and exits are dropped, so a thread that a routine
+/// starts during process attach gets no attach event, and no exit event if it exits before this call. The reason is that
+/// no routine may see a thread event before its process-attach call has run. Windows would delay these events rather than
+/// drop them; this loader drops them. This call does nothing if forwarding is not active.
+pub fn thread_events_open() {
+    let stored = FORWARD.load(Ordering::Acquire);
+    if !stored.is_null() {
+        // SAFETY: `stored` was published by `forward_thread_events`, which leaks it and never frees it, so it points at a
+        // live `Routines`. Only its atomic `open` flag is written through this reference.
+        unsafe { &*stored }.open.store(true, Ordering::Release);
+    }
 }
 
 /// Calls the stored routines with `DLL_PROCESS_DETACH` and stops forwarding. Returns `false` if forwarding is
@@ -306,14 +327,22 @@ unsafe fn call_all(stored: *const Routines, reason: u32) {
     // SAFETY: `stored` points at a leaked `Routines` that is never freed, so the reference stays valid (see `# Safety`).
     let stored = unsafe { &*stored };
     let module = with_exposed_provenance_mut::<c_void>(stored.module);
-    for &routine in &stored.routines {
+    for &routine in &stored.callbacks {
         // SAFETY: `forward_thread_events` required each routine to be sound to call with `(module, reason, null)` on any thread.
         unsafe { routine(module, reason, null_mut()) };
     }
 }
 
+/// Whether thread events are open for `stored`, which `forward_thread_events` published and never frees.
+fn thread_events_are_open(stored: *const Routines) -> bool {
+    // SAFETY: `stored` was published by `forward_thread_events`, which leaks it and never frees it, so it points at a
+    // live `Routines`. Only its atomic `open` flag is read through this reference.
+    unsafe { &*stored }.open.load(Ordering::Acquire)
+}
+
 /// The TLS callback for the process and for every thread. Windows calls it under the loader lock. retax's own code
-/// here does not panic, allocate or block. It forwards thread starts and exits, and the process detach. The
+/// here does not panic, allocate or block. It forwards thread starts and exits once they are open, and the process
+/// detach. The
 /// program's routines run inside this call, so they must not block under the loader lock either.
 ///
 /// # Safety
@@ -328,7 +357,7 @@ unsafe extern "system" fn on_thread_event(
     match reason {
         DLL_THREAD_ATTACH | DLL_THREAD_DETACH => {
             let stored = FORWARD.load(Ordering::Acquire);
-            if !stored.is_null() {
+            if !stored.is_null() && thread_events_are_open(stored) {
                 // SAFETY: `stored` was published by `forward_thread_events`, is never freed, and its routines are
                 // sound to call on this thread.
                 unsafe { call_all(stored, reason) };
@@ -470,18 +499,27 @@ mod callback_tests {
     }
 
     #[test]
-    fn the_callback_forwards_thread_starts_and_exits_and_only_the_first_process_detach() {
+    fn the_callback_forwards_thread_events_only_once_open_and_only_the_first_process_detach() {
         TEST_THREAD.store(current_thread(), Ordering::Release);
         // SAFETY: `record` is sound to call on any thread until the process ends, which is what forwarding needs.
         // The module value is passed on and never read.
         unsafe { forward_thread_events(0x1234, vec![record as TlsRoutine]) }
             .expect("forwarding starts");
 
+        // Until the process-start routines have returned, a thread start or exit reaches no routine.
+        deliver(DLL_THREAD_ATTACH);
+        deliver(DLL_THREAD_DETACH);
+        assert!(
+            recorded().is_empty(),
+            "a thread event before the events are open reaches no routine"
+        );
+
+        thread_events_open();
         deliver(DLL_THREAD_ATTACH);
         assert_eq!(
             recorded(),
             [DLL_THREAD_ATTACH],
-            "a thread start reaches the routine once"
+            "a thread start reaches the routine once the events are open"
         );
 
         deliver(DLL_THREAD_DETACH);
@@ -512,6 +550,28 @@ mod callback_tests {
             recorded(),
             [DLL_THREAD_ATTACH, DLL_THREAD_DETACH, DLL_PROCESS_DETACH],
             "a second process detach reaches no routine"
+        );
+
+        // A restart starts closed again, so a thread start reaches no routine. A process detach still does.
+        // SAFETY: the same routine and contract as above.
+        unsafe { forward_thread_events(0x1234, vec![record as TlsRoutine]) }
+            .expect("forwarding restarts after the stop");
+        deliver(DLL_THREAD_ATTACH);
+        assert_eq!(
+            recorded(),
+            [DLL_THREAD_ATTACH, DLL_THREAD_DETACH, DLL_PROCESS_DETACH],
+            "a restarted forwarding is closed until it is opened"
+        );
+        deliver(DLL_PROCESS_DETACH);
+        assert_eq!(
+            recorded(),
+            [
+                DLL_THREAD_ATTACH,
+                DLL_THREAD_DETACH,
+                DLL_PROCESS_DETACH,
+                DLL_PROCESS_DETACH
+            ],
+            "a process detach reaches the routine before the events are open"
         );
     }
 }
