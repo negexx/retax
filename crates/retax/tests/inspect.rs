@@ -151,6 +151,27 @@ fn out_inside_the_folder_is_refused_and_nothing_is_written() {
 }
 
 #[test]
+fn out_that_cannot_be_checked_is_refused_and_the_message_has_no_path() {
+    let root = fresh_dir("out_bad_name");
+    let folder = root.join("title");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("a.dll"), b"x").unwrap();
+    // A `?` is not allowed in a file name, so the check fails with an error other than not found.
+    let out = root.join("bad?dir").join("report.json");
+
+    let output = inspect(&root, &[path_str(&folder), "--out", path_str(&out)]);
+
+    assert_eq!(output.status.code(), Some(1));
+    let err = stderr(&output);
+    assert!(
+        err.contains("error: cannot check output path: "),
+        "stderr: {err}"
+    );
+    assert!(!err.contains(path_str(&out)));
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+}
+
+#[test]
 fn out_equal_to_the_folder_is_refused_and_nothing_is_written() {
     let root = fresh_dir("out_equal");
     let folder = root.join("title");

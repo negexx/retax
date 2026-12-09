@@ -62,18 +62,28 @@ fn temp_path(out: &Path) -> PathBuf {
 /// report is written to (the canonical parent of `out` joined with its file name, so a symlink at
 /// `out` is not followed), and the file `out` resolves to, when it exists. `out` must have a file
 /// name. It may not exist yet; then its parent must. Returns the entry, the path the report is
-/// written to.
+/// written to. Only a path that does not exist is reported as missing; any other error refuses it.
 pub fn check_out_path(folder: &Path, out: &Path) -> Result<PathBuf, String> {
-    let folder = fs::canonicalize(folder).map_err(|_| "folder not found".to_string())?;
+    let folder = fs::canonicalize(folder).map_err(|err| match err.kind() {
+        io::ErrorKind::NotFound => "folder not found".to_string(),
+        _ => format!("cannot check folder: {err}"),
+    })?;
     let name = out.file_name().ok_or("output path has no file name")?;
     let parent = match out.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
     let entry = fs::canonicalize(parent)
-        .map_err(|_| "output folder does not exist".to_string())?
+        .map_err(|err| match err.kind() {
+            io::ErrorKind::NotFound => "output folder does not exist".to_string(),
+            _ => format!("cannot check output path: {err}"),
+        })?
         .join(name);
-    let target = fs::canonicalize(out).ok();
+    let target = match fs::canonicalize(out) {
+        Ok(target) => Some(target),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(format!("cannot check output path: {err}")),
+    };
     for path in std::iter::once(&entry).chain(&target) {
         if !same_share_or_local(&folder, path) {
             return Err(
@@ -279,6 +289,46 @@ mod tests {
         fs::remove_dir(&link).unwrap();
         fs::remove_dir_all(&root).unwrap();
         assert_eq!(checked, Ok(expected));
+    }
+
+    #[test]
+    fn folder_that_cannot_be_checked_is_not_reported_as_missing() {
+        let root = scratch_dir("folder_bad_name");
+        let err = check_out_path(&root.join("bad?dir"), &root.join("report.json")).unwrap_err();
+        fs::remove_dir_all(&root).unwrap();
+        assert!(err.starts_with("cannot check folder: "), "{err}");
+    }
+
+    #[test]
+    fn out_in_a_folder_that_cannot_be_checked_is_refused() {
+        let root = scratch_dir("out_bad_parent");
+        let folder = root.join("folder");
+        fs::create_dir_all(&folder).unwrap();
+        let out = root.join("bad?dir").join("report.json");
+        let err = check_out_path(&folder, &out).unwrap_err();
+        fs::remove_dir_all(&root).unwrap();
+        assert!(err.starts_with("cannot check output path: "), "{err}");
+    }
+
+    #[test]
+    fn out_that_cannot_be_checked_is_refused() {
+        let root = scratch_dir("out_bad_name");
+        let folder = root.join("folder");
+        fs::create_dir_all(&folder).unwrap();
+        let err = check_out_path(&folder, &root.join("bad?name.json")).unwrap_err();
+        fs::remove_dir_all(&root).unwrap();
+        assert!(err.starts_with("cannot check output path: "), "{err}");
+    }
+
+    #[test]
+    fn missing_out_folder_is_still_reported_as_missing() {
+        let root = scratch_dir("out_missing_parent");
+        let folder = root.join("folder");
+        fs::create_dir_all(&folder).unwrap();
+        let out = root.join("missing").join("report.json");
+        let err = check_out_path(&folder, &out).unwrap_err();
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(err, "output folder does not exist");
     }
 
     fn comparable(folder: &str, out: &str) -> bool {
