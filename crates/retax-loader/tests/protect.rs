@@ -964,7 +964,8 @@ fn an_unwind_header_in_memory_that_cannot_be_read_is_refused() {
         (0x1100, unwind_header(0, 0)),
     ];
     let image = image_of_size(0x3000, &parts);
-    // The loader treats a page that no section covers as unreadable. The uncovered case is such a page.
+    // The loader treats a byte that no range of the plan covers as unreadable. The uncovered case drops the range over
+    // `.text`.
     let mut uncovered = fixture_plan();
     uncovered.remove(1);
     for (name, plan) in [

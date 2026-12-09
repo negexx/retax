@@ -404,7 +404,8 @@ fn load_files(
 }
 
 /// Loads twice, and expects `expected` both times: the second refusal is not "already loaded", so the first load gave the
-/// process back. Then checks that no stand-in was called, so nothing of the program or the DLLs ran.
+/// process back. Then checks that no stand-in was called, so the program did not run. The counter is the program's stand-in,
+/// so it does not show whether code of a DLL ran.
 fn assert_refused(program: &[u8], files: &[(&str, Vec<u8>)], folder: &Path, expected: &LoadError) {
     for attempt in ["first", "second"] {
         let error = load_files(program, files, folder).expect_err("the load is refused");
@@ -413,7 +414,7 @@ fn assert_refused(program: &[u8], files: &[(&str, Vec<u8>)], folder: &Path, expe
     assert_eq!(
         STAND_IN_CALLS.load(Ordering::SeqCst),
         0,
-        "nothing ran, so no stand-in was called"
+        "the program did not run, so no stand-in was called"
     );
 }
 

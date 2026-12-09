@@ -61,4 +61,5 @@ chained entry (12 bytes) or handler address (4 bytes), and the same for every re
 
 - A real image that loads today could be refused. The built test titles keep their unwind records in read-only
   `.rdata`, so they keep loading; compilers put them in readable sections.
-- A record that is already malformed and also unreadable now reports the readability refusal.
+- A part of a record that is aligned and inside the image, but both unreadable and malformed, now reports the
+  readability refusal. The alignment and image bounds refusals still come first.

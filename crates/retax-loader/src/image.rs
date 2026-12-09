@@ -27,8 +27,8 @@ const FIXUP_LEN: u64 = 8;
 const PAGE_SIZE: u64 = 0x1000;
 /// The index of the exception directory.
 const EXCEPTION_DIRECTORY: usize = 3;
-/// The protections that let Windows read a table or an unwind info: read-only, read-write, and the two that also execute.
-/// `PAGE_EXECUTE` alone and `PAGE_NOACCESS` do not let it read.
+/// The protections that count as readable for a table or an unwind info: read-only, read-write, and the two that also
+/// execute. `PAGE_EXECUTE` alone and `PAGE_NOACCESS` do not count.
 const READABLE: [u32; 4] = [
     PAGE_READONLY,
     PAGE_READWRITE,
@@ -229,11 +229,12 @@ pub fn protection_plan(pe: &PeFile) -> Result<Vec<Protection>, LoadError> {
 /// sorted by begin address or two of them overlap. The loader refuses disorder because a lookup over the table would miss
 /// entries.
 ///
-/// A byte counts as readable only if a range of `plan` covers it with a protection that allows a read, so a page that no
-/// section covers counts as unreadable. The ranges of `plan` must not overlap, as `protection_plan` guarantees. Each part of
-/// an unwind info is checked for this before its bytes are used: the header before the version and flag checks, the codes
-/// before the opcode checks, and the handler address or chained entry before the handler address and chain checks. So a part
-/// that is both malformed and unreadable reports the readability refusal.
+/// A byte counts as readable only if a range of `plan` covers it with a protection that allows a read, so a byte that no
+/// range covers, such as one in a page between or after the sections, does not. The ranges of `plan` must not overlap, as
+/// `protection_plan` guarantees. Each part of an unwind info is checked for this before its bytes are used: the header
+/// before the version and flag checks, the codes before the opcode checks, and the handler address or chained entry before
+/// the handler address and chain checks. The alignment check and the checks against the image's end still come first. A
+/// part that passes those and does not count as readable is refused for that, even if its bytes are malformed too.
 pub fn exception_table(
     pe: &PeFile,
     image: &[u8],
