@@ -3,8 +3,14 @@
 mod common;
 
 use common::pe;
-use retax_loader::{LoadError, MAX_IMAGE_SIZE, check_supported, entry_rva, helper_dll};
-use retax_pe::{DataDirectory, ImportLibrary, PeFile, Relocation, RelocationBlock, parse};
+use retax_loader::{
+    LoadError, MAX_IMAGE_SIZE, check_library, check_supported, entry_rva, helper_dll,
+    library_entry_rva,
+};
+use retax_pe::{
+    DataDirectory, Export, Exports, ImportLibrary, PeError, PeFile, Relocation, RelocationBlock,
+    parse,
+};
 
 /// Changes one thing in a `PeFile`.
 type Change = fn(&mut PeFile);
@@ -29,6 +35,26 @@ fn fixup(kind: u8) -> Vec<RelocationBlock> {
         page_rva: 0x1000,
         entries: vec![Relocation { kind, offset: 0 }],
     }]
+}
+
+/// `pe()` with the DLL flag set.
+fn dll() -> PeFile {
+    let mut pe = pe();
+    pe.characteristics = 0x2022;
+    pe
+}
+
+/// An export table with one function at `rva`, which no name selects.
+fn export_at(rva: u32) -> Exports {
+    Exports {
+        name: "library.dll".to_string(),
+        ordinal_base: 1,
+        functions: vec![Export {
+            ordinal: 1,
+            rva,
+            names: Vec::new(),
+        }],
+    }
 }
 
 #[test]
@@ -293,5 +319,158 @@ fn a_parsed_delay_directory_with_a_zero_first_descriptor_is_refused() {
     assert_eq!(
         check_supported(&pe),
         refused("the program has delay-loaded imports")
+    );
+}
+
+#[test]
+fn a_dll_is_accepted() {
+    assert_eq!(check_library(&dll()), Ok(()));
+}
+
+#[test]
+fn a_program_is_refused_as_a_library_and_a_dll_as_a_program() {
+    assert_eq!(check_library(&pe()), refused("the file is not a DLL"));
+    assert_eq!(check_supported(&dll()), refused("the program is a DLL"));
+}
+
+#[test]
+fn a_dll_gets_the_same_text_as_a_program_for_each_shared_refusal() {
+    // Each case changes one thing, as `each_refusal_gives_its_exact_message` does. The DLL flag is set
+    // after the change, so only the shared check fails.
+    let cases: [(&str, Change); 5] = [
+        ("the program has delay-loaded imports", |pe| {
+            pe.delay_imports = vec![delay_library()];
+        }),
+        ("the program has no relocation information", |pe| {
+            pe.characteristics = 0x0023;
+        }),
+        ("the program has no relocation information", |pe| {
+            pe.data_directories.truncate(5);
+        }),
+        ("the program has no relocation information", |pe| {
+            pe.relocations = Vec::new();
+        }),
+        ("unsupported relocation type 3", |pe| {
+            pe.relocations = fixup(3);
+        }),
+    ];
+    for (message, change) in cases {
+        let mut program = pe();
+        change(&mut program);
+        let mut library = pe();
+        change(&mut library);
+        library.characteristics |= 0x2000;
+        assert_eq!(check_library(&library), refused(message), "{message}");
+        assert_eq!(
+            check_library(&library),
+            check_supported(&program),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn the_library_checks_run_in_order_after_the_dll_flag() {
+    // Each step repairs the first failing check, so the next message names the next check.
+    let mut library = dll();
+    library.delay_imports = vec![delay_library()];
+    library.relocations = fixup(3);
+    library.exports = Some(export_at(0x3000));
+    assert_eq!(
+        check_library(&library),
+        refused("the program has delay-loaded imports")
+    );
+
+    library.delay_imports.clear();
+    assert_eq!(
+        check_library(&library),
+        refused("unsupported relocation type 3")
+    );
+
+    library.relocations = fixup(10);
+    assert_eq!(
+        check_library(&library),
+        Err(LoadError::OutOfBounds("export"))
+    );
+
+    library.characteristics = 0x0022;
+    assert_eq!(check_library(&library), refused("the file is not a DLL"));
+}
+
+#[test]
+fn a_built_dll_is_accepted_after_parsing() {
+    // `helper_dll` writes relocations, a TLS directory and an empty import table, and no exports.
+    let bytes = helper_dll(&[0u8; 64], 0).expect("a 64-byte zero template is accepted");
+    let pe = parse(&bytes).expect("the helper DLL parses");
+    assert_eq!(check_library(&pe), Ok(()));
+}
+
+#[test]
+fn a_dll_that_is_not_x64_is_refused_by_the_parser() {
+    // The machine type follows the PE signature at 0x40, so it is at 0x44.
+    let mut bytes = helper_dll(&[0u8; 64], 0).expect("a 64-byte zero template is accepted");
+    bytes[0x44..0x46].copy_from_slice(&0x014Cu16.to_le_bytes());
+    assert_eq!(parse(&bytes), Err(PeError::UnsupportedMachine(0x014C)));
+}
+
+#[test]
+fn an_export_outside_the_image_is_refused() {
+    // SizeOfImage is 0x3000, and this library has no export directory, so no RVA is a forwarder.
+    let mut library = dll();
+    library.exports = Some(export_at(0x3000));
+    assert_eq!(
+        check_library(&library),
+        Err(LoadError::OutOfBounds("export"))
+    );
+
+    library.exports = Some(export_at(0x8000));
+    assert_eq!(
+        check_library(&library),
+        Err(LoadError::OutOfBounds("export"))
+    );
+}
+
+#[test]
+fn a_forwarder_inside_the_export_directory_is_accepted() {
+    // An export whose RVA lies inside the export directory is a forwarder, and is accepted even at or
+    // past SizeOfImage. The directory runs from 0x2F00 to 0x3100, so 0x3000 is inside it and 0x3100 is
+    // not: the end is exclusive.
+    let mut library = dll();
+    library.data_directories[0] = DataDirectory {
+        rva: 0x2F00,
+        size: 0x200,
+    };
+    library.exports = Some(export_at(0x3000));
+    assert_eq!(check_library(&library), Ok(()));
+
+    library.exports = Some(export_at(0x3100));
+    assert_eq!(
+        check_library(&library),
+        Err(LoadError::OutOfBounds("export"))
+    );
+}
+
+#[test]
+fn the_library_entry_point_is_optional_and_must_be_inside_the_image() {
+    let mut library = dll();
+    library.entry_point_rva = 0;
+    assert_eq!(library_entry_rva(&library), Ok(None));
+
+    library.entry_point_rva = 0x1000;
+    assert_eq!(library_entry_rva(&library), Ok(Some(0x1000)));
+
+    library.entry_point_rva = 0x2FFF;
+    assert_eq!(library_entry_rva(&library), Ok(Some(0x2FFF)));
+
+    library.entry_point_rva = 0x3000;
+    assert_eq!(
+        library_entry_rva(&library),
+        Err(LoadError::OutOfBounds("entry point"))
+    );
+
+    library.entry_point_rva = 0x4000;
+    assert_eq!(
+        library_entry_rva(&library),
+        Err(LoadError::OutOfBounds("entry point"))
     );
 }

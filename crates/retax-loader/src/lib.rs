@@ -15,7 +15,7 @@ mod process;
 mod threads;
 mod tls;
 
-pub use checks::{MAX_IMAGE_SIZE, check_supported, entry_rva};
+pub use checks::{MAX_IMAGE_SIZE, check_library, check_supported, entry_rva, library_entry_rva};
 pub use error::LoadError;
 pub use image::{Protection, exception_table, layout, protection_plan, relocate};
 pub use imports::{Slot, StandIn, Symbol, resolve_imports, system_resolver, write_slots};
