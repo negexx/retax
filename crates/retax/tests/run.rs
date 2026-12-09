@@ -24,7 +24,9 @@ const DLL_START_LINES: &str = "retax_test_lower: tls start\n\
     retax_test_lower: start\n\
     retax_test_upper: start\n";
 
-/// The lines that the test program's DLLs print after the program returns, in reverse start order.
+/// The lines that the test program's DLLs print after the program returns, in reverse start order. The `tls stop` line on
+/// this path is retax's choice: native Windows was seen not to make that call when the program returns from its entry
+/// point. See `docs/decisions/0004-dlls-beside-the-program.md`.
 const DLL_STOP_LINES: &str = "retax_test_upper: stop\n\
     retax_test_lower: tls stop\n\
     retax_test_lower: stop\n";
@@ -875,7 +877,7 @@ fn a_dll_file_over_1_gib_is_refused() {
 
     let output = run(&root, &path, &tmp);
 
-    let left = fs::metadata(&big).map(|metadata| metadata.len());
+    let left = fs::metadata(&big);
     let files = entries(&title);
     fs::remove_file(&big).expect("remove the large file");
     assert_not_started(
@@ -883,9 +885,11 @@ fn a_dll_file_over_1_gib_is_refused() {
         &["retax_big.dll: refused: file is larger than 1 GiB"],
     );
     assert_eq!(entries(&tmp), 0, "a run folder was left behind");
-    assert_eq!(left.ok(), Some(length), "the large file changed");
+    let left = left.expect("read the large file's metadata");
+    assert_eq!(left.len(), length, "the large file changed");
     assert_eq!(files, 2, "the program's folder changed");
-    assert_eq!(fs::read(&path).ok(), Some(bytes), "the program changed");
+    let program = fs::read(&path).expect("read the program");
+    assert_eq!(program, bytes, "the program changed");
 }
 
 #[test]
