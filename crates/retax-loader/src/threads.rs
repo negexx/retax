@@ -1,6 +1,6 @@
 //! Loads the helper DLL and reads its per-thread data. Windows gives the DLL a TLS slot and writes the
 //! slot into the DLL's index. This module checks the slot, and reads the calling thread's copy of the data.
-//! It also forwards thread starts and exits to a program's routines, through retax's own TLS callback.
+//! It also forwards thread starts and exits to every module's routines, through retax's own TLS callback.
 
 use std::arch::asm;
 use std::ffi::c_void;
@@ -634,8 +634,7 @@ fn thread_events_are_open(stored: *const Routines) -> bool {
 
 /// The TLS callback for the process and for every thread. Windows calls it under the loader lock. retax's own code
 /// here does not panic, allocate or block. It forwards thread starts and exits once they are open, and the process
-/// detach. The
-/// program's routines run inside this call, so they must not block under the loader lock either.
+/// detach. Every module's routines run inside this call, so they must not block under the loader lock either.
 ///
 /// # Safety
 ///

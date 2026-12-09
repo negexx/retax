@@ -37,12 +37,12 @@ use crate::tls::tls_plan;
 /// The program's entry point: a function with no arguments that returns a `u32`.
 type Entry = unsafe extern "system" fn() -> u32;
 
-/// The size of an x64 `CONTEXT`. Windows gives a DLL that a program imports a pointer to one as the reserved argument of
-/// its start routine.
+/// The size of retax's reserved block. Windows passes a non-null pointer as the reserved argument of the start routine of
+/// a DLL that a program imports. retax passes a block of its own, which the plan sizes as an x64 `CONTEXT`.
 const RESERVED_BLOCK_SIZE: usize = 1232;
 
-/// The block that stands for that reserved argument, aligned as a `CONTEXT` is. retax only hands out its address: the
-/// bytes are for the DLLs, which may read and write them.
+/// The block that stands for that reserved argument, aligned as an x64 `CONTEXT` is. retax only hands out its address:
+/// the bytes are for the DLLs, which may read and write them.
 #[repr(C, align(16))]
 struct ReservedBlock([u8; RESERVED_BLOCK_SIZE]);
 

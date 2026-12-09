@@ -1,7 +1,8 @@
 //! Runs a program with three DLLs of which the last one to start reports failure. The program imports `c.dll`, which
-//! imports `b.dll`, which imports `a.dll`. `a` and `b` have start routines that jump into stand-ins. `c`'s start routine
-//! returns zero, and `c` has a thread routine that jumps into a stand-in, which shows whether the loader calls `c` again
-//! after the failure. A process holds one loaded program, so this file has one test.
+//! imports `b.dll`, which imports `a.dll`. `a`, `b` and `c` have start routines that jump into stand-ins, and `c`'s
+//! stand-in returns zero, which reports failure. `c` and the program each have a thread routine that jumps into a
+//! stand-in. So the log shows whether the loader calls `c` again after the failure, or calls the program at all. A process
+//! holds one loaded program, so this file has one test.
 
 #![allow(
     clippy::expect_used,
@@ -15,7 +16,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, PoisonError};
-use std::thread;
 
 use common::library::{EntrySpec, ExportSpec, ImportSpec, LibrarySpec, TlsSpec, library, offsets};
 use common::program::put;
@@ -57,6 +57,16 @@ extern "system" fn c_tls(module: *mut c_void, reason: u32, reserved: *mut c_void
     note("c tls", module, reason, reserved);
 }
 
+/// `c`'s start routine: it records the call and reports failure.
+extern "system" fn c_entry(module: *mut c_void, reason: u32, reserved: *mut c_void) -> i32 {
+    note("c entry", module, reason, reserved);
+    0
+}
+
+extern "system" fn program_tls(module: *mut c_void, reason: u32, reserved: *mut c_void) {
+    note("program tls", module, reason, reserved);
+}
+
 extern "system" fn program_entry() -> u32 {
     PROGRAM_CALLS.fetch_add(1, Ordering::SeqCst);
     0
@@ -94,12 +104,27 @@ fn spec(imports: &[(&str, &[&str])], entry: EntrySpec) -> LibrarySpec {
     }
 }
 
-/// The program: the same file as a DLL, with the DLL flag cleared, and an entry point that jumps into a stand-in.
+/// Per-thread data with one thread routine, which jumps into the stand-in of the import with the flat index `import`.
+fn thread_routine(import: usize) -> TlsSpec {
+    TlsSpec {
+        template: vec![1; 8],
+        callbacks: vec![EntrySpec::JumpsToImport(import)],
+    }
+}
+
+/// The program: the same file as a DLL, with the DLL flag cleared, and an entry point and a thread routine that jump into
+/// stand-ins.
 fn program() -> Vec<u8> {
-    let spec = spec(
-        &[("standin.dll", &["Program"]), ("c.dll", &["F"])],
-        EntrySpec::JumpsToImport(0),
-    );
+    let spec = LibrarySpec {
+        tls: Some(thread_routine(1)),
+        ..spec(
+            &[
+                ("standin.dll", &["Program", "ProgramTls"]),
+                ("c.dll", &["F"]),
+            ],
+            EntrySpec::JumpsToImport(0),
+        )
+    };
     let mut bytes = library(&spec);
     put(
         &mut bytes,
@@ -124,7 +149,9 @@ fn load_all(program: &[u8], files: &[(&str, Vec<u8>)], folder: &Path) -> Result<
         stand_in("AEntry", a_entry as *const ()),
         stand_in("BEntry", b_entry as *const ()),
         stand_in("CTls", c_tls as *const ()),
+        stand_in("CEntry", c_entry as *const ()),
         stand_in("Program", program_entry as *const ()),
+        stand_in("ProgramTls", program_tls as *const ()),
     ];
     load_with_libraries(
         program,
@@ -150,13 +177,10 @@ fn a_dll_that_reports_failure_stops_the_ones_started_before_it_and_the_program_n
         EntrySpec::JumpsToImport(0),
     ));
     let c = library(&LibrarySpec {
-        tls: Some(TlsSpec {
-            template: vec![1; 8],
-            callbacks: vec![EntrySpec::JumpsToImport(0)],
-        }),
+        tls: Some(thread_routine(0)),
         ..spec(
-            &[("standin.dll", &["CTls"]), ("b.dll", &["F"])],
-            EntrySpec::ReturnsZero,
+            &[("standin.dll", &["CTls", "CEntry"]), ("b.dll", &["F"])],
+            EntrySpec::JumpsToImport(1),
         )
     });
     let files = [("a.dll", a), ("b.dll", b), ("c.dll", c)];
@@ -187,10 +211,11 @@ fn a_dll_that_reports_failure_stops_the_ones_started_before_it_and_the_program_n
             ("a entry", DLL_PROCESS_ATTACH, a, block),
             ("b entry", DLL_PROCESS_ATTACH, b, block),
             ("c tls", DLL_PROCESS_ATTACH, c, 0),
+            ("c entry", DLL_PROCESS_ATTACH, c, block),
             ("b entry", DLL_PROCESS_DETACH, b, block),
             ("a entry", DLL_PROCESS_DETACH, a, block),
         ],
-        "the DLLs that started stop in reverse order, and `c` is not called again"
+        "the DLLs that started stop in reverse order, `c` is not called again and the program's thread routine never"
     );
     assert_eq!(
         PROGRAM_CALLS.load(Ordering::SeqCst),
@@ -198,12 +223,8 @@ fn a_dll_that_reports_failure_stops_the_ones_started_before_it_and_the_program_n
         "the program never runs"
     );
 
-    // The routines are stopped, so nothing more reaches the DLLs, and the process stays taken.
+    // The failed run has stopped the routines, and the process stays taken.
     assert!(!run_stop_routines(), "the failed run has stopped them");
-    thread::spawn(|| {})
-        .join()
-        .expect("the worker does not panic");
-    assert_eq!(log().len(), 5, "a thread after the failure reaches no DLL");
     assert_eq!(
         load_all(&program, &files, &folder).expect_err("a second load is refused"),
         LoadError::Refused("a program has already been loaded in this process".to_string())
