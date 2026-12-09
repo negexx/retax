@@ -1,7 +1,10 @@
-//! The per-thread data helper DLL. `helper_dll` writes its bytes: a generated PE image whose TLS
-//! directory gives the program one per-thread block. `threads` loads the bytes.
+//! Per-thread data. `helper_dll` writes the helper DLL's bytes: a generated PE image whose TLS directory
+//! gives the program one per-thread block, and `threads` loads them. `tls_plan` reads a program's own TLS
+//! directory into the template, index slot and thread routines that the loader needs.
 
 #![forbid(unsafe_code)]
+
+use retax_pe::PeFile;
 
 use crate::error::LoadError;
 
@@ -179,4 +182,94 @@ fn write_section(
     put(file, 0x23A, &0xA008u16.to_le_bytes())?;
     put(file, 0x23C, &0xA010u16.to_le_bytes())?;
     put(file, 0x240, template)
+}
+
+/// What the loader takes from a program's TLS directory: the data that each thread starts with, the index
+/// slot that Windows writes the program's slot number into, and the thread routines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsPlan {
+    /// The data that each thread starts with: the image's bytes from the directory's start to its end,
+    /// then the zero fill.
+    pub template: Vec<u8>,
+    /// The RVA of the index slot, where Windows writes the program's slot number when it loads the program.
+    pub index_rva: u32,
+    /// The RVAs of the thread routines, in the order that the directory lists them.
+    pub callback_rvas: Vec<u32>,
+    /// The directory's `Characteristics`, unchanged.
+    pub characteristics: u32,
+}
+
+/// Plans a program's per-thread data from its TLS directory. `image` is the program's memory after layout
+/// and relocation, `SizeOfImage` bytes long, and the template is copied from it. A program without a TLS
+/// directory has no plan.
+///
+/// # Errors
+///
+/// Returns `OutOfBounds("per-thread data")` if the start or the end is below `ImageBase`, has an RVA that
+/// does not fit in 32 bits, or lies outside the image, or if the end is before the start. Returns
+/// `OutOfBounds("per-thread index")` if the index's four bytes are not all inside the image, and
+/// `OutOfBounds("thread routine")` if a thread routine's address is not inside the image. Returns `Refused`
+/// if the data and the zero fill together are over `MAX_TLS_TEMPLATE` bytes.
+pub fn tls_plan(pe: &PeFile, image: &[u8]) -> Result<Option<TlsPlan>, LoadError> {
+    let Some(tls) = &pe.tls else {
+        return Ok(None);
+    };
+    let base = pe.image_base;
+    let start =
+        rva_of(tls.raw_data_start_va, base).ok_or(LoadError::OutOfBounds("per-thread data"))?;
+    let end = rva_of(tls.raw_data_end_va, base).ok_or(LoadError::OutOfBounds("per-thread data"))?;
+    let data_len = end
+        .checked_sub(start)
+        .ok_or(LoadError::OutOfBounds("per-thread data"))?;
+    let data = bytes_at(image, start, data_len).ok_or(LoadError::OutOfBounds("per-thread data"))?;
+
+    let index_rva =
+        rva_of(tls.address_of_index_va, base).ok_or(LoadError::OutOfBounds("per-thread index"))?;
+    // Windows writes the program's slot number into these four bytes when it loads the program.
+    bytes_at(image, index_rva, 4).ok_or(LoadError::OutOfBounds("per-thread index"))?;
+
+    let mut callback_rvas = Vec::with_capacity(tls.callbacks.len());
+    for &va in &tls.callbacks {
+        let rva = rva_of(va, base).ok_or(LoadError::OutOfBounds("thread routine"))?;
+        bytes_at(image, rva, 1).ok_or(LoadError::OutOfBounds("thread routine"))?;
+        callback_rvas.push(rva);
+    }
+
+    // Two 32-bit sizes always fit in 64 bits, so the sum cannot overflow. The addition is checked anyway,
+    // and an overflow would be refused.
+    let total = u64::from(data_len)
+        .checked_add(u64::from(tls.size_of_zero_fill))
+        .ok_or_else(|| over_limit(u64::MAX))?;
+    if total > u64::from(MAX_TLS_TEMPLATE) {
+        return Err(over_limit(total));
+    }
+    // Memory is reserved only after the size is known to be within the limit.
+    let len = usize::try_from(total).map_err(|_| over_limit(total))?;
+    let mut template = data.to_vec();
+    template.resize(len, 0);
+    Ok(Some(TlsPlan {
+        template,
+        index_rva,
+        callback_rvas,
+        characteristics: tls.characteristics,
+    }))
+}
+
+/// The RVA of `va`, its distance above `image_base`. `None` if `va` is below `image_base`, or if the
+/// distance does not fit in 32 bits.
+fn rva_of(va: u64, image_base: u64) -> Option<u32> {
+    u32::try_from(va.checked_sub(image_base)?).ok()
+}
+
+/// The `len` bytes of `image` at `rva`, or `None` if they do not all lie inside `image`.
+fn bytes_at(image: &[u8], rva: u32, len: u32) -> Option<&[u8]> {
+    let end = rva.checked_add(len)?;
+    image.get(usize::try_from(rva).ok()?..usize::try_from(end).ok()?)
+}
+
+/// The refusal for per-thread data of `bytes` bytes, which is over `MAX_TLS_TEMPLATE`.
+fn over_limit(bytes: u64) -> LoadError {
+    LoadError::Refused(format!(
+        "per-thread data of {bytes} bytes is over the limit"
+    ))
 }
