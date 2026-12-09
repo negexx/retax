@@ -120,9 +120,30 @@ fn last_error() -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use windows_sys::Win32::System::Memory::PAGE_READONLY;
+    use std::mem::size_of;
+    use std::ptr::with_exposed_provenance;
+
+    use windows_sys::Win32::System::Memory::{
+        MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualQuery,
+    };
 
     use super::*;
+
+    /// The protection of the region that holds `address`, from `VirtualQuery`.
+    fn protection_at(address: usize) -> u32 {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: `info` is the structure that `VirtualQuery` fills, and it lives until the call returns. `address` is
+        // inside a reservation that the test has not freed, and the query reads none of its bytes.
+        let written = unsafe {
+            VirtualQuery(
+                with_exposed_provenance(address),
+                &raw mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        assert_ne!(written, 0, "VirtualQuery describes the address");
+        info.Protect
+    }
 
     #[test]
     fn a_reservation_is_zeroed_and_as_long_as_it_was_asked_to_be() {
@@ -138,6 +159,7 @@ mod tests {
     #[test]
     fn a_protection_past_the_reservation_is_refused_before_any_is_changed() {
         let reservation = Reservation::new(0x2000).expect("Windows reserves two pages");
+        let base = reservation.address();
         let plan = [
             Protection {
                 rva: 0,
@@ -153,6 +175,11 @@ mod tests {
         assert_eq!(
             reservation.protect(&plan),
             Err(LoadError::OutOfBounds("protection"))
+        );
+        assert_eq!(
+            protection_at(base),
+            PAGE_READWRITE,
+            "the first range keeps the read-write protection that it was given at reservation"
         );
     }
 }

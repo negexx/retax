@@ -188,7 +188,10 @@ fn child_steps(folder: &Path, program: &Path) -> Result<(), Stop> {
     })?;
     let loaded = load_program(program, folder).map_err(|text| Stop { code: 3, text })?;
     record(&mut status, "loaded")?;
-    let returned = loaded.run();
+    let returned = loaded.run().map_err(|err| Stop {
+        code: 1,
+        text: err.to_string(),
+    })?;
     record(&mut status, format!("returned {returned}"))?;
     Ok(())
 }

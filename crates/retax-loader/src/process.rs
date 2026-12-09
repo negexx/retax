@@ -32,7 +32,8 @@ type Entry = unsafe extern "system" fn() -> u32;
 const EXECUTABLE: [u32; 3] = [PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE];
 
 /// Set when a program is loaded. A process holds one program, because thread events and per-thread data are shared by
-/// the whole process. `load` sets it last, so a refused load never sets it.
+/// the whole process. `load` reads it first, so a second load is refused before it reserves memory or writes a helper
+/// DLL. The atomic claim sets it last, so a refused load never sets it.
 static LOADED: AtomicBool = AtomicBool::new(false);
 
 /// A program in memory, ready to run. Nothing from it has run yet. Its memory is never freed.
@@ -51,19 +52,24 @@ struct Written {
 
 /// Loads `program` into this process, with `stand_ins` answering the imports that name them. If the program has
 /// per-thread data, its helper DLL is written into `helper_folder`. Nothing from the program runs. A process holds one
-/// program, so a second successful load is refused.
+/// program, so a load after a successful one is refused before it reserves memory or writes a helper DLL.
 ///
 /// # Errors
 ///
-/// Returns `Parse` if the bytes are not a supported PE image. Returns `Refused` for a program the loader does not
-/// support, and for an entry point or thread routine that is not in executable memory. Returns `OutOfBounds` for a
-/// table or address outside the program's memory, `MissingImports` listing each unresolved import, and `Windows` or
-/// `Helper` when Windows refuses a memory, module or table call. A refused load does not claim the process.
+/// Returns `Refused` if a program has already been loaded in this process. Returns `Parse` if the bytes are not a
+/// supported PE image. Returns `Refused` for a program the loader does not support, and for an entry point or thread
+/// routine that is not in executable memory. Returns `OutOfBounds` for a table or address outside the program's memory,
+/// `MissingImports` listing each unresolved import, and `Windows` or `Helper` when Windows refuses a memory, module or
+/// table call. A refused load does not claim the process. The check at the top is not the claim: two loads that start
+/// together can both pass it, and the claim refuses the later one after it has written its helper DLL.
 pub fn load(
     program: &[u8],
     stand_ins: &[StandIn],
     helper_folder: &Path,
 ) -> Result<Loaded, LoadError> {
+    if LOADED.load(Ordering::Acquire) {
+        return Err(already_loaded());
+    }
     let pe = retax_pe::parse(program).map_err(LoadError::Parse)?;
     check_supported(&pe)?;
     let entry = entry_rva(&pe)?;
@@ -94,64 +100,74 @@ pub fn load(
 
 impl Loaded {
     /// Runs the program. Its thread routines are forwarded, and each gets the process-start call. Then the entry point
-    /// is called, and the stop routines run. Returns what the entry point returns, or `u32::MAX` if the thread routines
-    /// could not be forwarded, in which case nothing runs.
-    #[must_use]
-    pub fn run(self) -> u32 {
-        let Some((routines, entry)) = self.pointers() else {
-            return u32::MAX;
-        };
-        // SAFETY: each routine's RVA was checked by `load` to lie in executable memory of this image, and the image is
-        // never unmapped. Forwarding the program's thread events is what `run` was asked to do. The loader cannot check
-        // that the program's routines meet the contract of `forward_thread_events`, so running them is what the caller
-        // asked for.
-        let forwarded = unsafe { forward_thread_events(self.base, routines.clone()) };
-        if forwarded.is_err() {
-            return u32::MAX;
-        }
+    /// is called, and the stop routines run. Returns what the entry point returns.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error from forwarding the thread events if it is refused, and then nothing runs. Returns
+    /// `OutOfBounds` if an address of the program's code does not fit in an address, which `load` rules out.
+    pub fn run(self) -> Result<u32, LoadError> {
+        let (routines, entry) = self.pointers()?;
+        // SAFETY: the loader cannot check what the program's routines do, so it cannot show that they meet the contract
+        // of `forward_thread_events`. Running the program is what the user asked for, and the program has the user's full
+        // rights: `retax run` is not a sandbox. `self` can only be made by `load`, which checked each routine's address to
+        // lie in executable memory of this image, and the image is never unmapped.
+        unsafe { forward_thread_events(self.base, routines.clone()) }?;
         let module = with_exposed_provenance_mut::<c_void>(self.base);
         for &routine in &routines {
-            // SAFETY: the routine is the executable address that is checked above, in an image that stays mapped.
-            // Calling it with DLL_PROCESS_ATTACH is the process-start call that the program's routines expect.
+            // SAFETY: the routine's address is the image base plus an RVA that `load` checked to lie in executable memory
+            // of this image, and the image is never unmapped. The loader cannot check what the routine does. Running the
+            // program is what the user asked for, with the program's full rights. Calling it with DLL_PROCESS_ATTACH is
+            // the process-start call that the program's routines expect.
             unsafe { routine(module, DLL_PROCESS_ATTACH, null_mut()) };
         }
-        // SAFETY: the entry point's RVA was checked by `entry_rva` to lie inside the image, and by `load` to lie in
-        // executable memory of it. The image stays mapped. Calling the entry point is what `run` was asked to do.
+        // SAFETY: the entry point's address is the image base plus an RVA that `entry_rva` checked to lie inside the image,
+        // and that `load` checked to lie in executable memory of it. The image stays mapped. The loader cannot check what
+        // the program does, so calling the entry point is what the user asked for, with the program's full rights.
         let result = unsafe { entry() };
         let _stopped = run_stop_routines();
-        result
+        Ok(result)
     }
 
     /// The thread routines and the entry point as function pointers. Each address is `base` plus an RVA that `load`
-    /// checked, so `None` is never reached for a program that `load` returned.
-    fn pointers(&self) -> Option<(Vec<TlsRoutine>, Entry)> {
+    /// checked.
+    ///
+    /// # Errors
+    ///
+    /// Returns `OutOfBounds` if one of the addresses does not fit in an address, which `load` rules out.
+    fn pointers(&self) -> Result<(Vec<TlsRoutine>, Entry), LoadError> {
         let routines = self
             .routines
             .iter()
-            .map(|&rva| {
+            .map(|&rva| -> Result<TlsRoutine, LoadError> {
                 let address = self.code_address(rva)?;
-                // SAFETY: `address` is the RVA of a thread routine that `load` checked to lie in executable memory of
-                // this image, and the image is never unmapped. A thin pointer and a function pointer have the same
-                // size, and the pointer keeps the image base's exposed provenance, so the transmute yields a callable
-                // pointer.
-                Some(unsafe {
-                    transmute::<*const (), TlsRoutine>(with_exposed_provenance(address))
-                })
+                // SAFETY: `address` is the address of a thread routine, the image base plus an RVA that `load` checked to
+                // lie in executable memory of this image, and the image is never unmapped. A thin pointer and a function
+                // pointer have the same size, and the pointer keeps the image base's exposed provenance, so the transmute
+                // yields a callable pointer.
+                Ok(unsafe { transmute::<*const (), TlsRoutine>(with_exposed_provenance(address)) })
             })
-            .collect::<Option<Vec<TlsRoutine>>>()?;
+            .collect::<Result<Vec<TlsRoutine>, LoadError>>()?;
         let entry_address = self.code_address(self.entry_rva)?;
-        // SAFETY: `entry_address` is the entry point, which `entry_rva` checked to lie inside the image and `load`
-        // checked to lie in executable memory of it. The image is never unmapped. A thin pointer and a function pointer
-        // have the same size, and the pointer keeps the image base's exposed provenance, so the transmute yields a
-        // callable pointer.
+        // SAFETY: `entry_address` is the entry point's address, the image base plus an RVA that `entry_rva` checked to lie
+        // inside the image and `load` checked to lie in executable memory of it. The image is never unmapped. A thin
+        // pointer and a function pointer have the same size, and the pointer keeps the image base's exposed provenance, so
+        // the transmute yields a callable pointer.
         let entry =
             unsafe { transmute::<*const (), Entry>(with_exposed_provenance(entry_address)) };
-        Some((routines, entry))
+        Ok((routines, entry))
     }
 
-    /// The address of `rva` in the image, or `None` if it does not fit in an address.
-    fn code_address(&self, rva: u32) -> Option<usize> {
-        self.base.checked_add(usize::try_from(rva).ok()?)
+    /// The address of `rva` in the image.
+    ///
+    /// # Errors
+    ///
+    /// Returns `OutOfBounds("code address")` if the address does not fit in an address.
+    fn code_address(&self, rva: u32) -> Result<usize, LoadError> {
+        usize::try_from(rva)
+            .ok()
+            .and_then(|offset| self.base.checked_add(offset))
+            .ok_or(LoadError::OutOfBounds("code address"))
     }
 }
 
@@ -254,13 +270,20 @@ fn claim() -> Result<(), LoadError> {
     LOADED
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .map(|_| ())
-        .map_err(|_| {
-            LoadError::Refused("a program has already been loaded in this process".to_string())
-        })
+        .map_err(|_| already_loaded())
+}
+
+/// The refusal for a second program. `load` gives it at the top, before it reserves memory, and `claim` gives it when
+/// two loads have both passed that check.
+fn already_loaded() -> LoadError {
+    LoadError::Refused("a program has already been loaded in this process".to_string())
 }
 
 #[cfg(test)]
 mod tests {
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        RtlLookupFunctionEntry, UNWIND_HISTORY_TABLE,
+    };
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE};
 
     use super::*;
@@ -299,6 +322,89 @@ mod tests {
                 ))),
                 "RVA {rva:#x} is not in executable memory"
             );
+        }
+    }
+
+    #[test]
+    fn an_entry_point_in_a_page_execute_section_is_accepted() {
+        let plan = [Protection {
+            rva: 0x1000,
+            size: 0x1000,
+            flags: PAGE_EXECUTE,
+        }];
+        assert_eq!(
+            check_executable(&plan, 0x1000, "the entry point"),
+            Ok(()),
+            "PAGE_EXECUTE is executable"
+        );
+    }
+
+    #[test]
+    fn an_entry_point_in_a_page_execute_readwrite_section_is_accepted() {
+        let plan = [Protection {
+            rva: 0x1000,
+            size: 0x1000,
+            flags: PAGE_EXECUTE_READWRITE,
+        }];
+        assert_eq!(
+            check_executable(&plan, 0x1000, "the entry point"),
+            Ok(()),
+            "PAGE_EXECUTE_READWRITE is executable"
+        );
+    }
+
+    #[test]
+    fn an_entry_point_in_a_read_only_or_read_write_section_is_refused() {
+        for flags in [PAGE_READONLY, PAGE_READWRITE] {
+            let plan = [Protection {
+                rva: 0x1000,
+                size: 0x1000,
+                flags,
+            }];
+            assert_eq!(
+                check_executable(&plan, 0x1000, "the entry point"),
+                Err(LoadError::Refused(
+                    "the entry point at 0x1000 is not in executable memory".to_string()
+                )),
+                "protection {flags:#x} is not executable"
+            );
+        }
+    }
+
+    #[test]
+    fn a_registered_table_is_found_for_the_code_it_covers_and_nowhere_else() {
+        let mut reservation = Reservation::new(0x1000).expect("Windows reserves a page");
+        let base = reservation.address();
+        let image = reservation.bytes_mut();
+        // Two RUNTIME_FUNCTIONs at RVA 0x100, both with their unwind info at 0x30: begin 0x10 and end 0x20, then begin
+        // 0x40 and end 0x50. Only the first is registered. The second is a decoy, which a count of two would make visible.
+        let functions: Vec<u8> = [[0x10u32, 0x20, 0x30], [0x40, 0x50, 0x30]]
+            .iter()
+            .flatten()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        image[0x100..0x118].copy_from_slice(&functions);
+        // The unwind info at 0x30: version 1, no flags, no prolog and no codes.
+        image[0x30..0x34].copy_from_slice(&[1, 0, 0, 0]);
+        register_exception_table(base, 0x100, 1).expect("Windows accepts the table");
+
+        // The registered entry is found for its own code and nowhere else. The decoy's code is not found.
+        for (rva, covered) in [
+            (0x0F, false),
+            (0x10, true),
+            (0x1F, true),
+            (0x20, false),
+            (0x40, false),
+            (0x4F, false),
+        ] {
+            let pc = base.checked_add(rva).expect("the address fits");
+            let mut image_base = 0u64;
+            let mut history = UNWIND_HISTORY_TABLE::default();
+            // SAFETY: `pc` is an address in the reservation, which is never freed. `image_base` and `history` are
+            // places that Windows may write, and they live until the call returns.
+            let found =
+                unsafe { RtlLookupFunctionEntry(pc as u64, &raw mut image_base, &raw mut history) };
+            assert_eq!(!found.is_null(), covered, "the lookup at RVA {rva:#x}");
         }
     }
 }

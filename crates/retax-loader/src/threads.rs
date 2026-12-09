@@ -10,7 +10,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process;
-use std::ptr::{null_mut, read_volatile, without_provenance_mut};
+use std::ptr::{null_mut, read_volatile, with_exposed_provenance_mut};
 use std::slice;
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
@@ -305,7 +305,7 @@ fn stop_forwarding() -> bool {
 unsafe fn call_all(stored: *const Routines, reason: u32) {
     // SAFETY: `stored` points at a leaked `Routines` that is never freed, so the reference stays valid (see `# Safety`).
     let stored = unsafe { &*stored };
-    let module = without_provenance_mut::<c_void>(stored.module);
+    let module = with_exposed_provenance_mut::<c_void>(stored.module);
     for &routine in &stored.routines {
         // SAFETY: `forward_thread_events` required each routine to be sound to call with `(module, reason, null)` on any thread.
         unsafe { routine(module, reason, null_mut()) };

@@ -2,6 +2,8 @@
 
 #![allow(dead_code, reason = "each test file uses only some of these helpers")]
 
+pub mod program;
+
 use retax_pe::{DataDirectory, PeFile, Relocation, RelocationBlock, Section};
 
 /// A small, valid x64 executable. It has `.text` at RVA 0x1000 and `.data` at RVA 0x2000, and one
