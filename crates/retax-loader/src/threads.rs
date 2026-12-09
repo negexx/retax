@@ -14,7 +14,7 @@ use std::ptr::{null_mut, read_volatile, with_exposed_provenance_mut};
 use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
-use windows_sys::Win32::Foundation::{GetLastError, HMODULE};
+use windows_sys::Win32::Foundation::{FreeLibrary, GetLastError, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::LoadLibraryExW;
 use windows_sys::Win32::System::SystemServices::{
     DLL_PROCESS_DETACH, DLL_THREAD_ATTACH, DLL_THREAD_DETACH,
@@ -33,13 +33,16 @@ const FILE_SHARE_READ: u32 = 0x1;
 /// The index value before Windows writes the slot into it.
 const UNASSIGNED_SLOT: u32 = u32::MAX;
 
-/// A TLS slot that Windows assigned to the helper DLL, and the size of the per-thread data behind it.
-/// Only `load_helper` builds one, so the slot belongs to this module. `load_helper` has checked that the
-/// loading thread holds `len` bytes of data for it.
-#[derive(Clone, Copy, Debug)]
+/// A TLS slot that Windows assigned to the helper DLL, the size of the per-thread data behind it, and the module
+/// that holds that data. Only `load_helper` builds one, so the slot belongs to this module. `load_helper` has checked
+/// that the loading thread holds `len` bytes of data for it. Dropping the value unloads the module, which frees the
+/// data, so the value is neither `Copy` nor `Clone`. `keep` gives the module up for the rest of the process instead.
+#[derive(Debug)]
 pub struct HelperTls {
     slot: u32,
     len: usize,
+    /// The module's handle, kept as an address so that the value is `Send`.
+    module: usize,
 }
 
 impl HelperTls {
@@ -47,6 +50,12 @@ impl HelperTls {
     #[must_use]
     pub fn slot(&self) -> u32 {
         self.slot
+    }
+
+    /// Keeps the helper DLL loaded for the rest of the process, so that its per-thread data stays valid. Without this
+    /// call, dropping the value unloads the DLL.
+    pub fn keep(self) {
+        std::mem::forget(self);
     }
 
     /// This thread's copy of the helper DLL's per-thread data, or `None` if this thread has no block
@@ -94,8 +103,15 @@ impl HelperTls {
     }
 }
 
+impl Drop for HelperTls {
+    fn drop(&mut self) {
+        free_module(with_exposed_provenance_mut::<c_void>(self.module));
+    }
+}
+
 /// Writes the helper DLL for `template` into `folder`, loads it, and checks that Windows gave the calling
-/// thread its data. The module is never freed, so the data stays valid until the process ends.
+/// thread its data. The returned value owns the module: dropping it unloads the module, and `keep` keeps it loaded
+/// for the rest of the process. An error after the module loads unloads it before the error is returned.
 ///
 /// # Errors
 ///
@@ -129,10 +145,13 @@ pub fn load_helper(
         ));
     }
     let module = load_module(&path)?;
-    let slot = read_slot(module)?;
+    // Nothing owns the module until `helper` is built, so a failed read unloads it here.
+    let slot = read_slot(module).inspect_err(|_| free_module(module))?;
+    // From here on, `helper` owns the module, so each error below unloads it when `helper` drops.
     let helper = HelperTls {
         slot,
         len: template.len(),
+        module: module as usize,
     };
     // SAFETY: the data is read on the calling thread. This relies on that thread having been started by Windows'
     // normal thread start, as `data_on_this_thread` requires. `load_helper` is safe to call, so it does not check
@@ -184,6 +203,14 @@ fn load_module(path: &Path) -> Result<HMODULE, LoadError> {
         });
     }
     Ok(module)
+}
+
+/// Unloads a module that `load_module` loaded. Only the one owner of the handle calls it, and only once.
+fn free_module(module: HMODULE) {
+    // SAFETY: `module` is a handle that `LoadLibraryExW` returned in `load_module`. Its one owner calls this once and does
+    // not use the handle afterwards, so the handle is not freed twice. The result is ignored: if `FreeLibrary` fails, the
+    // module stays loaded, which only leaks it.
+    unsafe { FreeLibrary(module) };
 }
 
 /// Reads the slot that Windows wrote into the helper DLL's index. The index is in the first section, so

@@ -234,3 +234,34 @@ fn a_per_thread_index_that_overlaps_an_import_slot_is_refused_before_any_helper_
         );
     }
 }
+
+#[test]
+fn a_helper_dll_is_unloaded_when_a_later_step_refuses_the_load() {
+    let _serial = serial();
+    // The one callback is at RVA 0x1010, in executable memory, so the program has per-thread data and its helper DLL is
+    // written and loaded. Its exception table is past the image, which is refused after the helper DLL is loaded.
+    let mut bytes = program_with_thread_routine(0x1_4000_1010);
+    put_directory(&mut bytes, 3, 0x2094, 12);
+    put(&mut bytes, 0x494, &runtime_function(0x1000, 0x3001, 0x2FF0));
+    let folder = fresh_folder("released");
+    let _cleanup = RemoveFolder(folder.clone());
+    assert_eq!(
+        load(&bytes, &[answer_stand_in()], &folder)
+            .expect_err("an exception table past the image is refused"),
+        LoadError::OutOfBounds("exception table")
+    );
+    // Windows cannot delete a DLL while it is mapped, so the file can be deleted only once the refused load has unloaded it.
+    let helpers: Vec<PathBuf> = fs::read_dir(&folder)
+        .expect("the test folder can be listed")
+        .map(|entry| entry.expect("the folder entry can be read").path())
+        .collect();
+    assert_eq!(
+        helpers.len(),
+        1,
+        "the helper DLL was written before the refusal"
+    );
+    for helper in &helpers {
+        fs::remove_file(helper)
+            .expect("the refused load unloaded the helper DLL, so it can be deleted");
+    }
+}

@@ -25,7 +25,8 @@ use crate::image::{
 use crate::imports::{StandIn, resolve_imports, shares_a_slot, system_resolver, write_slots};
 use crate::memory::Reservation;
 use crate::threads::{
-    TlsRoutine, forward_thread_events, load_helper, run_stop_routines, thread_events_open,
+    HelperTls, TlsRoutine, forward_thread_events, load_helper, run_stop_routines,
+    thread_events_open,
 };
 use crate::tls::tls_plan;
 
@@ -88,17 +89,20 @@ pub struct Loaded {
     routines: Vec<u32>,
 }
 
-/// What `write_image` leaves for `load`: the exception table to register, and the thread routines to forward.
+/// What `write_image` leaves for `load`: the exception table to register, the thread routines to forward, and the
+/// helper DLL that gives the program its per-thread data, if it has any. Dropping the helper unloads the DLL, so `load`
+/// keeps it only once the load has succeeded.
 struct Written {
     exceptions: Option<(u32, u32)>,
     routines: Vec<u32>,
+    helper: Option<HelperTls>,
 }
 
 /// Loads `program` into this process, with `stand_ins` answering the imports that name them. If the program has
 /// per-thread data, its helper DLL is written into `helper_folder`. Nothing from the program runs. A process holds one
 /// program. The load takes the process first, so a load that starts while another is working, or after one has
-/// succeeded, is refused before it reserves memory or writes a helper DLL. A load that fails gives the process back, so
-/// a later load can succeed.
+/// succeeded, is refused before it reserves memory or writes a helper DLL. A load that fails gives the process back,
+/// and unloads its helper DLL, so a later load can succeed.
 ///
 /// # Errors
 ///
@@ -136,10 +140,14 @@ pub fn load(
     let base = reservation.protect(&plan)?;
     if let Some((rva, count)) = written.exceptions {
         // If Windows refuses the table, this returns with the image still in memory, because `protect` has kept it. The
-        // claim is released, so a later load can succeed.
+        // helper DLL is unloaded, because `written` drops, and the claim is released, so a later load can succeed.
         register_exception_table(base, rva, count)?;
     }
     claim.finish();
+    // The program can run from here on, so its helper DLL stays loaded for the rest of the process.
+    if let Some(helper) = written.helper {
+        helper.keep();
+    }
     Ok(Loaded {
         base,
         entry_rva: entry,
@@ -267,6 +275,7 @@ fn write_image(
     let slots = resolve_imports(pe, stand_ins, system_resolver())?;
     write_slots(image, &slots)?;
     let mut routines = Vec::new();
+    let mut helper = None;
     if let Some(tls) = tls_plan(pe, image)? {
         // The index is written after the helper DLL is loaded. An index over an import slot would overwrite part of
         // the slot's address, so it is refused here, before a helper DLL is written.
@@ -278,14 +287,16 @@ fn write_image(
         for &rva in &tls.callback_rvas {
             check_executable(plan, rva, "the thread routine")?;
         }
-        let helper = load_helper(helper_folder, &tls.template, tls.characteristics)?;
-        write_u32(image, tls.index_rva, helper.slot())?;
+        let loaded = load_helper(helper_folder, &tls.template, tls.characteristics)?;
+        write_u32(image, tls.index_rva, loaded.slot())?;
+        helper = Some(loaded);
         routines = tls.callback_rvas;
     }
     let exceptions = exception_table(pe, image)?;
     Ok(Written {
         exceptions,
         routines,
+        helper,
     })
 }
 

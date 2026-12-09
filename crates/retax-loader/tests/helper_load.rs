@@ -20,7 +20,7 @@ fn per_thread_data_reaches_threads_before_and_after_the_load() {
     let template: Vec<u8> = (1..=48).collect();
 
     // Thread A exists before the load. It reports that it is running, so the load cannot start before
-    // Windows has finished setting up A's thread.
+    // Windows has finished setting up A's thread. It hands the handle back, so the module stays loaded.
     let (ready_tx, ready_rx) = mpsc::channel();
     let (handle_tx, handle_rx) = mpsc::channel::<HelperTls>();
     let thread_a = thread::spawn(move || {
@@ -29,7 +29,8 @@ fn per_thread_data_reaches_threads_before_and_after_the_load() {
             .expect("the test waits for the ready signal");
         let helper = handle_rx.recv().expect("the test sends the handle");
         // SAFETY: thread A was started by `thread::spawn`, a normal thread start, before the load.
-        unsafe { helper.data_on_this_thread() }
+        let data = unsafe { helper.data_on_this_thread() };
+        (data, helper)
     });
     ready_rx.recv().expect("thread A is running");
 
@@ -46,18 +47,22 @@ fn per_thread_data_reaches_threads_before_and_after_the_load() {
     handle_tx
         .send(first)
         .expect("thread A is waiting for the handle");
+    let (on_thread_a, first) = thread_a.join().expect("thread A does not panic");
     assert_eq!(
-        thread_a.join().expect("thread A does not panic"),
+        on_thread_a,
         Some(template.clone()),
         "a thread created before the load has the data"
     );
 
+    // Thread B gets the handle too, and hands it back, so the module stays loaded until the test ends.
     let thread_b = thread::spawn(move || {
         // SAFETY: thread B was started by `thread::spawn` after the load, a normal thread start.
-        unsafe { first.data_on_this_thread() }
+        let data = unsafe { first.data_on_this_thread() };
+        (data, first)
     });
+    let (on_thread_b, first) = thread_b.join().expect("thread B does not panic");
     assert_eq!(
-        thread_b.join().expect("thread B does not panic"),
+        on_thread_b,
         Some(template.clone()),
         "a thread created after the load has the data"
     );
@@ -92,7 +97,7 @@ fn per_thread_data_reaches_threads_before_and_after_the_load() {
 }
 
 /// A new, empty folder under this test target's temp folder, which Cargo sets for integration tests.
-/// The DLLs stay loaded until the process ends, so this test cannot remove the folder.
+/// The DLLs are unloaded when the test's handles drop, after the checks, so this test does not remove the folder.
 fn fresh_dir() -> PathBuf {
     let base = Path::new(env!("CARGO_TARGET_TMPDIR"));
     fs::create_dir_all(base).expect("the test temp folder can be created");
