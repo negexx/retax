@@ -1,0 +1,28 @@
+name: ci
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Installs the version and components that rust-toolchain.toml names.
+      - name: Install Rust
+        run: rustup toolchain install
+      # One command per step: a PowerShell step reports only its last command's exit code.
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Format test program
+        run: cargo fmt --manifest-path test-titles/basic/Cargo.toml -- --check
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Clippy test program
+        run: cargo clippy --locked --manifest-path test-titles/basic/Cargo.toml --target-dir target/test-title-lint -- -D warnings
+      - name: Test
+        run: cargo test --locked --workspace

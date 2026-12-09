@@ -1,6 +1,6 @@
 # Foundations: PE parser, test program and `inspect`
 
-Status: approved on 2026-12-08.
+Status: approved on 2026-12-08, amended on 2026-12-09 (see Amendments).
 
 ## Goal
 
@@ -16,7 +16,7 @@ retax rebuilds emax from scratch because much of emax was implemented, and some 
 - Deciding the graphics API (GPU spec).
 - Choosing the performance target machine (this PC has 8 GB VRAM and 16 GB RAM).
 - TLS in the test program (loader spec). The parser does read TLS.
-- A licence file. The repository is private for now.
+- A licence file. The repository is public without one, so others have no licence to reuse the code.
 - Intel CPUs, NVIDIA or Intel GPUs.
 
 ## Constraints
@@ -24,8 +24,8 @@ retax rebuilds emax from scratch because much of emax was implemented, and some 
 - Written from scratch. emax is reference only: no code is copied or ported from it or from other projects.
 - No decryption, copy-protection bypass, keys, SDK headers or game data in the repository. Import names in the test program come from public documentation.
 - Inspected folders are never written to.
-- Windows x64, stable Rust, MSVC linker.
-- Private GitHub repository `negexx/retax` with Issues and Windows CI.
+- Windows x64, stable Rust pinned in `rust-toolchain.toml`, MSVC linker.
+- Public GitHub repository `negexx/retax` with Issues and Windows CI.
 - Models: ultraflow's defaults.
 
 ## Approach
@@ -53,7 +53,7 @@ Dependencies: `serde` and `serde_json` only.
 | Risk | Mitigation |
 |---|---|
 | Haiku 5.5 implements and reviews, close to the problem that caused the rebuild | Test first; I check each result myself; GPT-6.2 Sol reviews the branch; a step Haiku fails twice moves to Sonnet |
-| Code from the private repository goes to outside services: DeepSeek (explorer, researcher) and OpenAI (branch review) | Accepted with ultraflow's defaults |
+| Code from the repository goes to outside services: DeepSeek (explorer, researcher) and OpenAI (branch review) | Accepted with ultraflow's defaults |
 | A malformed file crashes the parser or makes it allocate without limit | Checked arithmetic, bounds checks, capped counts, corruption tests |
 | Real game files are encrypted and do not parse | `inspect` reports the error; retax does no decryption |
 
@@ -73,6 +73,21 @@ Dependencies: `serde` and `serde_json` only.
 - [ ] The report contains no file contents and no absolute paths.
 - [ ] `inspect` refuses an `--out` path inside the inspected folder.
 - [ ] CI runs the three checks on Windows and passes.
+
+## Amendments
+
+2026-12-09:
+
+- The repository was made public, because GitHub did not start CI jobs for the private one on this account.
+- The Rust version is pinned, because CI's newer lints failed on code that passed locally.
+- `inspect` writes the report to a temporary file beside `--out` and renames it, so a link at `--out` cannot lead the write into the inspected folder.
+- If the folder or `--out` is on a network path, both must be on the same server and share.
+- A file over 1 GiB is not read. It appears in the report with an error.
+- `inspect` picks files by the text after the last dot, ignoring case and trailing dots and spaces, so `a.DLL`, `a.dll.` and `.dll` are all reported.
+- `inspect` says "folder not found" only for a missing folder or a file. Any other problem with the folder is reported as "cannot check folder".
+- The folder `--out` is in must let you add files and read their attributes. If only the final rename fails, the error says "cannot replace the report".
+- An exception directory may end with the 4-byte `0xFFFFFFFF` marker that .NET compiled images add. It is not counted as an entry. Any other size that is not a multiple of 12 is still an error.
+- Library and symbol names are reported as the file stores them, even if one holds a path. "No absolute paths" means paths on the machine that runs `inspect`.
 
 ## Open questions
 

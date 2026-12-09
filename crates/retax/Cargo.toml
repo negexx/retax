@@ -1,0 +1,13 @@
+[package]
+name = "retax"
+edition.workspace = true
+version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+retax-pe = { path = "../retax-pe" }
+serde = { workspace = true }
+serde_json = { workspace = true }

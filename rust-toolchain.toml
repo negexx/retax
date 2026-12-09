@@ -1,0 +1,5 @@
+# The Rust version for this repository, here and in CI, so new lints arrive only when it is raised.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

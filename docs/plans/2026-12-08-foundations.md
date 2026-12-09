@@ -153,7 +153,7 @@ Files: Create `src/relocs.rs`, `src/exceptions.rs`, `tests/relocs.rs`. Modify `s
 `PeFile` gains `relocations: Vec<RelocationBlock>`, `exceptions: Vec<RuntimeFunction>`. `pub struct RelocationBlock { pub page_rva: u32, pub entries: Vec<Relocation> }`, `pub struct Relocation { pub kind: u8, pub offset: u16 }`, `pub struct RuntimeFunction { pub begin_rva: u32, pub end_rva: u32, pub unwind_info_rva: u32 }`.
 
 - Block: PageRVA u32, SizeOfBlock u32 (includes the 8 header bytes), then u16 entries: `kind = e >> 12`, `offset = e & 0xFFF`. Repeat until the directory size is used. SizeOfBlock < 8, odd, or over what remains: `Malformed`. Drop kind 0. Over `MAX_RELOCATIONS`: `TooMany`.
-- Exceptions: 12-byte entries; size not a multiple of 12: `Malformed`; over the limit: `TooMany`.
+- Exceptions: 12-byte entries; size not a multiple of 12: `Malformed`, except 12n+4 ending in the .NET `0xFFFFFFFF` marker, which is not an entry; over the limit: `TooMany`.
 
 `write_relocs` (0x3000-0x33FF): page 0x1000, two kind-10 entries, one zero pad. `write_exceptions` (0x3400-0x37FF): 2 entries. `full_image()` calls all writers. Tests: pad dropped; SizeOfBlock 0: `Malformed`; size 13: `Malformed`; `full_image()` fills every field.
 

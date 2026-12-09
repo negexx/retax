@@ -1,6 +1,4 @@
 {
-  "model": "sonnet",
-  "effortLevel": "high",
   "permissions": {
     "allow": [
       "Bash(git status)",
@@ -12,5 +10,10 @@
       "Read(./.env)",
       "Read(./.env.*)"
     ]
+  },
+  "model": "sonnet",
+  "effortLevel": "high",
+  "enabledPlugins": {
+    "superpowers@claude-plugins-official": false
   }
 }
