@@ -866,15 +866,11 @@ fn a_forwarded_export_is_a_missing_import_with_a_suffix() {
 
 #[test]
 fn an_import_from_a_broken_library_adds_no_line() {
-    // The file is a program, not a DLL, so it is refused. Its name is also a stand-in's, and the system would answer.
+    // The file is a program, not a DLL, so it is refused. There is no stand-in and the system answers nothing, so an
+    // import that fell through to either would show as a missing line, and the system would be asked.
     let broken = program(&[]);
     let p = program(&[("bad.dll", &[Ok("F"), Err(3)])]);
-    let (result, asked) = resolve(
-        &p,
-        &stand_ins("bad.dll", "F", 3),
-        &[("bad.dll", broken)],
-        &[("bad.dll", "F")],
-    );
+    let (result, asked) = resolve(&p, &[], &[("bad.dll", broken)], &[]);
     assert_eq!(
         result,
         Err(LoadError::InModule {
@@ -970,6 +966,80 @@ fn a_stand_in_answers_a_dll_import_of_a_library_that_is_not_beside_the_program()
         &[],
     );
     assert_eq!(result, Ok(()));
+    assert_eq!(asked, Vec::<String>::new(), "the system is not asked");
+}
+
+#[test]
+fn an_export_name_is_matched_exactly_including_its_case() {
+    let k = dll(vec![returns(Some("Answer"), 1)], &[]);
+    let p = program(&[("k.dll", &[Ok("answer"), Ok("Answer")])]);
+    let (result, asked) = resolve(&p, &[], &[("k.dll", k)], &[]);
+    assert_eq!(
+        result,
+        Err(LoadError::MissingImports(vec!["k.dll answer".to_string()]))
+    );
+    assert_eq!(asked, Vec::<String>::new(), "the system is not asked");
+}
+
+#[test]
+fn an_ordinal_that_a_dll_does_not_export_is_missing_even_between_two_that_it_does() {
+    // Ordinals 1 and 3 are exported, and 2 is a hole in the function table, which holds RVA 0.
+    let k = dll(vec![returns(Some("A"), 1), returns(None, 3)], &[]);
+    let p = program(&[("k.dll", &[Err(1), Err(2), Err(3), Err(0), Err(4)])]);
+    let (result, asked) = resolve(&p, &[], &[("k.dll", k)], &[]);
+    assert_eq!(
+        result,
+        Err(LoadError::MissingImports(vec![
+            "k.dll ordinal 2".to_string(),
+            "k.dll ordinal 0".to_string(),
+            "k.dll ordinal 4".to_string(),
+        ]))
+    );
+    assert_eq!(asked, Vec::<String>::new(), "the system is not asked");
+}
+
+#[test]
+fn the_same_dll_imported_twice_from_the_program_is_found_both_times() {
+    let k = dll(vec![returns(Some("A"), 1), returns(Some("B"), 2)], &[]);
+    let p = program(&[("k.dll", &[Ok("A")]), ("K.DLL", &[Ok("B"), Err(1)])]);
+    let (result, asked) = resolve(&p, &[], &[("k.dll", k)], &[]);
+    assert_eq!(result, Ok(()));
+    assert_eq!(asked, Vec::<String>::new(), "the system is not asked");
+}
+
+#[test]
+fn a_dll_with_many_exports_answers_every_import_by_name_and_by_ordinal() {
+    // Every third export has no name, a hole of one ordinal follows each group of three, and the program asks for each
+    // export by name or ordinal, so a wrong map would show as a missing line.
+    let mut exports = Vec::new();
+    let mut names = Vec::new();
+    let mut ordinals = Vec::new();
+    for index in 0..2000u16 {
+        let ordinal = 1 + index + index / 3;
+        if index % 3 == 2 {
+            exports.push(returns(None, ordinal));
+            ordinals.push(ordinal);
+        } else {
+            let name = format!("Export{index}");
+            exports.push(returns(Some(&name), ordinal));
+            names.push(name);
+        }
+    }
+    let k = dll(exports, &[]);
+    let mut entries: Vec<Result<&str, u16>> = names.iter().map(|name| Ok(name.as_str())).collect();
+    entries.extend(ordinals.iter().map(|ordinal| Err(*ordinal)));
+    // A name that nothing exports, and ordinal 4, which is the hole after the first group, are still missing.
+    entries.push(Ok("Export2000"));
+    entries.push(Err(4));
+    let p = program(&[("k.dll", &entries)]);
+    let (result, asked) = resolve(&p, &[], &[("k.dll", k)], &[]);
+    assert_eq!(
+        result,
+        Err(LoadError::MissingImports(vec![
+            "k.dll Export2000".to_string(),
+            "k.dll ordinal 4".to_string(),
+        ]))
+    );
     assert_eq!(asked, Vec::<String>::new(), "the system is not asked");
 }
 

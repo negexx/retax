@@ -83,7 +83,7 @@ pub fn resolve_imports(
         problems: Vec::new(),
         discovery: Vec::new(),
     };
-    resolve_module(pe, &none, stand_ins, &mut system)?
+    resolve_module(pe, &none, &[], stand_ins, &mut system)?
         .into_iter()
         .map(|slot| match slot.target {
             Target::Address(address) => Some(Slot {
@@ -93,9 +93,7 @@ pub fn resolve_imports(
             Target::Export { .. } => None,
         })
         .collect::<Option<Vec<Slot>>>()
-        .ok_or_else(|| {
-            LoadError::Refused("an import resolved to a module that is not there".to_string())
-        })
+        .ok_or_else(missing_module)
 }
 
 /// What an import is answered with, before any module has a base address: a fixed address, or an export of a module in
@@ -127,21 +125,50 @@ pub(crate) enum ExportTarget {
     Absent,
 }
 
-/// What the module `exports` gives for the import `entry`. A name matches a name of an export exactly, and an ordinal
-/// matches the export's ordinal. Ordinal 0 is never an export.
-pub(crate) fn export_target(exports: &PeFile, entry: &ImportEntry) -> ExportTarget {
-    let Some(table) = &exports.exports else {
-        return ExportTarget::Absent;
-    };
-    let found = table.functions.iter().find(|function| match entry {
-        ImportEntry::Name { name, .. } => function.names.iter().any(|candidate| candidate == name),
-        ImportEntry::Ordinal(ordinal) => *ordinal != 0 && function.ordinal == u32::from(*ordinal),
-    });
-    match found {
-        None => ExportTarget::Absent,
-        Some(function) if is_forwarder(exports, function.rva) => ExportTarget::Forwarded,
-        Some(function) => ExportTarget::Found(function.rva),
+/// The exports of one module, by name and by ordinal, so that each import is looked up once instead of scanning the table.
+/// A name matches a name of an export exactly, and an ordinal matches the export's ordinal, which is the table's ordinal
+/// base plus its index. Ordinal 0 is never an export. If two exports share a name or an ordinal, the first one counts.
+pub(crate) struct ExportMap<'a> {
+    by_name: HashMap<&'a str, ExportTarget>,
+    by_ordinal: HashMap<u32, ExportTarget>,
+}
+
+impl<'a> ExportMap<'a> {
+    /// The map of the exports of `pe`, which is empty if `pe` has no export directory.
+    pub(crate) fn new(pe: &'a PeFile) -> Self {
+        let mut by_name = HashMap::new();
+        let mut by_ordinal = HashMap::new();
+        for function in pe.exports.iter().flat_map(|table| &table.functions) {
+            let target = if is_forwarder(pe, function.rva) {
+                ExportTarget::Forwarded
+            } else {
+                ExportTarget::Found(function.rva)
+            };
+            by_ordinal.entry(function.ordinal).or_insert(target);
+            for name in &function.names {
+                by_name.entry(name.as_str()).or_insert(target);
+            }
+        }
+        Self {
+            by_name,
+            by_ordinal,
+        }
     }
+
+    /// What the module gives for the import `entry`.
+    pub(crate) fn target(&self, entry: &ImportEntry) -> ExportTarget {
+        let found = match entry {
+            ImportEntry::Name { name, .. } => self.by_name.get(name.as_str()),
+            ImportEntry::Ordinal(0) => None,
+            ImportEntry::Ordinal(ordinal) => self.by_ordinal.get(&u32::from(*ordinal)),
+        };
+        found.copied().unwrap_or(ExportTarget::Absent)
+    }
+}
+
+/// The error for a target that names a module that the set does not have, which the code cannot make.
+fn missing_module() -> LoadError {
+    LoadError::Refused("an import resolved to a module that is not there".to_string())
 }
 
 /// How `resolve_module` answers one import.
@@ -165,10 +192,14 @@ enum Answer {
 /// Returns `OutOfBounds("import slot")` at the first import whose address table is at RVA 0, or whose slot does not fit
 /// in `SizeOfImage`. Returns `MissingImports`, with one line for each import that nothing answered in file order, if
 /// any import is unanswered. A line is `{library} {name}` or `{library} ordinal {n}`, with ` (forwarded export)` after
-/// it for a forwarder. The lines carry no module name: the caller adds it.
+/// it for a forwarder. The lines carry no module name: the caller adds it. Returns `Refused` if an import names a module
+/// that `exports` does not have.
+///
+/// `exports` holds the `ExportMap` of each module of `set`, in the same order.
 pub(crate) fn resolve_module(
     pe: &PeFile,
     set: &ModuleSet<'_>,
+    exports: &[ExportMap<'_>],
     stand_ins: &[StandIn],
     system: &mut impl FnMut(&str, &ImportEntry) -> Option<u64>,
 ) -> Result<Vec<PendingSlot>, LoadError> {
@@ -188,17 +219,14 @@ pub(crate) fn resolve_module(
             let rva = slot_rva(pe, library, index).ok_or(LoadError::OutOfBounds("import slot"))?;
             let answer = match known {
                 Some(Library::Beside(module)) => {
-                    match set
-                        .modules
-                        .get(module)
-                        .map(|beside| export_target(&beside.pe, entry))
-                    {
-                        Some(ExportTarget::Found(export)) => Answer::Found(Target::Export {
+                    let beside = exports.get(module).ok_or_else(missing_module)?;
+                    match beside.target(entry) {
+                        ExportTarget::Found(export) => Answer::Found(Target::Export {
                             module,
                             rva: export,
                         }),
-                        Some(ExportTarget::Forwarded) => Answer::Missing(" (forwarded export)"),
-                        Some(ExportTarget::Absent) | None => Answer::Missing(""),
+                        ExportTarget::Forwarded => Answer::Missing(" (forwarded export)"),
+                        ExportTarget::Absent => Answer::Missing(""),
                     }
                 }
                 Some(Library::Broken) => Answer::Skipped,
@@ -240,8 +268,14 @@ pub(crate) fn resolve_set(
 ) -> (Vec<Vec<PendingSlot>>, Vec<LoadError>) {
     let mut all = Vec::with_capacity(set.modules.len());
     let mut problems = Vec::new();
+    // Built once for the whole set, so that an import is looked up in a map and does not scan the export table.
+    let exports: Vec<ExportMap<'_>> = set
+        .modules
+        .iter()
+        .map(|module| ExportMap::new(&module.pe))
+        .collect();
     for module in &set.modules {
-        match resolve_module(&module.pe, set, stand_ins, system) {
+        match resolve_module(&module.pe, set, &exports, stand_ins, system) {
             Ok(slots) => all.push(slots),
             Err(error) => {
                 all.push(Vec::new());
