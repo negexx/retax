@@ -3,6 +3,7 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read, Write};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::process;
 
@@ -13,6 +14,11 @@ const MAX_FILE_LEN: u64 = 1 << 30;
 
 /// The error for a file over the limit.
 const TOO_LARGE: &str = "file is larger than 1 GiB";
+
+// The Windows values of these flags, which std does not export.
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const FILE_SHARE_READ: u32 = 0x1;
+const FILE_SHARE_WRITE: u32 = 0x2;
 
 /// Inspects `folder` and writes the JSON report to `out`, replacing any file there.
 /// Returns the number of files reported.
@@ -29,12 +35,30 @@ pub fn run(folder: &Path, out: &Path) -> Result<usize, String> {
     Ok(report.files.len())
 }
 
-/// Runs `check_out_path` again, then writes `bytes` to the path that check returned. The scan
-/// between the two checks can take long, and a directory symlink or junction in `out` can change
-/// during it. Writing to the checked path, never to `out`, keeps the report out of the folder.
+/// Checks `out`, holds the folder the report is written to, checks `out` again and requires the
+/// same result, then writes `bytes` to the path that check returned. The scan before this call can
+/// take long, and a folder on the way to `out` can be replaced by a junction during it. While the
+/// hold is open, that folder and its parent cannot be renamed or removed. Writing to the checked
+/// path, never to `out`, keeps the report out of the folder.
 fn check_and_write_report(folder: &Path, out: &Path, bytes: &[u8]) -> Result<(), String> {
     let path = check_out_path(folder, out)?;
+    let dir = path.parent().ok_or("output path has no parent")?;
+    let _held = hold_folder(dir).map_err(|err| format!("cannot write report: {err}"))?;
+    if check_out_path(folder, out)? != path {
+        return Err("output path changed during the run".to_string());
+    }
     write_report(&path, bytes).map_err(|err| format!("cannot write report: {err}"))
+}
+
+/// Opens `dir` without sharing delete. While the file is open, `dir` and its ancestors cannot be
+/// renamed or removed, because a rename or delete needs a handle that allows it. Files inside `dir`
+/// can still be written and renamed.
+fn hold_folder(dir: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(dir)
 }
 
 /// Writes `bytes` to a new file beside `out`, then renames it over `out`. `out` is never opened,
@@ -326,6 +350,27 @@ mod tests {
         fs::remove_dir(&link).unwrap();
         fs::remove_dir_all(&root).unwrap();
         assert_eq!(checked, Ok(expected));
+    }
+
+    #[test]
+    fn held_folder_and_its_parent_cannot_be_renamed_until_the_guard_is_dropped() {
+        let root = scratch_dir("held_folder");
+        let parent = root.join("parent");
+        let dir = parent.join("dir");
+        fs::create_dir_all(&dir).unwrap();
+        let guard = hold_folder(&dir).unwrap();
+
+        assert!(fs::rename(&dir, root.join("moved_dir")).is_err());
+        assert!(fs::rename(&parent, root.join("moved_parent")).is_err());
+        write_report(&dir.join("report.json"), b"{}").unwrap();
+        assert!(dir.join("report.json").is_file());
+
+        drop(guard);
+        let renamed_dir = fs::rename(&dir, root.join("moved_dir"));
+        let renamed_parent = fs::rename(&parent, root.join("moved_parent"));
+        fs::remove_dir_all(&root).unwrap();
+        assert!(renamed_dir.is_ok(), "{renamed_dir:?}");
+        assert!(renamed_parent.is_ok(), "{renamed_parent:?}");
     }
 
     #[test]
