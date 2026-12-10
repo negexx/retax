@@ -1,7 +1,7 @@
-//! Builds the test titles under `test-titles`: the program `basic` and the DLLs `lower` and `upper`. Each title is a
-//! workspace of its own, so each gets its own cargo run. The loader's tests and the command's tests both include this
-//! file (the command's with `#[path]`), so it uses only the environment variables that cargo sets for every
-//! integration test.
+//! Builds the test titles under `test-titles`: the program `basic`, the DLLs `lower` and `upper`, and the `xmem` programs
+//! with their DLL `xmem_dll`. Each title is a workspace of its own, so each gets its own cargo run. The loader's tests and
+//! the command's tests both include this file (the command's with `#[path]`), so it uses only the environment variables
+//! that cargo sets for every integration test.
 
 #![allow(
     clippy::expect_used,
@@ -19,13 +19,16 @@ use std::sync::OnceLock;
 const TARGET: &str = "x86_64-pc-windows-msvc";
 
 /// The crates under `test-titles` that `built` builds.
-const CRATES: [&str; 3] = ["basic", "lower", "upper"];
+const CRATES: [&str; 5] = ["basic", "lower", "upper", "xmem", "xmem_dll"];
 
 /// The files that `copy_title` copies: the program, then the DLLs it imports.
 const FILES: [&str; 3] = ["basic.exe", "retax_test_lower.dll", "retax_test_upper.dll"];
 
-/// The folder that holds `basic.exe`, `retax_test_lower.dll` and `retax_test_upper.dll`. The three crates are built once
-/// per test process, with `--release --locked`, into one target folder.
+/// The DLL that the `xmem` programs import, which `copy_xmem_title` copies beside a program.
+const XMEM_DLL: &str = "retax_test_xmem.dll";
+
+/// The folder that holds `basic.exe`, `retax_test_lower.dll` and `retax_test_upper.dll`, and the `xmem` programs with
+/// `retax_test_xmem.dll`. The crates are built once per test process, with `--release --locked`, into one target folder.
 pub fn built() -> &'static Path {
     static FOLDER: OnceLock<PathBuf> = OnceLock::new();
     FOLDER
@@ -65,6 +68,15 @@ pub fn built() -> &'static Path {
 pub fn copy_title(dest: &Path) {
     let folder = built();
     for file in FILES {
+        fs::copy(folder.join(file), dest.join(file)).expect("copy a built test title file");
+    }
+}
+
+/// Copies the `xmem` program `program`, given by its file name such as `xmem_plain.exe`, and `retax_test_xmem.dll` into
+/// the folder `dest`, which must exist.
+pub fn copy_xmem_title(dest: &Path, program: &str) {
+    let folder = built();
+    for file in [program, XMEM_DLL] {
         fs::copy(folder.join(file), dest.join(file)).expect("copy a built test title file");
     }
 }

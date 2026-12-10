@@ -25,6 +25,10 @@ jobs:
         run: cargo fmt --manifest-path test-titles/lower/Cargo.toml -- --check
       - name: Format test DLL upper
         run: cargo fmt --manifest-path test-titles/upper/Cargo.toml -- --check
+      - name: Format test programs xmem
+        run: cargo fmt --manifest-path test-titles/xmem/Cargo.toml -- --check
+      - name: Format test DLL xmem_dll
+        run: cargo fmt --manifest-path test-titles/xmem_dll/Cargo.toml -- --check
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Clippy test program
@@ -33,6 +37,10 @@ jobs:
         run: cargo clippy --locked --manifest-path test-titles/lower/Cargo.toml --target-dir target/test-title-lint -- -D warnings
       - name: Clippy test DLL upper
         run: cargo clippy --locked --manifest-path test-titles/upper/Cargo.toml --target-dir target/test-title-lint -- -D warnings
+      - name: Clippy test programs xmem
+        run: cargo clippy --locked --manifest-path test-titles/xmem/Cargo.toml --target-dir target/test-title-lint -- -D warnings
+      - name: Clippy test DLL xmem_dll
+        run: cargo clippy --locked --manifest-path test-titles/xmem_dll/Cargo.toml --target-dir target/test-title-lint -- -D warnings
       - name: Test
         run: cargo test --locked --workspace
       # A release link can drop a thread routine that nothing refers to, so the end-to-end tests also run on a release build.
