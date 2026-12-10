@@ -182,7 +182,7 @@ mod tests {
         let mut object = null_mut();
         // SAFETY: `object` is a local, so its address is valid for writing a pointer.
         let result = unsafe { dstorage_get_factory(null(), &raw mut object) };
-        assert_eq!(result, S_OK);
+        assert_eq!(result, 0);
         object
     }
 
@@ -190,7 +190,7 @@ mod tests {
     fn a_null_result_pointer_gets_e_pointer() {
         // SAFETY: a null result pointer is one the function accepts.
         let result = unsafe { dstorage_get_factory(null(), null_mut()) };
-        assert_eq!(result, E_POINTER);
+        assert_eq!(result, 0x8000_4003_u32.cast_signed());
     }
 
     #[test]
@@ -237,7 +237,26 @@ mod tests {
             )
         };
         // SAFETY: `object` is the factory, which is never freed.
-        assert_eq!(unsafe { set_size(object, 0x0200_0000) }, S_OK);
+        assert_eq!(unsafe { set_size(object, 0x0200_0000) }, 0);
+    }
+
+    #[test]
+    fn add_ref_through_the_table_counts_up() {
+        let object = factory();
+        // SAFETY: the factory begins with the pointer to its table.
+        let table = unsafe { object.cast::<*const *const ()>().read() };
+        // SAFETY: a table has `METHODS` entries, and 1 is below that.
+        let method = unsafe { table.wrapping_add(1).read() };
+        // SAFETY: position 1 is `AddRef`, which takes the object and gives the new count.
+        let add = unsafe {
+            std::mem::transmute::<*const (), unsafe extern "system" fn(*mut c_void) -> u32>(method)
+        };
+        // SAFETY: `AddRef` does not read `this`, and `object` is the factory.
+        let first = unsafe { add(object) };
+        // SAFETY: `AddRef` does not read `this`, and `object` is the factory.
+        let second = unsafe { add(object) };
+        // The count only rises: the tests add references in parallel, and none releases one.
+        assert!(second > first);
     }
 
     #[test]
