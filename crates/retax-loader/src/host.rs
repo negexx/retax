@@ -92,7 +92,7 @@ const MAX_PATH_UNITS: usize = 32_767;
 ///
 /// Returns what `parse`, `check_supported`, `layout`, `relocate` and `tls_plan` return: `Parse` for bytes that are not a
 /// PE image, `Refused` for a program the loader does not support, and `OutOfBounds` or `Refused` for per-thread data that
-/// does not fit its image or is over `MAX_TLS_TEMPLATE`.
+/// does not fit its image or is over `MAX_TLS_TEMPLATE`, and `Refused` if the memory for the image cannot be allocated.
 pub fn program_tls(program: &[u8]) -> Result<Option<TlsPlan>, LoadError> {
     let pe = parse(program).map_err(LoadError::Parse)?;
     check_supported(&pe)?;
@@ -100,10 +100,25 @@ pub fn program_tls(program: &[u8]) -> Result<Option<TlsPlan>, LoadError> {
         return Ok(None);
     }
     let size = usize::try_from(pe.size_of_image).map_err(|_| LoadError::OutOfBounds("image"))?;
-    let mut image = vec![0u8; size];
+    let mut image = zeroed_image(size)?;
     layout(&pe, program, &mut image)?;
     relocate(&pe, &mut image, pe.image_base)?;
     tls_plan(&pe, &image)
+}
+
+/// `size` zero bytes for an image. The memory is reserved first, and a failure gives `Refused`, so an image too large for
+/// the memory is refused and does not abort the process. The zeroing then needs no allocation.
+///
+/// # Errors
+///
+/// Returns `Refused` if the allocator cannot give `size` bytes.
+fn zeroed_image(size: usize) -> Result<Vec<u8>, LoadError> {
+    let mut image = Vec::new();
+    image.try_reserve_exact(size).map_err(|_| {
+        LoadError::Refused("the memory for the program's image could not be allocated".to_string())
+    })?;
+    image.resize(size, 0);
+    Ok(image)
 }
 
 /// The host's bytes: a PE image that holds `tls`'s data in its own TLS directory, and that loads `dll` by its full path.
@@ -466,7 +481,9 @@ mod tests {
         Section, Tls, parse,
     };
 
-    use super::{HOST_EXPORT, HOST_IMAGE_BASE, HOST_STACK_RESERVE, LOAD_FLAGS, host_exe};
+    use super::{
+        HOST_EXPORT, HOST_IMAGE_BASE, HOST_STACK_RESERVE, LOAD_FLAGS, host_exe, zeroed_image,
+    };
     use crate::error::LoadError;
     use crate::tls::{MAX_TLS_TEMPLATE, TlsPlan};
 
@@ -919,6 +936,17 @@ mod tests {
             bytes_at(&bytes, file_offset(0x1058), 8),
             &[0x01, 0x04, 0x01, 0x00, 0x04, 0x42, 0x00, 0x00],
             "version 1, a 4-byte prolog, one code: allocate 0x28 at offset 4, then padding"
+        );
+    }
+
+    #[test]
+    fn an_image_that_the_memory_cannot_hold_is_refused_with_its_own_message() {
+        // A size that no allocation can have is the impossible case: it must give an error, not a panic or an abort.
+        assert_eq!(
+            zeroed_image(usize::MAX).err(),
+            Some(LoadError::Refused(
+                "the memory for the program's image could not be allocated".to_string()
+            ))
         );
     }
 

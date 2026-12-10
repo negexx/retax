@@ -54,10 +54,19 @@ impl Reservation {
     ///
     /// # Errors
     ///
-    /// Returns `Refused`, with the address in its text, if `address` is not a multiple of 64 KiB, which Windows would
-    /// round down, or if the memory at `address` is already in use. Returns `Windows` with `VirtualAlloc` and its error
-    /// code if Windows refuses for any other reason. Nothing stays reserved.
+    /// Returns `Refused`, with the address in its text, if `address` is zero, which Windows would take as a request for
+    /// any place. Returns `Refused` if `address` is not a multiple of 64 KiB, which Windows would round down, or if the
+    /// memory at `address` is already in use, or if Windows gives a block at another address. Returns `Windows` with
+    /// `VirtualAlloc` and its error code if Windows refuses for any other reason. Nothing stays reserved.
     pub fn at(address: usize, len: usize) -> Result<Self, LoadError> {
+        // Zero is the null address, which `VirtualAlloc` takes as a request for any place. It is refused before Windows
+        // is asked.
+        if address == 0 {
+            return Err(LoadError::Refused(
+                "the program's address 0x0 is null, so the image cannot be placed there"
+                    .to_string(),
+            ));
+        }
         // Windows reserves on a multiple of 64 KiB and rounds any other address down. An address that is not one is
         // refused before Windows is asked, so no block is reserved at the address that Windows would round it to.
         if !address.is_multiple_of(RESERVATION_GRANULARITY) {
@@ -89,7 +98,20 @@ impl Reservation {
                 }
             });
         }
-        Ok(Self { base, len })
+        Self::placed_at(address, base, len)
+    }
+
+    /// Keeps the block that Windows gave at `base` for a request for `address`. If the block is at another address, the
+    /// value is dropped on the way out, which releases the block, and the refusal is given.
+    fn placed_at(address: usize, base: *mut c_void, len: usize) -> Result<Self, LoadError> {
+        let reservation = Self { base, len };
+        if reservation.address() == address {
+            Ok(reservation)
+        } else {
+            Err(LoadError::Refused(format!(
+                "the program's address {address:#x} is not free"
+            )))
+        }
     }
 
     /// The address of the first byte, which is the program's base address.
@@ -273,6 +295,40 @@ mod tests {
             region_at(0x1_4000_0000).State,
             MEM_FREE,
             "the rounded block is not reserved"
+        );
+    }
+
+    #[test]
+    fn an_address_of_zero_is_refused_by_name_before_windows_is_asked() {
+        let _reserving = reserving();
+        // Windows would take a null address as a request for any place, so the address is refused here.
+        assert_eq!(
+            Reservation::at(0, 0x1000).err(),
+            Some(LoadError::Refused(
+                "the program's address 0x0 is null, so the image cannot be placed there"
+                    .to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn a_block_that_windows_gives_at_another_address_is_released_and_refused() {
+        let _reserving = reserving();
+        // A block that Windows reserved at `base`, which a request for another address must not keep.
+        // SAFETY: MEM_RESERVE with MEM_COMMIT takes free address space, and a null address lets Windows choose it.
+        // The block is committed and read-write, and this test owns it until it is handed to `placed_at`.
+        let base =
+            unsafe { VirtualAlloc(null(), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!base.is_null(), "Windows reserves a page");
+        let asked = base.addr() + RESERVATION_GRANULARITY;
+        assert_eq!(
+            Reservation::placed_at(asked, base, 0x1000).err(),
+            Some(not_free(asked))
+        );
+        assert_eq!(
+            region_at(base.addr()).State,
+            MEM_FREE,
+            "the block at the other address is released"
         );
     }
 

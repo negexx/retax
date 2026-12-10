@@ -205,10 +205,12 @@ pub fn load_helper(
 ///
 /// The calling thread must have been started by Windows' normal thread start, as for `load_helper`.
 ///
-/// The executable must be an image that Windows loaded. Its TLS directory and its TLS index must lie in its sections,
-/// which Windows maps. `SizeOfImage` does not promise that the pages between the sections are mapped, and this function
-/// does not check that. Windows reads the directory and writes the index when it sets up the executable's per-thread data,
-/// so a linker's image meets this. The first page of the image holds its headers, and Windows maps it.
+/// The executable must be an image that Windows loaded. The directory and the index are read only where they lie below
+/// `SizeOfImage`, which the checks enforce. `SizeOfImage` does not promise that every page in it is mapped, and this
+/// function does not check that. The reads are sound because Windows itself reads the executable's TLS directory and writes
+/// its TLS index when it starts the process, so both are mapped. The first page holds the headers, which Windows reads when
+/// it loads the image. The block that Windows makes for each thread is End - Start plus the zero fill long. With the zero
+/// fill checked to be 0, that block is `template.len()` bytes long, and only unsafe code could change those pages afterwards.
 ///
 /// # Errors
 ///
@@ -222,27 +224,26 @@ pub(crate) fn check_slot_zero(template: &[u8]) -> Result<(), LoadError> {
     if base.is_null() {
         return Err(unreadable_host());
     }
-    // SAFETY: `base` is the executable's image, which stays mapped for the life of the process. The first page of an
-    // image holds its headers, which Windows maps readable, and nothing in retax writes them.
+    // SAFETY: `base` is the executable's image, which stays mapped for the life of the process. The first page holds the
+    // headers, which Windows reads when it loads the image, so the page is mapped and readable. Nothing in retax writes them.
     let first_page = unsafe { slice::from_raw_parts(base, FIRST_PAGE) };
     let directory_at = tls_directory_at(first_page)?;
-    // SAFETY: the directory's bytes lie inside the executable's image (`tls_directory_at` checked them against
-    // `SizeOfImage`). They are the TLS directory that Windows read to set up the executable's per-thread data, so they
-    // are readable. An array of bytes needs no alignment.
+    // SAFETY: the directory's 40 bytes lie below `SizeOfImage` (`tls_directory_at` checked them), so they are inside the
+    // image. Windows reads this directory when it starts the process, so its pages are mapped. An array of bytes needs no
+    // alignment.
     let directory = unsafe {
         read_volatile(image_address(base, directory_at.rva)?.cast::<[u8; TLS_DIRECTORY_LEN]>())
     };
     let index_rva = index_at(&directory, base.addr() as u64, directory_at.size_of_image)?;
-    // SAFETY: the four bytes lie inside the executable's image (`index_at` checked them against `SizeOfImage`). They are
-    // its TLS index, which Windows writes when it sets up the per-thread data, so they are readable. An array of bytes
-    // needs no alignment.
+    // SAFETY: the four bytes lie below `SizeOfImage` (`index_at` checked them), so they are inside the image. Windows
+    // writes this index when it starts the process, so its page is mapped. An array of bytes needs no alignment.
     let index = unsafe { read_volatile(image_address(base, index_rva)?.cast::<[u8; 4]>()) };
     // The index is confirmed to be 0 here, before slot 0 is read.
     check_directory_and_index(&directory, u32::from_le_bytes(index), template.len())?;
     // SAFETY: the calling thread was started the normal way, as this function requires. Slot 0 is the executable's, as
-    // its index says (checked above). `template.len()` is End - Start of its own directory, and the directory's zero fill
-    // is 0 (both checked above). So the data that Windows gives slot 0 is `template.len()` bytes long, which is the
-    // length that `slot_data` reads.
+    // its index says (checked above). Windows makes each thread's block for the executable as End - Start plus the zero
+    // fill long. `template.len()` is End - Start of the directory and the zero fill is 0 (both checked above), so the
+    // block is `template.len()` bytes and the read stays inside it. Only unsafe code could change those pages afterwards.
     if unsafe { slot_data(0, template.len()) }.as_deref() != Some(template) {
         return Err(wrong_data());
     }

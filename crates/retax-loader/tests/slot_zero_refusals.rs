@@ -16,7 +16,7 @@ use std::process;
 use std::ptr::with_exposed_provenance;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use common::program::{program, program_with_thread_routine};
+use common::program::{program, program_with_thread_routine, put};
 use retax_loader::{LoadError, LoadOptions, Loaded, StandIn, Symbol, load_with_options};
 use windows_sys::Win32::System::Memory::{
     MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree,
@@ -93,6 +93,33 @@ fn a_program_whose_address_is_not_free_is_refused_by_name() {
     assert_eq!(
         load_in_slot_zero(&program(), &folder).expect_err("the address is held"),
         LoadError::Refused("the program's address 0x140000000 is not free".to_string())
+    );
+}
+
+#[test]
+fn a_program_with_an_image_base_of_zero_and_no_data_is_refused_by_name_and_gives_everything_back() {
+    let _serial = serial();
+    // The image base is the null address. This program has no per-thread data, so only the reservation is checked.
+    let mut bytes = program();
+    put(&mut bytes, 0x70, &0u64.to_le_bytes());
+    let folder = fresh_folder("address-zero");
+    let refused = LoadError::Refused(
+        "the program's address 0x0 is null, so the image cannot be placed there".to_string(),
+    );
+    // A second load would be refused for the claim if the first kept it.
+    for attempt in ["first", "second"] {
+        assert_eq!(
+            load_in_slot_zero(&bytes, &folder).expect_err("the null address is refused"),
+            refused,
+            "the {attempt} load"
+        );
+    }
+    assert_eq!(
+        fs::read_dir(&folder)
+            .expect("the folder can be listed")
+            .count(),
+        0,
+        "no helper DLL is written for the program"
     );
 }
 
