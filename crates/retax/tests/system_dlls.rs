@@ -8,6 +8,7 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
+use retax_loader::HOST_STACK_RESERVE;
 use retax_pe::parse;
 
 /// The DLLs that ship with Windows and that `retax.exe` imports, in lower case.
@@ -76,6 +77,36 @@ fn retax_exe_imports_are_files_in_the_system_folder() {
             );
         }
     }
+}
+
+/// The `SizeOfStackReserve` of a PE32+ file: a u64 in the optional header, at 0x60 from the PE signature.
+#[allow(
+    clippy::expect_used,
+    reason = "a helper, not a test function, so clippy.toml's test allowances do not cover it; a file without its header is a failed test"
+)]
+fn stack_reserve(bytes: &[u8]) -> u64 {
+    let e_lfanew = bytes.get(0x3C..0x40).expect("the DOS header has e_lfanew");
+    let nt = usize::try_from(u32::from_le_bytes(
+        e_lfanew.try_into().expect("e_lfanew is 4 bytes"),
+    ))
+    .expect("the offset fits");
+    let at = nt.checked_add(0x60).expect("the offset fits");
+    let field = bytes
+        .get(at..at.checked_add(8).expect("the offset fits"))
+        .expect("the optional header is in the file");
+    u64::from_le_bytes(field.try_into().expect("the field is 8 bytes"))
+}
+
+#[test]
+fn retax_exe_reserves_the_stack_that_the_host_gives_the_program() {
+    let [exe, _] = retax_files();
+    let bytes = fs::read(&exe).expect("read retax.exe");
+    assert_eq!(
+        stack_reserve(&bytes),
+        HOST_STACK_RESERVE,
+        "{} must reserve the stack the host reserves, so a deep program does not overflow",
+        exe.display()
+    );
 }
 
 #[test]

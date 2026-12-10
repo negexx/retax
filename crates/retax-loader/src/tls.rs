@@ -81,7 +81,7 @@ pub fn helper_dll(template: &[u8], characteristics: u32) -> Result<Vec<u8>, Load
 }
 
 /// `value` rounded up to a multiple of `align`, or `None` if the result does not fit in 32 bits.
-fn align_up(value: u32, align: u32) -> Option<u32> {
+pub(crate) fn align_up(value: u32, align: u32) -> Option<u32> {
     value.div_ceil(align).checked_mul(align)
 }
 
@@ -93,7 +93,7 @@ fn va(rva: u32) -> Result<u64, LoadError> {
 }
 
 /// Copies `bytes` to file offset `at`.
-fn put(file: &mut [u8], at: usize, bytes: &[u8]) -> Result<(), LoadError> {
+pub(crate) fn put(file: &mut [u8], at: usize, bytes: &[u8]) -> Result<(), LoadError> {
     let end = at.checked_add(bytes.len()).ok_or_else(layout_error)?;
     // The slice is exactly `bytes.len()` long, so `copy_from_slice` cannot panic.
     file.get_mut(at..end)
