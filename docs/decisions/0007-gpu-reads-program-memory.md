@@ -1,6 +1,6 @@
 # 0007. How the card reaches a program's memory: copy it
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-10
 
 ## Context

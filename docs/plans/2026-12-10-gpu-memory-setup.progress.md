@@ -74,3 +74,4 @@ Minor items fixed before the pull request, at the owner's request: the settings 
 Minor items review: no blockers; one major, the split test did not call fill: fixed in d8185ba. The orchestrator read that diff; check: cargo test --workspace -> 837 passed, 1 ignored; clippy and fmt pass.
 Seen again: a_program_without_hooks_passes_all_its_checks returned 13 once in one full run, as on main.
 Step 9: at the owner's request, ADR 0007 gained the cost of finding the program's writes and a note to revisit the choice.
+Step 9: the owner approved ADR 0007 on 2026-12-10; it is accepted.
