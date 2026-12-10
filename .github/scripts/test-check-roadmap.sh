@@ -89,6 +89,16 @@ mkdir -p "$r/docs"; printf 'notes\n' > "$r/docs/notes.md"
 tip=$(commit_all "$r" "notes under docs")
 expect 0 "other file added under docs" "$r" "$base" "$tip"
 
+# The base removes a spec after the branch point; the head adds only another file. The pull request adds no spec, so
+# the check must pass. A two-dot range compares the two tips instead, and sees the spec as added.
+r="$work/spec-removed-on-base"; git init -q "$r"
+mkdir -p "$r/docs/specs"; printf 'spec\n' > "$r/docs/specs/2026-01-01-a.md"
+fork=$(commit_all "$r" "spec")
+git -C "$r" rm -q docs/specs/2026-01-01-a.md; base=$(commit_all "$r" "base removes the spec")
+git -C "$r" checkout -q -b topic "$fork"
+printf 'notes\n' > "$r/docs/notes.md"; tip=$(commit_all "$r" "head adds an unrelated file")
+expect 0 "spec removed on base after the branch point, head adds another file" "$r" "$base" "$tip"
+
 r="$work/renamed-into-specs"; git init -q "$r"
 mkdir -p "$r/docs/drafts"; printf 'spec\n' > "$r/docs/drafts/a.md"
 base=$(commit_all "$r" "draft")
