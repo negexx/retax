@@ -5,7 +5,7 @@
 
 ## Context
 
-A real program imports console libraries that a PC does not have, so `retax run` refuses it. The memory library, `xmem.dll`, comes first, because a program needs memory before it can do anything else. The spec is `docs/specs/2026-12-09-xmem.md`. The plan and its ledger, `docs/plans/2026-12-09-xmem.md` and `docs/plans/2026-12-09-xmem.progress.md`, record how each ruling came about. This record says what the code does now. Where the ledger changed a ruling, the text follows the code.
+A real program imports console libraries that a PC does not have, so `retax run` refuses it. The memory library, `xmem.dll`, comes first, because a program needs memory before it can do anything else. The spec is `docs/specs/2026-12-09-xmem.md`. The plan and its ledger, `docs/plans/2026-12-09-xmem.md` and `docs/plans/2026-12-09-xmem.progress.md`, record how each ruling came about. This record says what the code does now. Where the ledger changed a ruling, the text follows the code. The spec of 2026-12-10, `docs/specs/2026-12-10-gpu-memory-setup.md`, and ADR 0007 widened what is accepted, and the points below include that.
 
 ## Decision
 
@@ -44,10 +44,10 @@ A real program imports console libraries that a PC does not have, so `retax run`
 
 ### `XMemVirtualAlloc`
 
-- The type must include commit or reserve. Its bits are limited to commit, reserve, top-down and 64 KB pages. `MEM_64K_PAGES` must appear as the whole value `0x20400000`, or not at all. Any other type stops the program.
-- Console flags must be 0. Any other value stops the program.
-- The protection must be one of the eight base values, with optional guard, no-cache or write-combine. Windows judges the combination. This is narrower than the spec's wording.
-- Reserve with 64 KB pages and no commit makes a mappable reservation. Its protection must be no access, read-only or read-write, with optional no-cache or write-combine, which are removed. This is narrower than the spec's wording. Any other protection stops the program, and the message names `protect`. The stop comes here, not at the map call, because the map functions take no protection. Mapped pages get the reservation's protection.
+- The type must include commit or reserve. Its bits are limited to commit, reserve, top-down and 64 KB pages. `MEM_64K_PAGES` must appear as the whole value `0x20400000`, or not at all. Besides these, the large page bit `0x20000000` is accepted with exactly commit and reserve; the memory then has normal pages on a 2 MB boundary (ADR 0007). Any other type stops the program.
+- Console flags must be 0, `0x3`, `0x21`, `0x23`, `0x181`, `0x183` or `0x283`. They are ignored. Any other value stops the program.
+- The protection must be one of the eight base values, with optional guard, no-cache or write-combine. The graphics access bits `PAGE_GRAPHICS_*` (`0x800` to `0x40000`) may be added; they are removed before Windows is asked. Windows judges the rest of the combination. This is narrower than the spec's wording.
+- Reserve with 64 KB pages and no commit makes a mappable reservation. Its protection must be no access, read-only or read-write, with optional no-cache, write-combine or graphics access bits, which are removed. This is narrower than the spec's wording. Any other protection stops the program, and the message names `protect`. The stop comes here, not at the map call, because the map functions take no protection. Mapped pages get the reservation's protection.
 - A commit at an address that overlaps a mappable reservation stops the program, and the message names `address`.
 - Every other request is a normal `VirtualAlloc` with the program's protection. A Windows failure gives null with Windows' error code.
 - A mappable request rounds its address down to 64 KB and its end up. Size 0 fails.
@@ -57,7 +57,7 @@ A real program imports console libraries that a PC does not have, so `retax run`
 
 - One section of 2^18 pages (16 GiB) is made with `SEC_RESERVE` at the first page allocation. One view of the whole section is mapped with it. Each new page is committed through that view. A new page reads as zero, and a test checks it.
 - Page number `n` is slot `n - 1`. Number 0 is never a page, so a 0 entry means unmap.
-- `XMemAllocatePhysicalPages` accepts only `MEM_64K_PAGES` as its flags. Any other flag stops the program. It gives all the pages asked for, or none. A count above 2^18 is refused before any array is read.
+- `XMemAllocatePhysicalPages` accepts `MEM_64K_PAGES`, `0x180`, `0x280` and `0x380` as its flags. The pages are 64 KB for each. Any other value stops the program. It gives all the pages asked for, or none. A count above 2^18 is refused before any array is read.
 - Freed slots are reused first, last freed first, and zeroed when handed out again. Freed slots are never decommitted, so their memory goes back to Windows only at exit.
 - A page freed while mapped becomes released. It keeps its bytes, and its number is not handed out until its last view is unmapped.
 - Records: `Vec<Page>` with `Page::{Free, Held { views }, Released { views }}`. A reservation is `Mappable { pages, starts, mapped, protect }`. `starts` holds the placeholder starts, and `mapped` holds the page number at each mapped index.
@@ -140,7 +140,7 @@ No public page states these. Each may turn out wrong.
 - All physical pages together are at most 16 GiB. More fails, and nothing changes.
 - Freed physical pages are never decommitted. A default block goes back to Windows when it is freed.
 - Mapped pages are Windows views, so `VirtualQuery` and `VirtualProtect` report them differently from a console. This is the spec's accepted risk.
-- A program that uses a console-only flag, type or protection stops at its first such call. A public sample passes non-zero console flags to `XMemVirtualAlloc`, so a program built like that sample stops at that call. This is by design.
+- A program that uses a console-only flag, type or protection that is not listed above stops at its first such call. The listed ones were seen in public samples or in observation. This is by design.
 
 ## Accepted gaps
 

@@ -248,4 +248,13 @@ mod tests {
             .expect("the table has D3D12XboxCreateDevice");
         assert_eq!(stand_in.library, "d3d12_xs.dll");
     }
+
+    #[test]
+    fn the_memory_setup_function_is_answered_from_the_console_library() {
+        let stand_in = table()
+            .into_iter()
+            .find(|stand_in| stand_in.symbol == Symbol::Name("D3D12ConfigureVirtualMemoryX"))
+            .expect("the table has D3D12ConfigureVirtualMemoryX");
+        assert_eq!(stand_in.library, "d3d12_xs.dll");
+    }
 }

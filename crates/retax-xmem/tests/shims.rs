@@ -32,9 +32,12 @@ use windows_sys::Win32::Foundation::{
     ERROR_INVALID_ADDRESS, ERROR_INVALID_PARAMETER, GetLastError, SetLastError,
 };
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_DECOMMIT, MEM_FREE, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION,
-    MEMORY_MAPPED_VIEW_ADDRESS, PAGE_EXECUTE_READ, PAGE_NOCACHE, PAGE_READONLY, PAGE_READWRITE,
-    UnmapViewOfFile, VirtualAlloc, VirtualQuery,
+    MEM_COMMIT, MEM_DECOMMIT, MEM_FREE, MEM_LARGE_PAGES, MEM_RELEASE, MEM_RESERVE,
+    MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
+    PAGE_EXECUTE_READ, PAGE_GRAPHICS_COHERENT, PAGE_GRAPHICS_EXECUTE, PAGE_GRAPHICS_EXECUTE_READ,
+    PAGE_GRAPHICS_EXECUTE_READWRITE, PAGE_GRAPHICS_NOACCESS, PAGE_GRAPHICS_NOCACHE,
+    PAGE_GRAPHICS_READONLY, PAGE_GRAPHICS_READWRITE, PAGE_GUARD, PAGE_NOCACHE, PAGE_READONLY,
+    PAGE_READWRITE, PAGE_WRITECOMBINE, UnmapViewOfFile, VirtualAlloc, VirtualQuery,
 };
 
 /// The console's `MEM_64K_PAGES`.
@@ -47,8 +50,12 @@ const CASE_VAR: &str = "RETAX_XMEM_SHIMS_CASE";
 const STOP_CODE: i32 = 9;
 /// The code that the stop handler ends the child with when it cannot use the records, because their lock is held.
 const LOCKED_CODE: i32 = 10;
-/// An address that nothing in a test process uses.
+/// An address that nothing in a test process uses, on a 2 MB boundary.
 const PLACE: usize = 0x6_0000_0000;
+/// The allocation type of a large-page request.
+const LARGE: u32 = MEM_COMMIT | MEM_RESERVE | MEM_LARGE_PAGES;
+/// The boundary that large-page memory starts on: 2 MB.
+const LARGE_BOUNDARY: usize = 0x20_0000;
 
 /// Held by each test, because they share the records, and some look at an address after its memory is gone.
 static TURN: Mutex<()> = Mutex::new(());
@@ -85,9 +92,34 @@ fn read(address: usize) -> u8 {
     unsafe { with_exposed_provenance::<u8>(address).read_volatile() }
 }
 
-/// Writes `byte` over `len` bytes from `address`.
-fn fill(address: usize, len: usize, byte: u8) {
-    // SAFETY: each test passes only a range that it has mapped read-write, or allocated, and still has.
+/// The pieces of the `len` bytes from `address`, in order, as (address, length) pairs. A piece ends at the next 64 KB
+/// page boundary, or at the end of the bytes, so each piece lies in one page. Each page is a view of its own.
+fn pieces(address: usize, len: usize) -> Vec<(usize, usize)> {
+    let end = address + len;
+    let mut start = address;
+    let mut found = Vec::new();
+    while start < end {
+        let next_boundary = (start / PAGE + 1) * PAGE;
+        let stop = next_boundary.min(end);
+        found.push((start, stop - start));
+        start = stop;
+    }
+    found
+}
+
+/// Writes `byte` over the `len` bytes from `address`, one piece at a time. For each piece, `write` makes the write,
+/// given the piece's start, its length and `byte`. A piece lies in one page, so no write crosses from one page into
+/// the next.
+fn fill(address: usize, len: usize, byte: u8, mut write: impl FnMut(usize, usize, u8)) {
+    for (start, piece) in pieces(address, len) {
+        write(start, piece, byte);
+    }
+}
+
+/// Writes `byte` over the `len` bytes from `address`, which `fill` gives as one piece of a page.
+fn write_piece(address: usize, len: usize, byte: u8) {
+    // SAFETY: each test passes only a range that it has mapped read-write, or allocated, and still has. Each piece that
+    // `fill` gives lies in that range and in one page.
     unsafe { with_exposed_provenance_mut::<u8>(address).write_bytes(byte, len) };
 }
 
@@ -121,13 +153,17 @@ fn reserve(pages: usize) -> usize {
 
 /// `count` new pages.
 fn allocate(count: usize) -> Vec<usize> {
+    allocate_with(MEM_64K_PAGES, count)
+}
+
+/// `count` new pages, asked for with `flags` as the first argument.
+fn allocate_with(flags: u32, count: usize) -> Vec<usize> {
     let mut given = count;
     let mut numbers = vec![0; count];
     // SAFETY: `given` is a count and `numbers` has room for that many.
-    let done = unsafe {
-        x_mem_allocate_physical_pages(MEM_64K_PAGES, &raw mut given, numbers.as_mut_ptr())
-    };
-    assert_eq!(done, 1, "{count} pages");
+    let done =
+        unsafe { x_mem_allocate_physical_pages(flags, &raw mut given, numbers.as_mut_ptr()) };
+    assert_eq!(done, 1, "{count} pages with {flags:#x}");
     assert_eq!(given, count, "the count stays on success");
     assert!(numbers.iter().all(|&number| number != 0));
     numbers
@@ -163,6 +199,35 @@ fn scatter(addresses: &[usize], numbers: Option<&[usize]>) -> i32 {
 fn release(address: usize, size: usize, free_type: u32) -> i32 {
     // SAFETY: each test passes memory that it has itself and no longer uses, or an address that Windows refuses.
     unsafe { virtual_free(with_exposed_provenance_mut(address), size, free_type) }
+}
+
+#[test]
+fn fill_makes_writes_that_stay_in_one_page() {
+    // Ranges that start inside a page, on a page boundary, and across several pages.
+    let ranges = [
+        (PAGE - 3, 10),
+        (PAGE, PAGE),
+        (PAGE + 5, 3 * PAGE - 7),
+        (2 * PAGE - 1, 2),
+    ];
+    for (address, len) in ranges {
+        // The closure records each write that `fill` makes, and makes none, so these addresses need no memory.
+        let mut writes = Vec::new();
+        fill(address, len, 0x5A, |start, piece, _| {
+            writes.push((start, piece));
+        });
+        let mut next = address;
+        for (start, piece) in writes {
+            assert_eq!(start, next, "the writes follow one another");
+            assert_eq!(
+                start / PAGE,
+                (start + piece - 1) / PAGE,
+                "a write of {piece} bytes at {start:#x} crosses a page"
+            );
+            next = start + piece;
+        }
+        assert_eq!(next, address + len, "the writes cover the bytes");
+    }
 }
 
 #[test]
@@ -530,6 +595,122 @@ fn a_top_down_reservation_is_placed_high_and_above_a_bottom_up_one() {
     assert_eq!(free(&pages), 1);
 }
 
+#[test]
+fn listed_console_options_are_ignored() {
+    let _turn = turn();
+    for flags in [0x3, 0x21, 0x23, 0x181, 0x183, 0x283] {
+        // SAFETY: an address of 0 lets Windows choose the place.
+        let block = unsafe {
+            x_mem_virtual_alloc(0, PAGE, MEM_COMMIT | MEM_RESERVE, flags, PAGE_READWRITE)
+        }
+        .expose_provenance();
+        assert_ne!(block, 0, "{flags:#x}");
+        write(block, 0x5C);
+        assert_eq!(read(block), 0x5C);
+        assert_eq!(release(block, 0, MEM_RELEASE), 1);
+    }
+}
+
+#[test]
+fn the_large_page_bit_gives_memory_on_a_2_mb_boundary() {
+    let _turn = turn();
+    let sizes = [0x1000, PAGE, 0x30_0000];
+    let blocks = sizes.map(|size| (virtual_alloc(0, size, LARGE, PAGE_READWRITE), size));
+    for (block, size) in blocks {
+        assert_ne!(block, 0, "{size:#x}");
+        assert_eq!(block % LARGE_BOUNDARY, 0, "{block:#x}");
+        write(block, 0x12);
+        write(block + size - 1, 0x34);
+        assert_eq!((read(block), read(block + size - 1)), (0x12, 0x34));
+        assert_eq!(query(block).State, MEM_COMMIT);
+    }
+    // An address inside the largest block starts no allocation, so Windows refuses it.
+    let [_, _, (largest, _)] = blocks;
+    clear_last_error();
+    assert_eq!(release(largest + 0x1000, 0, MEM_RELEASE), 0);
+    assert_eq!(last_error(), ERROR_INVALID_ADDRESS);
+    for (block, _) in blocks {
+        assert_eq!(release(block, 0, MEM_RELEASE), 1);
+        assert_eq!(query(block).State, MEM_FREE);
+    }
+}
+
+#[test]
+fn a_large_page_request_at_an_address_takes_only_a_2_mb_boundary() {
+    let _turn = turn();
+    clear_last_error();
+    assert_eq!(virtual_alloc(PLACE + PAGE, PAGE, LARGE, PAGE_READWRITE), 0);
+    assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+    assert_eq!(query(PLACE + PAGE).State, MEM_FREE);
+    assert_eq!(virtual_alloc(PLACE, PAGE, LARGE, PAGE_READWRITE), PLACE);
+    assert_eq!(query(PLACE).State, MEM_COMMIT);
+    assert_eq!(release(PLACE, 0, MEM_RELEASE), 1);
+}
+
+#[test]
+fn graphics_access_bits_are_removed_before_windows_is_asked() {
+    let _turn = turn();
+    for bit in [
+        PAGE_GRAPHICS_NOACCESS,
+        PAGE_GRAPHICS_READONLY,
+        PAGE_GRAPHICS_READWRITE,
+        PAGE_GRAPHICS_EXECUTE,
+        PAGE_GRAPHICS_EXECUTE_READ,
+        PAGE_GRAPHICS_EXECUTE_READWRITE,
+        PAGE_GRAPHICS_COHERENT,
+        PAGE_GRAPHICS_NOCACHE,
+    ] {
+        for allocation_type in [MEM_COMMIT | MEM_RESERVE, LARGE] {
+            for protect in [PAGE_READWRITE, PAGE_READONLY] {
+                let block = virtual_alloc(0, PAGE, allocation_type, protect | bit);
+                assert_ne!(block, 0, "{allocation_type:#x} {protect:#x} {bit:#x}");
+                assert_eq!(
+                    query(block).Protect,
+                    protect,
+                    "{allocation_type:#x} {bit:#x}"
+                );
+                assert_eq!(release(block, 0, MEM_RELEASE), 1);
+            }
+        }
+        // The large-page rows with the guard and cache modifiers, on PAGE_READWRITE.
+        for modifier in [PAGE_GUARD, PAGE_NOCACHE, PAGE_WRITECOMBINE] {
+            let protect = PAGE_READWRITE | modifier;
+            let block = virtual_alloc(0, PAGE, LARGE, protect | bit);
+            assert_ne!(block, 0, "{protect:#x} {bit:#x}");
+            assert_eq!(query(block).Protect, protect, "{bit:#x}");
+            assert_eq!(release(block, 0, MEM_RELEASE), 1);
+        }
+        let mappable = MEM_RESERVE | MEM_64K_PAGES;
+        let base = virtual_alloc(0, PAGE, mappable, PAGE_READWRITE | bit);
+        assert_ne!(base, 0, "a mappable reservation with {bit:#x}");
+        let pages = allocate(1);
+        assert_eq!(map(base, 1, Some(&pages)), base);
+        assert_eq!(query(base).Protect, PAGE_READWRITE, "{bit:#x}");
+        assert_eq!(release(base, 0, MEM_RELEASE), 1);
+        assert_eq!(free(&pages), 1);
+    }
+}
+
+#[test]
+fn listed_physical_page_flags_give_64_kb_pages() {
+    let _turn = turn();
+    for flags in [0x180, 0x280, 0x380] {
+        let base = reserve(2);
+        let pages = allocate_with(flags, 2);
+        assert_eq!(map(base, 2, Some(&pages)), base);
+        // The two ends of each page of 64 KB.
+        for (address, byte) in [(base, 1), (base + PAGE - 1, 2), (base + PAGE, 3)] {
+            write(address, byte);
+            assert_eq!(read(address), byte, "{flags:#x}");
+        }
+        write(base + 2 * PAGE - 1, 4);
+        assert_eq!(read(base + 2 * PAGE - 1), 4);
+        assert_eq!(map(base, 2, None), base);
+        assert_eq!(free(&pages), 1);
+        assert_eq!(release(base, 0, MEM_RELEASE), 1);
+    }
+}
+
 /// What one thread does: `rounds` times a reservation, four pages and a default block of its own, filled with bytes
 /// that no other thread writes. In each round the thread sends on `to_other` once its bytes are written, then waits for
 /// the other thread's message on `from_other`, so the bytes of both threads are written before either one is checked.
@@ -547,10 +728,10 @@ fn rounds(
         let pages = allocate(PAGES);
         assert_eq!(map(base, PAGES, Some(&pages)), base);
         assert!(holds(base, PAGES * PAGE, 0), "new pages are zeroed");
-        fill(base, PAGES * PAGE, byte);
+        fill(base, PAGES * PAGE, byte, write_piece);
         let block = x_mem_alloc_default(PAGE, 0);
         assert!(!block.is_null());
-        fill(block.addr(), PAGE, byte);
+        fill(block.addr(), PAGE, byte, write_piece);
         // Each thread receives the other's message after it has written its bytes, so both are written before either
         // is checked.
         to_other
@@ -611,6 +792,16 @@ fn a_commit_inside_a_mappable_reservation_stops_the_program() {
         "commit-into",
         "xmem.dll XMemVirtualAlloc: address 0x5ffff0000 is not understood",
     );
+    // A large-page request commits too.
+    assert_stops(
+        "large-inside",
+        "xmem.dll XMemVirtualAlloc: address 0x600000000 is not understood",
+    );
+    // One page into the reservation, a large-page request is stopped rather than refused for its address.
+    assert_stops(
+        "large-inside-off-boundary",
+        "xmem.dll XMemVirtualAlloc: address 0x600010000 is not understood",
+    );
 }
 
 #[test]
@@ -630,6 +821,34 @@ fn a_value_that_is_not_understood_stops_the_program() {
     assert_stops(
         "allocate-flags",
         "xmem.dll XMemAllocatePhysicalPages: flags 0x400000 is not understood",
+    );
+    assert_stops(
+        "large-reserve",
+        "xmem.dll XMemVirtualAlloc: type 0x20002000 is not understood",
+    );
+    assert_stops(
+        "large-commit",
+        "xmem.dll XMemVirtualAlloc: type 0x20001000 is not understood",
+    );
+    assert_stops(
+        "large-top-down",
+        "xmem.dll XMemVirtualAlloc: type 0x20103000 is not understood",
+    );
+    assert_stops(
+        "placeholder",
+        "xmem.dll XMemVirtualAlloc: type 0x42000 is not understood",
+    );
+    assert_stops(
+        "graphics-only",
+        "xmem.dll XMemVirtualAlloc: protect 0x2000 is not understood",
+    );
+    assert_stops(
+        "unlisted-flags",
+        "xmem.dll XMemVirtualAlloc: flags 0x2 is not understood",
+    );
+    assert_stops(
+        "unlisted-page-flags",
+        "xmem.dll XMemAllocatePhysicalPages: flags 0x480 is not understood",
     );
 }
 
@@ -710,6 +929,48 @@ fn child() {
             let _ = unsafe {
                 x_mem_allocate_physical_pages(0x0040_0000, &raw mut asked, &raw mut number)
             };
+        }
+        "large-inside" => {
+            assert_eq!(
+                virtual_alloc(PLACE, 4 * PAGE, mappable, PAGE_READWRITE),
+                PLACE
+            );
+            virtual_alloc(PLACE, PAGE, LARGE, PAGE_READWRITE);
+        }
+        "large-inside-off-boundary" => {
+            assert_eq!(
+                virtual_alloc(PLACE, 4 * PAGE, mappable, PAGE_READWRITE),
+                PLACE
+            );
+            // One page into the reservation, so the address is off the 2 MB boundary.
+            virtual_alloc(PLACE + PAGE, PAGE, LARGE, PAGE_READWRITE);
+        }
+        "large-reserve" => {
+            virtual_alloc(0, PAGE, MEM_RESERVE | MEM_LARGE_PAGES, PAGE_READWRITE);
+        }
+        "large-commit" => {
+            virtual_alloc(0, PAGE, MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE);
+        }
+        "large-top-down" => {
+            virtual_alloc(0, PAGE, LARGE | MEM_TOP_DOWN, PAGE_READWRITE);
+        }
+        "placeholder" => {
+            let placeholder = MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
+            virtual_alloc(0, PAGE, placeholder, PAGE_READWRITE);
+        }
+        "graphics-only" => {
+            virtual_alloc(0, PAGE, MEM_COMMIT, PAGE_GRAPHICS_READWRITE);
+        }
+        "unlisted-flags" => {
+            // SAFETY: an address of 0 lets Windows choose the place.
+            let _ = unsafe { x_mem_virtual_alloc(0, PAGE, MEM_COMMIT, 2, PAGE_READWRITE) };
+        }
+        "unlisted-page-flags" => {
+            let mut asked = 1;
+            let mut number = 0;
+            // SAFETY: `asked` is a count and `number` is room for that one page.
+            let _ =
+                unsafe { x_mem_allocate_physical_pages(0x480, &raw mut asked, &raw mut number) };
         }
         "unmapped-behind" => {
             let base = reserve(1);

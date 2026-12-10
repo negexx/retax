@@ -26,6 +26,7 @@ use windows::core::{GUID, HRESULT, Interface};
 
 use crate::kind::Kind;
 use crate::list;
+use crate::memory;
 use crate::object::{self, Table};
 use crate::pipeline::d3d12_serialize_versioned_root_signature;
 use crate::{AdapterInfo, DeviceChoice, NO_AMD_CARD, pick_amd};
@@ -61,6 +62,10 @@ pub fn functions() -> Vec<(&'static str, usize)> {
         (
             "D3D12SerializeVersionedRootSignature",
             d3d12_serialize_versioned_root_signature as *const () as usize,
+        ),
+        (
+            "D3D12ConfigureVirtualMemoryX",
+            memory::configure_virtual_memory as *const () as usize,
         ),
     ]
 }

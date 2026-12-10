@@ -49,6 +49,7 @@ dependencies = [
 name = "retax-gpu"
 version = "0.1.0"
 dependencies = [
+ "retax-xmem",
  "windows",
 ]
 

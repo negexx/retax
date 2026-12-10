@@ -19,7 +19,7 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::AtomicU32;
 
 use retax_gpu::{DeviceChoice, amd_adapter_present, create_device, functions, set_stop_hook};
-use windows::Win32::Foundation::LUID;
+use windows::Win32::Foundation::{LUID, S_OK};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC,
     D3D12_COMMAND_QUEUE_FLAG_NONE, D3D12_FENCE_FLAG_NONE, D3D12_FENCE_FLAGS,
@@ -267,6 +267,16 @@ fn first_amd_card_luid() -> Option<LUID> {
     None
 }
 
+/// Calls the `D3D12ConfigureVirtualMemoryX` stand-in with the address of `settings`, or with null for `None`.
+fn configure(settings: Option<&[u8; 32]>) -> HRESULT {
+    // SAFETY: that name's address is a function of this type.
+    let configure: unsafe extern "system" fn(*const c_void) -> HRESULT =
+        unsafe { std::mem::transmute(stand_in("D3D12ConfigureVirtualMemoryX")) };
+    let address = settings.map_or(null(), |settings| settings.as_ptr().cast());
+    // SAFETY: the address is null, which the stand-in checks for, or that of 32 bytes that live across the call.
+    unsafe { configure(address) }
+}
+
 fn print_and_exit_with_5(message: &str) -> ! {
     let _ = writeln!(io::stderr(), "hook: {message}");
     process::exit(5);
@@ -476,6 +486,19 @@ fn child() {
             let device = create(&ID3D12Device::IID);
             // SAFETY: `device` is the live object.
             unsafe { method(device, 17)(device) };
+        }
+        "configure ok" => {
+            let mut settings = [0_u8; 32];
+            settings[4..8].fill(0xAB);
+            assert_eq!(configure(Some(&settings)), S_OK);
+        }
+        "configure null" => {
+            let _ = configure(None);
+        }
+        "configure byte" => {
+            let mut settings = [0_u8; 32];
+            settings[8] = 1;
+            let _ = configure(Some(&settings));
         }
         other => panic!("unknown case {other}"),
     }
@@ -689,6 +712,29 @@ fn a_method_called_on_another_kind_of_object_stops() {
     assert_stops(
         "fence as a device",
         "error: device method 36 was passed an object that retax did not make as a device\n",
+    );
+}
+
+#[test]
+fn the_memory_setup_call_succeeds_whatever_its_second_field_holds() {
+    assert_passes("configure ok");
+}
+
+#[test]
+fn a_null_memory_setup_address_stops() {
+    assert_stops(
+        "configure null",
+        "error: D3D12ConfigureVirtualMemoryX was passed a null address
+",
+    );
+}
+
+#[test]
+fn a_memory_setup_byte_that_is_not_understood_stops() {
+    assert_stops(
+        "configure byte",
+        "error: D3D12ConfigureVirtualMemoryX: settings byte 8 is 0x1, which retax does not understand
+",
     );
 }
 
