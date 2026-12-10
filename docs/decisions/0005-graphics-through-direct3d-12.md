@@ -60,6 +60,7 @@ Reference counts:
 
 - Position 1 (`AddRef`) adds one and returns the new count. Position 2 (`Release`) gives one back. The release that takes the count to zero frees the block, which drops the PC object it owns.
 - A test has 8 threads each take and give back 10,000 references. The count is the same afterwards.
+- The count stops at 4,294,967,295. An object that reaches it is never freed, because retax can no longer tell how many references it has.
 
 Returned values (the console's rule, not the PC's):
 
@@ -108,9 +109,9 @@ Rejected:
 - A stop writes `stopped` as one line to the status file, prints `error: <message>`, and calls `process::exit(4)`. On Windows, `process::exit` calls `ExitProcess` directly.
 - The parent counts a complete `stopped` line as a stop, with any exit code and beside any other line. Then the report prints `error: program was stopped` and exits with 1. A cut-short `stopped` line does not count. Without a complete one, exit code 4 is not a stop; the program is reported as having ended itself. After a stop the exit code is not always 4: it can be 0 when the program's entry thread returns just before the stop exits, and a crash code in the case below.
 - `loaded` is written before any program or DLL code runs, so a stop from program code always comes after it.
-- If the `stopped` line cannot be written, the child prints the failure and the message, then calls `process::abort()`. On this toolchain (1.100.1), that fast-fails the process with 0xC0000409, which the parent reads as a crash. A probe built with the pinned toolchain exited with that code. No test in the repository covers this path.
+- If the `stopped` line cannot be written, the child prints the failure and the message, then calls `process::abort()`. On this toolchain (1.100.1), that fast-fails the process with 0xC0000409, which the parent reads as a crash. A probe built with the pinned toolchain exited with that code. A test in `run.rs` gives the child a read-only status file and checks that it ends as a crash.
 - A stop raised in a DLL's thread-detach routine ends the process with 0xC0000409. On build 26300, `ExitProcess` from such a routine ends the process with that code before any process-detach call (ADR 0004). The `stopped` line is written, so the parent reports a stop, and no end call runs.
-- The hook never panics. Its stderr writes ignore errors (`let _ = writeln!`), because `eprintln!` panics when stderr cannot be written.
+- The hook is written not to panic. Its stderr writes ignore errors (`let _ = writeln!`), because `eprintln!` panics when stderr cannot be written. If a hook panics anyway, `stop` prints the message and aborts, so the run reads as a crash and never as a program that ended itself.
 - Without a hook, as in the crate tests, a stop prints and exits with 4.
 - A stop ends the process. Other program threads may run until it has ended. The ledger rules that "the program does not continue" means this.
 - The DLLs' end calls are meant to run on this exit, as ADR 0004 describes. ADR 0004 tested `ExitProcess` only when it is called from a thread attach. A stop from program code is not tested.
@@ -168,9 +169,8 @@ Assumed. The test program shares these assumptions, so it cannot catch a wrong o
 - A stop leaves other program threads running until the process ends.
 - CI has not run on this branch. WARP and `d3dcompiler_47.dll` on CI's image are unchecked.
 - A title that ships its own `d3d12_xs.dll` beside it gets that DLL, not retax's, because DLLs beside the program are looked up first (ADR 0004).
-- The abort branch of the stop hook has no test.
-- An aliasing barrier is tested only with null resources, and in the stop tests. A swap of two real resources is untested.
-- The device tests that call `create_device` run in the test process. A broken interface check would end that binary instead of failing one test.
+- The swap in an aliasing barrier is tested on its own. A draw with one is not, because the PC rejects it on the resources retax can make.
+- A stop raised while a thread exits is tested with a Rust thread-local value, not with a loaded DLL.
 - The reference count's memory ordering cannot be tested. The comments argue it, and review reads it.
 - The end-to-end check (d) cannot tell WARP from the card.
 - The null-event wait is assumed to block. Null result answers were measured on WARP only.
@@ -192,7 +192,7 @@ From the ledger. Each is checked against the code as built.
 ### What we will revisit
 
 - The command list's interface ID, once the game's value is known, and whether retax should accept more than the PC's ID.
-- Tests for the abort branch, and for a stop from program code with the DLL end calls.
+- A test for a stop from program code with the DLL end calls.
 - A method with a larger result, `fn(out, this) -> out`, when one is needed.
-- A positive aliasing-barrier test with real resources.
+- A draw with an aliasing barrier, once retax can make placed resources.
 - Vulkan, if one of the conditions above applies.

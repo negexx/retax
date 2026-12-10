@@ -37,3 +37,11 @@ Minor (open): a stop hook that panics would abort; only retax sets the hook.
 Minor (open): AddRef wraps at u32::MAX.
 Minor (open): removing a freed object from the live set has no test, and the thread-detach stop has only classify unit tests.
 Minor (open): a real title's command list asks for a non-PC interface ID, which retax stops on; the test program asks with the PC ID.
+Open minors fixed at the owner's word ("fix smaller open items in the ledger then open PR"): the in-process device tests (2206811), the untested abort branch (2206811), the missing aliasing swap test (2206811), the PC device made for a null result pointer (babb034), the panicking stop hook (3045960, d185dbf), the AddRef wrap (3045960), the live-set removal test and the thread-exit stop test (2206811). Implementer Haiku.
+Review of a77ee83..3045960: no blockers; 2 majors (the live-set guard and the null output had no test that could fail) and the small findings fixed in 3040a83 and d185dbf.
+Ruling: a stop whose hook panics aborts instead of exiting 4. — Exit 4 without a stopped line reads as a program that ended itself. — If wrong: a crash report where a stop was meant.
+Minor (open): the child-process test helper passes a test that names another existing test.
+Minor (open): an unreadable status file is reported as "program was not started" (from before this branch).
+Minor (open): a stop raised while a thread exits is tested with a thread-local value, not a loaded DLL.
+Minor (open): a real title's command list asks for a non-PC interface ID, which retax stops on. Left out on purpose: it needs the console call read from the game, and is a feature of its own.
+Verify: on d185dbf, cargo test --workspace (591 passed, 0 failed), release tests of retax-gpu and of run and graphics, clippy, fmt, the four test titles -> pass; retax run prints "program returned 15634" with and without --software-device on the RX 6650 XT.
