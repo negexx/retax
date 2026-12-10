@@ -206,8 +206,12 @@ mod tests {
             refs: AtomicU32::new(u32::MAX),
             handle: OwnedHandle::from(File::create(&path).unwrap()),
         }));
+        // SAFETY: `object` is still allocated, and `AddRef` gives up no reference.
+        assert_eq!(unsafe { count_call(object.cast(), 1) }, u32::MAX);
         // SAFETY: `object` is live, and at the largest count `Release` does not free it.
         assert_eq!(unsafe { count_call(object.cast(), 2) }, u32::MAX);
+        // The object still holds the file open: 32 is `ERROR_SHARING_VIOLATION`.
+        assert_eq!(open_alone(&path).unwrap_err().raw_os_error(), Some(32));
         // SAFETY: `object` is still allocated, and no other thread has it.
         let count = unsafe { &*object }.refs.load(Ordering::Relaxed);
         assert_eq!(count, u32::MAX);

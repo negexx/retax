@@ -25,7 +25,7 @@ const E_POINTER: i32 = 0x8000_4003_u32.cast_signed();
 /// method still stops by name.
 const METHODS: usize = 64;
 
-/// The method table of the factory. Each entry is called with its own signature.
+/// The method table of an object. Each entry is called with its own signature.
 #[repr(transparent)]
 struct Table([*const (); METHODS]);
 
@@ -140,7 +140,8 @@ unsafe extern "system" fn stop_at<T: Interface, const N: usize>(_this: *const T)
 
 /// Adds a reference to `refs` and gives the new count. The count stops at `u32::MAX` instead of wrapping.
 fn counted_up(refs: &AtomicU32) -> u32 {
-    // Relaxed is enough here and in `counted_down`: the count guards no other memory, as nothing is freed.
+    // Relaxed is enough for an increment: the caller already holds a reference, so nothing can free the object
+    // meanwhile. `counted_down` is only for the factory, which is never freed.
     match refs.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
         count.checked_add(1)
     }) {
