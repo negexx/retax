@@ -19,6 +19,7 @@ fn exports() -> Exports {
                 names: vec!["Exported".to_string()],
             },
         ],
+        empty_names: Vec::new(),
     }
 }
 
@@ -213,4 +214,31 @@ fn export_directory_of_exactly_40_bytes_is_accepted() {
     image.set_dir(0, EXPORT_DIRECTORY, 40);
     let pe = parse(&image.bytes).expect("a 40-byte export directory parses");
     assert_eq!(pe.exports, Some(exports()));
+}
+
+#[test]
+fn a_name_that_selects_a_slot_at_rva_zero_is_kept_apart_from_the_functions() {
+    let mut image = TestImage::new();
+    write_exports(&mut image);
+    // The name `Exported` now selects index 1, the function at RVA 0.
+    image.put_u16(EXPORT_NAME_ORDINALS, 1);
+    let pe = parse(&image.bytes).expect("image parses");
+    let expected = Exports {
+        name: "e.dll".to_string(),
+        ordinal_base: 5,
+        functions: vec![
+            Export {
+                ordinal: 5,
+                rva: 0x2200,
+                names: Vec::new(),
+            },
+            Export {
+                ordinal: 7,
+                rva: 0x2300,
+                names: Vec::new(),
+            },
+        ],
+        empty_names: vec!["Exported".to_string()],
+    };
+    assert_eq!(pe.exports, Some(expected));
 }

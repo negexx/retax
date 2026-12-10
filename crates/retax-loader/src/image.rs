@@ -327,7 +327,7 @@ pub(crate) fn check_table_readable(pe: &PeFile, plan: &[Protection]) -> Result<(
 /// Whether every byte of `[start, end)` counts as readable. A byte does only if a range of `plan` covers it with a
 /// protection that allows a read. So a byte that no range covers does not, although `Reservation` commits it read-write and
 /// `protect` leaves it so. The bytes may cross from one readable range into another. A range with `start >= end` is true.
-fn is_readable(plan: &[Protection], start: u64, end: u64) -> bool {
+pub(crate) fn is_readable(plan: &[Protection], start: u64, end: u64) -> bool {
     let mut at = start;
     while at < end {
         let covering = plan.iter().find(|range| {

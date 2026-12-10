@@ -13,16 +13,26 @@ use std::process::ExitCode;
 
 const USAGE: &str = concat!(
     "usage: retax inspect <folder> --out <file>\n",
-    "       retax run <program>\n",
+    "       retax run [--stop-on-missing] <program>\n",
+    "--stop-on-missing starts a program with missing functions and stops it at the first one it calls. A missing imported variable is not told apart from a function, so reading one does not stop it.\n",
     "retax run runs the program with your full rights. It is not a sandbox.",
 );
+
+/// The option that starts a program with missing functions, and stops it at the first one that it calls.
+const STOP_ON_MISSING: &str = "--stop-on-missing";
+
+/// The options that `run` and `run-child` were given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+struct RunOptions {
+    stop_on_missing: bool,
+}
 
 /// A command line that was read successfully.
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Inspect(PathBuf, PathBuf),
-    Run(PathBuf),
-    RunChild(PathBuf, PathBuf),
+    Run(PathBuf, RunOptions),
+    RunChild(PathBuf, PathBuf, RunOptions),
 }
 
 fn main() -> ExitCode {
@@ -38,8 +48,10 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        Ok(Command::Run(program)) => run::run_parent(&program),
-        Ok(Command::RunChild(folder, program)) => run::run_child(&folder, &program),
+        Ok(Command::Run(program, options)) => run::run_parent(&program, options),
+        Ok(Command::RunChild(folder, program, options)) => {
+            run::run_child(&folder, &program, options)
+        }
         Err(message) => {
             eprintln!("error: {message}\n{USAGE}");
             ExitCode::from(2)
@@ -57,27 +69,47 @@ fn parse_command(args: &[OsString]) -> Result<Command, String> {
     }
 }
 
-/// Reads `run <program>`: exactly one argument, and it is not an option.
+/// Reads `run [--stop-on-missing] <program>`: exactly one argument that is not an option.
 fn parse_run(rest: &[OsString]) -> Result<Command, String> {
-    match rest {
+    let (words, options) = split_options(rest)?;
+    match words.as_slice() {
         [] => Err("missing program".to_string()),
-        [program] if program.to_string_lossy().starts_with("--") => {
-            Err("unknown option".to_string())
-        }
-        [program] => Ok(Command::Run(PathBuf::from(program))),
+        [program] => Ok(Command::Run(PathBuf::from(program), options)),
         _ => Err("too many arguments".to_string()),
     }
 }
 
-/// Reads `run-child <folder> <program>`. Only `run` starts it.
+/// Reads `run-child [--stop-on-missing] <folder> <program>`. Only `run` starts it.
 fn parse_run_child(rest: &[OsString]) -> Result<Command, String> {
-    match rest {
+    let (words, options) = split_options(rest)?;
+    match words.as_slice() {
         [folder, program] => Ok(Command::RunChild(
             PathBuf::from(folder),
             PathBuf::from(program),
+            options,
         )),
         _ => Err("run-child needs a folder and a program".to_string()),
     }
+}
+
+/// Splits the words after `run` or `run-child` into the words that are not options, and the options. The option
+/// `--stop-on-missing` may come once, in any position. Any other word that starts with `--` is an unknown option.
+fn split_options(words: &[OsString]) -> Result<(Vec<&OsString>, RunOptions), String> {
+    let mut others = Vec::new();
+    let mut options = RunOptions::default();
+    for word in words {
+        if word == STOP_ON_MISSING {
+            if options.stop_on_missing {
+                return Err("--stop-on-missing given twice".to_string());
+            }
+            options.stop_on_missing = true;
+        } else if word.to_string_lossy().starts_with("--") {
+            return Err("unknown option".to_string());
+        } else {
+            others.push(word);
+        }
+    }
+    Ok((others, options))
 }
 
 /// Reads `inspect <folder> --out <file>`, with `--out` in either position.
@@ -121,11 +153,58 @@ mod tests {
         words.iter().map(OsString::from).collect()
     }
 
+    /// The options with `--stop-on-missing` given.
+    fn stopping() -> RunOptions {
+        RunOptions {
+            stop_on_missing: true,
+        }
+    }
+
     #[test]
     fn run_takes_one_program() {
         assert_eq!(
             parse_command(&args(&["run", "title/game.exe"])),
-            Ok(Command::Run(PathBuf::from("title/game.exe")))
+            Ok(Command::Run(
+                PathBuf::from("title/game.exe"),
+                RunOptions::default()
+            ))
+        );
+    }
+
+    #[test]
+    fn run_takes_the_option_before_the_program() {
+        assert_eq!(
+            parse_command(&args(&["run", "--stop-on-missing", "game.exe"])),
+            Ok(Command::Run(PathBuf::from("game.exe"), stopping()))
+        );
+    }
+
+    #[test]
+    fn run_takes_the_option_after_the_program() {
+        assert_eq!(
+            parse_command(&args(&["run", "game.exe", "--stop-on-missing"])),
+            Ok(Command::Run(PathBuf::from("game.exe"), stopping()))
+        );
+    }
+
+    #[test]
+    fn run_refuses_the_option_given_twice() {
+        assert_eq!(
+            parse_command(&args(&[
+                "run",
+                "--stop-on-missing",
+                "game.exe",
+                "--stop-on-missing",
+            ])),
+            Err("--stop-on-missing given twice".to_string())
+        );
+    }
+
+    #[test]
+    fn run_with_only_the_option_is_missing_a_program() {
+        assert_eq!(
+            parse_command(&args(&["run", "--stop-on-missing"])),
+            Err("missing program".to_string())
         );
     }
 
@@ -159,7 +238,25 @@ mod tests {
             parse_command(&args(&["run-child", "folder", "game.exe"])),
             Ok(Command::RunChild(
                 PathBuf::from("folder"),
-                PathBuf::from("game.exe")
+                PathBuf::from("game.exe"),
+                RunOptions::default()
+            ))
+        );
+    }
+
+    #[test]
+    fn run_child_takes_the_option_after_its_program() {
+        assert_eq!(
+            parse_command(&args(&[
+                "run-child",
+                "folder",
+                "game.exe",
+                "--stop-on-missing",
+            ])),
+            Ok(Command::RunChild(
+                PathBuf::from("folder"),
+                PathBuf::from("game.exe"),
+                stopping()
             ))
         );
     }

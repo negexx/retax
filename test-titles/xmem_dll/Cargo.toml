@@ -1,0 +1,37 @@
+[package]
+name = "xmem_dll"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# The DLL is named retax_test_xmem.dll.
+[lib]
+name = "retax_test_xmem"
+crate-type = ["cdylib"]
+
+[lints]
+workspace = true
+
+# Own workspace: this DLL is not a member of the retax workspace.
+[workspace]
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+indexing_slicing = "warn"
+panic = "warn"
+arithmetic_side_effects = "warn"
+allow_attributes_without_reason = "warn"
+# The other test-title crates allow this lint for PE field names such as name_rva. This crate names no PE fields, so the
+# allow only keeps the lint settings the same.
+similar_names = "allow"
+
+[profile.dev]
+# Optimised even in dev: unoptimised code calls memcpy, memset and memcmp, which this no-CRT link does not provide.
+opt-level = 3
+panic = "abort"
+
+[profile.release]
+opt-level = 3
+panic = "abort"

@@ -21,8 +21,8 @@ use common::library::{EntrySpec, ExportSpec, ImportSpec, LibrarySpec, library, o
 use common::pe;
 use common::program::put;
 use retax_loader::{
-    LoadError, Slot, StandIn, Symbol, resolve_imports, resolve_libraries, system_resolver,
-    write_slots,
+    LoadError, Slot, StandIn, Symbol, missing_stand_ins, resolve_imports, resolve_libraries,
+    system_resolver, write_slots,
 };
 use retax_pe::{ImportEntry, ImportLibrary, PeFile};
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
@@ -970,6 +970,58 @@ fn a_stand_in_answers_a_dll_import_of_a_library_that_is_not_beside_the_program()
 }
 
 #[test]
+fn a_stand_in_for_virtual_free_answers_the_program_and_the_system_is_never_asked() {
+    // VirtualFree is exported by kernel32.dll, and the API set that a program may import it from has it too. A stand-in
+    // answers under each of the two names, so neither is asked of the system.
+    for library in ["kernel32.dll", "api-ms-win-core-memory-l1-1-0.dll"] {
+        let pe = with_imports(library, 0x2000, vec![by_name("VirtualFree")]);
+        let stand_ins = [StandIn {
+            library,
+            symbol: Symbol::Name("VirtualFree"),
+            address: 0x1111,
+        }];
+        let slots = resolve_imports(&pe, &stand_ins, |asked, _| {
+            panic!("the system was asked about {asked}")
+        });
+        assert_eq!(
+            slots,
+            Ok(vec![Slot {
+                rva: 0x2000,
+                address: 0x1111
+            }]),
+            "{library}"
+        );
+    }
+}
+
+#[test]
+fn a_dll_beside_the_program_gets_a_stand_in_for_virtual_free_under_both_library_names() {
+    let k = dll(
+        vec![returns(Some("F"), 1)],
+        &[
+            ("kernel32.dll", &[Ok("VirtualFree")]),
+            ("api-ms-win-core-memory-l1-1-0.dll", &[Ok("VirtualFree")]),
+        ],
+    );
+    let p = program(&[("k.dll", &[Ok("F")])]);
+    let stand_ins = [
+        StandIn {
+            library: "kernel32.dll",
+            symbol: Symbol::Name("VirtualFree"),
+            address: 0x1000,
+        },
+        StandIn {
+            library: "api-ms-win-core-memory-l1-1-0.dll",
+            symbol: Symbol::Name("VirtualFree"),
+            address: 0x2000,
+        },
+    ];
+    let (result, asked) = resolve(&p, &stand_ins, &[("k.dll", k)], &[]);
+    assert_eq!(result, Ok(()));
+    assert_eq!(asked, Vec::<String>::new(), "the system is not asked");
+}
+
+#[test]
 fn an_export_name_is_matched_exactly_including_its_case() {
     let k = dll(vec![returns(Some("Answer"), 1)], &[]);
     let p = program(&[("k.dll", &[Ok("answer"), Ok("Answer")])]);
@@ -1061,4 +1113,138 @@ fn the_program_is_checked_before_any_library_is_asked_for() {
         Err(LoadError::Refused("the program is a DLL".to_string()))
     );
     assert!(!asked, "the finder was not called");
+}
+
+/// The result of `missing_stand_ins` over the files of `resolve`, and the imports that the system resolver was asked about,
+/// as `library symbol` text. The system answers the imports that `answers` names, as it does in `resolve`.
+fn stubs(
+    program: &[u8],
+    stand_ins: &[StandIn],
+    files: &[(&str, Vec<u8>)],
+    answers: &[(&str, &str)],
+) -> (Result<Vec<String>, LoadError>, Vec<String>) {
+    let mut asked = Vec::new();
+    let result = missing_stand_ins(
+        program,
+        stand_ins,
+        &mut |name| {
+            Ok(files
+                .iter()
+                .find(|(file, _)| file.eq_ignore_ascii_case(name))
+                .map(|(_, bytes)| bytes.clone()))
+        },
+        |library, entry| {
+            let symbol = match entry {
+                ImportEntry::Name { name, .. } => name.clone(),
+                ImportEntry::Ordinal(ordinal) => format!("ordinal {ordinal}"),
+            };
+            asked.push(format!("{library} {symbol}"));
+            answers
+                .iter()
+                .any(|(l, s)| l.eq_ignore_ascii_case(library) && *s == symbol)
+                .then_some(0x7000)
+        },
+    );
+    (result, asked)
+}
+
+#[test]
+fn a_program_missing_a_name_and_an_ordinal_gets_one_message_each_in_file_order() {
+    let p = program(&[("x.dll", &[Ok("Name"), Err(3)])]);
+    let (result, asked) = stubs(&p, &[], &[], &[]);
+    assert_eq!(
+        result,
+        Ok(vec![
+            "the program called a missing function: x.dll Name".to_string(),
+            "the program called a missing function: x.dll ordinal 3".to_string(),
+        ])
+    );
+    assert_eq!(asked, ["x.dll Name", "x.dll ordinal 3"]);
+}
+
+#[test]
+fn a_dll_beside_the_program_that_lacks_an_import_is_still_refused_and_gets_no_stand_in() {
+    let k = dll(vec![returns(Some("Here"), 1)], &[]);
+    let p = program(&[("k.dll", &[Ok("Gone")]), ("x.dll", &[Ok("Other")])]);
+    let (result, asked) = stubs(&p, &[], &[("k.dll", k)], &[]);
+    assert_eq!(
+        result,
+        Err(LoadError::MissingImports(vec!["k.dll Gone".to_string()]))
+    );
+    assert_eq!(
+        asked,
+        ["x.dll Other"],
+        "the system is not asked about k.dll"
+    );
+}
+
+#[test]
+fn a_dll_that_imports_a_missing_function_names_itself_in_its_message() {
+    let a = dll(vec![returns(Some("A"), 1)], &[("x.dll", &[Err(3)])]);
+    let p = program(&[("a.dll", &[Ok("A")])]);
+    let (result, _) = stubs(&p, &[], &[("a.dll", a)], &[]);
+    assert_eq!(
+        result,
+        Ok(vec![
+            "a.dll called a missing function: x.dll ordinal 3".to_string()
+        ])
+    );
+}
+
+#[test]
+fn a_function_that_a_dll_and_the_program_both_import_gets_a_stand_in_for_each_importer() {
+    let a = dll(
+        vec![returns(Some("A"), 1)],
+        &[("x.dll", &[Ok("Same"), Err(3)])],
+    );
+    let p = program(&[("a.dll", &[Ok("A")]), ("x.dll", &[Ok("Same"), Err(3)])]);
+    let (result, _) = stubs(&p, &[], &[("a.dll", a)], &[]);
+    assert_eq!(
+        result,
+        Ok(vec![
+            "a.dll called a missing function: x.dll Same".to_string(),
+            "a.dll called a missing function: x.dll ordinal 3".to_string(),
+            "the program called a missing function: x.dll Same".to_string(),
+            "the program called a missing function: x.dll ordinal 3".to_string(),
+        ])
+    );
+}
+
+#[test]
+fn an_import_that_a_stand_in_or_the_system_answers_gets_no_message() {
+    let p = program(&[
+        ("standin.dll", &[Ok("Answer")]),
+        ("sys.dll", &[Ok("Q")]),
+        ("x.dll", &[Ok("Missing")]),
+    ]);
+    let (result, asked) = stubs(
+        &p,
+        &stand_ins("standin.dll", "Answer", 9),
+        &[],
+        &[("sys.dll", "Q")],
+    );
+    assert_eq!(
+        result,
+        Ok(vec![
+            "the program called a missing function: x.dll Missing".to_string()
+        ])
+    );
+    assert_eq!(
+        asked,
+        ["sys.dll Q", "x.dll Missing"],
+        "the stand-in answers its import without the system"
+    );
+}
+
+#[test]
+fn a_library_name_that_is_not_plain_gets_a_message_and_the_system_is_never_asked() {
+    let p = program(&[("..\\x.dll", &[Ok("F")])]);
+    let (result, asked) = stubs(&p, &[], &[], &[]);
+    assert_eq!(
+        result,
+        Ok(vec![
+            "the program called a missing function: ..\\\\x.dll F".to_string()
+        ])
+    );
+    assert_eq!(asked, Vec::<String>::new(), "the system is not asked");
 }

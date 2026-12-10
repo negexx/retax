@@ -13,6 +13,7 @@ use std::ops::Range;
 use std::ptr::{
     null_mut, with_exposed_provenance, with_exposed_provenance_mut, without_provenance,
 };
+use std::sync::Arc;
 
 use retax_pe::{ImportEntry, ImportLibrary, PeFile, parse};
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
@@ -25,6 +26,7 @@ use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
 use crate::checks::{check_supported, is_forwarder};
 use crate::error::{LoadError, combine};
+use crate::missing::MissingName;
 use crate::modules::{FindLibrary, Library, ModuleSet, find_modules};
 
 /// The bytes of one import address table entry, which holds a 64-bit address.
@@ -83,14 +85,14 @@ pub fn resolve_imports(
         problems: Vec::new(),
         discovery: Vec::new(),
     };
-    resolve_module(pe, &none, &[], stand_ins, &mut system)?
+    resolve_module(pe, &none, &[], stand_ins, &mut system, None, "")?
         .into_iter()
         .map(|slot| match slot.target {
             Target::Address(address) => Some(Slot {
                 rva: slot.rva,
                 address,
             }),
-            Target::Export { .. } => None,
+            Target::Export { .. } | Target::Missing(_) => None,
         })
         .collect::<Option<Vec<Slot>>>()
         .ok_or_else(missing_module)
@@ -104,6 +106,8 @@ pub(crate) enum Target {
     Address(u64),
     /// The export at `rva` of the module at index `module` of `ModuleSet::modules`, whose address is its base plus `rva`.
     Export { module: usize, rva: u32 },
+    /// The stand-in of the import at this index of the list of missing functions that `resolve_module` was given.
+    Missing(u32),
 }
 
 /// An import address to write, once the modules have bases: the RVA of its slot in the importing module's image, and
@@ -195,16 +199,24 @@ enum Answer {
 /// it for a forwarder. The lines carry no module name: the caller adds it. Returns `Refused` if an import names a module
 /// that `exports` does not have.
 ///
-/// `exports` holds the `ExportMap` of each module of `set`, in the same order.
+/// `exports` holds the `ExportMap` of each module of `set`, in the same order. `importer` is the escaped name of the
+/// module with the parse `pe`, or empty for the program. With `missing` as `None`, an import that a stand-in and `system`
+/// both leave unanswered is missing, as above. With `Some(list)`, it is not: it gets `Target::Missing`, with the index
+/// that its `MissingName` has in `list`, which is pushed with its library, its symbol and `importer`. A beside
+/// library's missing import is missing either way.
 pub(crate) fn resolve_module(
     pe: &PeFile,
     set: &ModuleSet<'_>,
     exports: &[ExportMap<'_>],
     stand_ins: &[StandIn],
     system: &mut impl FnMut(&str, &ImportEntry) -> Option<u64>,
+    mut missing: Option<&mut Vec<MissingName>>,
+    importer: &str,
 ) -> Result<Vec<PendingSlot>, LoadError> {
+    // The stand-ins of this module all name it, so they share one copy of its name.
+    let importer: Arc<str> = Arc::from(importer);
     let mut slots = Vec::new();
-    let mut missing = Vec::new();
+    let mut unanswered = Vec::new();
     for library in &pe.imports {
         let plain = is_plain_library_name(&library.name);
         // A name that is not plain is not in `set.libraries`, and is answered by a stand-in only.
@@ -215,6 +227,8 @@ pub(crate) fn resolve_module(
         } else {
             None
         };
+        // The library's name is escaped once, and the stand-ins of its imports share the copy.
+        let library_name: Arc<str> = Arc::from(escape_control(&library.name));
         for (index, entry) in library.entries.iter().enumerate() {
             let rva = slot_rva(pe, library, index).ok_or(LoadError::OutOfBounds("import slot"))?;
             let answer = match known {
@@ -236,34 +250,49 @@ pub(crate) fn resolve_module(
                         None if plain => system(&library.name, entry),
                         None => None,
                     };
-                    address.map_or(Answer::Missing(""), |address| {
-                        Answer::Found(Target::Address(address))
-                    })
+                    match (address, missing.as_deref_mut()) {
+                        (Some(address), _) => Answer::Found(Target::Address(address)),
+                        (None, Some(stubs)) => {
+                            let number = u32::try_from(stubs.len()).map_err(|_| {
+                                LoadError::Refused(
+                                    "internal: too many missing imports to number".to_string(),
+                                )
+                            })?;
+                            stubs.push(MissingName {
+                                importer: Arc::clone(&importer),
+                                library: Arc::clone(&library_name),
+                                symbol: symbol_text(entry),
+                            });
+                            Answer::Found(Target::Missing(number))
+                        }
+                        (None, None) => Answer::Missing(""),
+                    }
                 }
             };
             match answer {
                 Answer::Found(target) => slots.push(PendingSlot { rva, target }),
                 Answer::Missing(suffix) => {
-                    missing.push(format!("{}{suffix}", missing_line(&library.name, entry)));
+                    unanswered.push(format!("{}{suffix}", missing_line(&library.name, entry)));
                 }
                 Answer::Skipped => {}
             }
         }
     }
-    if missing.is_empty() {
+    if unanswered.is_empty() {
         Ok(slots)
     } else {
-        Err(LoadError::MissingImports(missing))
+        Err(LoadError::MissingImports(unanswered))
     }
 }
 
 /// Resolves the imports of every module of `set`, in start order. Gives each module's slots, in the same order, and one
 /// problem for each module that has any: the module's own error, with the name of a DLL put in front of each line, and
 /// with no name for the program. A module with a problem has no slots. The problems found while finding the modules are
-/// in `set.problems`, not here.
+/// in `set.problems`, not here. `missing` is passed to the `resolve_module` of each module, in start order.
 pub(crate) fn resolve_set(
     set: &ModuleSet<'_>,
     stand_ins: &[StandIn],
+    mut missing: Option<&mut Vec<MissingName>>,
     system: &mut impl FnMut(&str, &ImportEntry) -> Option<u64>,
 ) -> (Vec<Vec<PendingSlot>>, Vec<LoadError>) {
     let mut all = Vec::with_capacity(set.modules.len());
@@ -275,7 +304,15 @@ pub(crate) fn resolve_set(
         .map(|module| ExportMap::new(&module.pe))
         .collect();
     for module in &set.modules {
-        match resolve_module(&module.pe, set, &exports, stand_ins, system) {
+        match resolve_module(
+            &module.pe,
+            set,
+            &exports,
+            stand_ins,
+            system,
+            missing.as_deref_mut(),
+            &module.name,
+        ) {
             Ok(slots) => all.push(slots),
             Err(error) => {
                 all.push(Vec::new());
@@ -314,9 +351,37 @@ pub fn resolve_libraries(
     check_supported(&pe)?;
     let mut set = find_modules(program, pe, find);
     let mut problems = std::mem::take(&mut set.problems);
-    let (_slots, missing) = resolve_set(&set, stand_ins, &mut system);
+    let (_slots, missing) = resolve_set(&set, stand_ins, None, &mut system);
     problems.extend(missing);
     combine(problems)
+}
+
+/// Finds the DLLs that `program` imports, as `resolve_libraries` does, and gives the message of the stand-in for each import
+/// that nothing answers: an import of the program or of a DLL that is not beside it, which no stand-in and no `system`
+/// library answers. The messages are in stub order: the modules in start order, and each module's imports in file order.
+/// Nothing is mapped or run.
+///
+/// # Errors
+///
+/// Returns `Parse` if `program` is not a PE file that the parser accepts, and the refusal of `check_supported` for it, both
+/// before `find` is called. Then returns the other problems, as `resolve_libraries` gives them, except the imports that get
+/// a stand-in: the problems of finding the DLLs, and the imports of a DLL beside the program that nothing answers, which
+/// stay refused.
+pub fn missing_stand_ins(
+    program: &[u8],
+    stand_ins: &[StandIn],
+    find: &mut FindLibrary<'_>,
+    mut system: impl FnMut(&str, &ImportEntry) -> Option<u64>,
+) -> Result<Vec<String>, LoadError> {
+    let pe = parse(program).map_err(LoadError::Parse)?;
+    check_supported(&pe)?;
+    let mut set = find_modules(program, pe, find);
+    let mut problems = std::mem::take(&mut set.problems);
+    let mut stubs = Vec::new();
+    let (_slots, missing) = resolve_set(&set, stand_ins, Some(&mut stubs), &mut system);
+    problems.extend(missing);
+    combine(problems)?;
+    Ok(stubs.iter().map(MissingName::message).collect())
 }
 
 /// Writes each slot's address as a little-endian u64 at its RVA in `image`. Slots that share a byte are refused
@@ -435,15 +500,19 @@ fn stand_in_address(stand_ins: &[StandIn], library: &str, entry: &ImportEntry) -
         .map(|stand_in| stand_in.address as u64)
 }
 
+/// The symbol of an import, as a missing line names it: its name, escaped, or `ordinal {n}`.
+fn symbol_text(entry: &ImportEntry) -> String {
+    match entry {
+        ImportEntry::Name { name, .. } => escape_control(name),
+        ImportEntry::Ordinal(ordinal) => format!("ordinal {ordinal}"),
+    }
+}
+
 /// The line that names an import that nothing resolved: `"{library} {name}"`, or `"{library} ordinal {n}"`. The
 /// names come from the file, so `escape_control` writes each character that could split or hide the line as an
 /// escape, and no name can start a new line.
 fn missing_line(library: &str, entry: &ImportEntry) -> String {
-    let library = escape_control(library);
-    match entry {
-        ImportEntry::Name { name, .. } => format!("{library} {}", escape_control(name)),
-        ImportEntry::Ordinal(ordinal) => format!("{library} ordinal {ordinal}"),
-    }
+    format!("{} {}", escape_control(library), symbol_text(entry))
 }
 
 /// `text` with each character that `char::escape_debug` changes written as its escape, such as `\n`, `\0`, `\\`

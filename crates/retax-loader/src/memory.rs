@@ -17,9 +17,9 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use crate::error::LoadError;
 use crate::image::Protection;
 
-/// A block of committed memory that holds one program image. `new` returns it read-write and zeroed. `protect` consumes
-/// it, so no slice of it can be used after the page protections have changed. Dropping it releases the memory, unless
-/// `protect` has kept the memory for the program.
+/// A block of committed memory that holds one program image, or the stand-ins of a load. `new` returns it read-write and
+/// zeroed. `protect` consumes it, so no slice of it can be used after the page protections have changed. Dropping it
+/// releases the memory, unless `protect` has kept the memory for the program.
 pub struct Reservation {
     base: *mut c_void,
     len: usize,
@@ -32,9 +32,10 @@ impl Reservation {
     ///
     /// Returns `Windows` with `VirtualAlloc` and its error code if Windows refuses the request.
     pub fn new(len: usize) -> Result<Self, LoadError> {
-        // SAFETY: a null address lets Windows choose the place. `len` is the image's `SizeOfImage`, which
-        // `check_supported` has checked to be nonzero and at most `MAX_IMAGE_SIZE`. MEM_RESERVE and MEM_COMMIT with
-        // PAGE_READWRITE return memory that is committed, read-write and zeroed, which is what the loader writes into.
+        // SAFETY: a null address lets Windows choose the place. `len` is an image's `SizeOfImage`, which
+        // `check_supported` has checked to be nonzero and at most `MAX_IMAGE_SIZE`, or the length of a `StubBlock`, which
+        // is at least 16 and fits in 32 bits. MEM_RESERVE and MEM_COMMIT with PAGE_READWRITE return memory that is
+        // committed, read-write and zeroed, which is what the loader writes into.
         let base = unsafe { VirtualAlloc(null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
         if base.is_null() {
             return Err(LoadError::Windows {
