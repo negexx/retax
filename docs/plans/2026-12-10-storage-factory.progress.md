@@ -16,3 +16,6 @@ Step 2: complete (commits 0b6fbcf..f4ce604, check: cargo test -p retax --lib sta
 Step 3: complete (commits f4ce604..24869b9, check: cargo test -p retax --test dstorage -> pass, 2 tests). Review pass; minors not fixed: the pass test inherits RETAX_TEST_XMEM_CASE from the shell, as tests/xmem.rs does; tests of steps 1-3 share commits with their code.
 Verify gate on 5768bcb: fmt, clippy (workspace and test programs), cargo test --workspace (905 passed, 1 ignored), release end-to-end (71 passed), check-roadmap -> all pass.
 Step 4: complete (commits 24869b9..5768bcb).
+By-hand acceptance check on 5768bcb, with --stop-on-missing: met.
+Branch review (gpt-6.2-sol): no blockers. Major, not changed: the test calls a stop method through a pointer type that returns u32 while the method never returns. Every console caller calls these methods with the console's own signature, the x64 convention lets a callee ignore it, and a diverging type in the test would remove its check that the call stopped.
+Branch review minors: the by-hand check is now recorded above; the pass test inheriting RETAX_TEST_XMEM_CASE stays as listed under step 3.
