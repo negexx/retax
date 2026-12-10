@@ -73,3 +73,4 @@ History: rebuilt before the first push, with the owner's approval; the tree was 
 Minor items fixed before the pull request, at the owner's request: the settings stay unchanged, tested (777e9c0); the safety comment of the settings read gives the caller's promise (fa02ee3); a case pins the three-dot range (712d084); the xmem shim tests write one page at a time (53653ce, d8185ba). These replace the matching items in the lines above.
 Minor items review: no blockers; one major, the split test did not call fill: fixed in d8185ba. The orchestrator read that diff; check: cargo test --workspace -> 837 passed, 1 ignored; clippy and fmt pass.
 Seen again: a_program_without_hooks_passes_all_its_checks returned 13 once in one full run, as on main.
+Step 9: at the owner's request, ADR 0007 gained the cost of finding the program's writes and a note to revisit the choice.

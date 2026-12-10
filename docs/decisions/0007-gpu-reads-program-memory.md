@@ -15,7 +15,9 @@ retax will copy a program's memory into memory of the card's own. It will not us
 
 The measurement decides this by the rule of the plan: in place needs one heap to cover pages mapped in a row, and none did. The cause is how retax maps those pages, not Direct3D 12 alone. `retax-xmem` maps each 64 KB page as a view of its own. `OpenExistingHeapFromAddress1` accepted 4 pages made by one `VirtualAlloc`, and one page of a row, and refused 4 mapped pages in a row. `OpenExistingHeapFromAddress` covered one page of the row.
 
-The speeds point the same way. The card read 256 MB of a program's memory at about 14 GB/s, and the same bytes in video memory at about 116 GB/s. Copying them into video memory ran at about 7.6 GB/s. From these three numbers, copying comes out ahead when the card reads the same bytes more than about twice between two writes. That figure is worked out, not measured.
+The speeds point the same way. The card read 256 MB of a program's memory at about 14 GB/s, and the same bytes in video memory at about 116 GB/s. Copying them into video memory ran at about 7.6 GB/s. With the cost of finding the program's writes added (below), copying comes out ahead when the card reads the same bytes more than about 5 times between two writes. Data that is written once and read every frame is far on that side. Data that the program rewrites every frame and the card reads only a few times is not: for it, in place is cheaper. The figure of 5 is worked out from separate measurements, and it adds processor time to card time, so it is rough.
+
+Revisit this once a real frame can be measured: in place may be the better way for data that is rewritten often and read little.
 
 This changes nothing that retax does today. No console call that reads a program's memory is answered yet.
 
@@ -51,6 +53,22 @@ Baselines, 256 MB: the card read video memory at 116.44 GB/s, and a copy into vi
 
 10,000 pages, one heap each: all 10,000 opened in 3888 ms and were released in 1840 ms. Memory was 6501/20732 before, 5755/20865 with them open, and 5849/20699 after.
 
+### Finding the program's writes
+
+Measured on 2026-12-10 with a throwaway program that is not in the repository: 256 MB in 4096 pieces of 64 KB, one thread, release build, an AMD Ryzen 5 5600, each figure the median of 31 rounds, in two runs. The mapped pages are views of a section, one for each 64 KB, as `retax-xmem` maps them. 410 pieces (26 MB) were changed.
+
+| Way | Time | On mapped pages |
+|---|---|---|
+| Windows write watch (`MEM_WRITE_WATCH`, `GetWriteWatch`) | 3.9 ms | refused, error 87; measured on a plain allocation |
+| Protect the pages, catch the first write to each | 5.3 ms | works |
+| Compare all 256 MB with a kept copy | 15 to 16 ms, also when nothing changed | works |
+
+Copying the 26 MB in ordinary memory took another 2 to 3 ms.
+
+- Protecting costs about 0.2 ms for each changed MB. Pages that did not change cost next to nothing. Protecting all 4096 pages the first time took 10 ms.
+- A `ReadFile` straight into a protected page failed with error 998. A program that loads a file into such memory would get that error unless retax handles it.
+- These are best-case figures: one thread, an idle machine, and nothing of retax's own around them.
+
 ### A page unmapped under an open heap
 
 A page was opened, a buffer was placed in the heap, and the card copied the page out with the bytes unchanged. Then the program tried to unmap it with the heap and the buffer still open. Windows refused: `UnmapViewOfFile2` failed with error 87, and the page stayed mapped. Mapping it again failed with the same error, because it unmaps first. The same steps with the heap released before the unmap succeed (the "mapped again" row).
@@ -73,5 +91,5 @@ The spec asks that for each case that opens, the card copies the bytes out and w
 
 - The later slice that lets draws use a program's memory has to copy it, and has to know when the program has written to it.
 - If copying turns out too slow, the two things to measure again are `retax-xmem` mapping runs of pages as one view, and heaps over those views.
-- Not measured: what it costs to find the program's writes for the copying way; textures and resources at addresses the program chose; 2 MB pages; other cards and drivers; the CPU writing while the card reads. Vulkan was not measured and stays the fallback of ADR 0005.
+- Not measured: how much of its memory a real frame changes; the card writing memory that the program reads back; textures and resources at addresses the program chose; 2 MB pages; other cards and drivers; the CPU writing while the card reads. Vulkan was not measured and stays the fallback of ADR 0005.
 - After a removed device, the test releases its objects on the assumption that the card has stopped using them. No run removed the device.
