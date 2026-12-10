@@ -19,3 +19,6 @@ Ruling: one extra step after step 9 and before the pull request adds docs/roadma
 Step 2: implementer effort was high.
 Ruling: a large-page commit inside a mappable reservation stops the program whatever its alignment; only outside one is an off-boundary address refused — the shim's contract is that such a commit stops, and plan ruling 2 did not say which check comes first — cost if wrong: an error code in place of a stop message.
 Step 2: minor, to step 9: ADR 0007 records that an off-boundary address with the large page bit is refused with ERROR_INVALID_PARAMETER.
+Step 2: complete (commits 28d847b..bf272d1, check: cargo test -p retax-xmem, workspace test, clippy, fmt -> pass; re-review: no blockers or majors). b782c70 between them is a ledger commit.
+Step 2: the VirtualAlloc2 size is rounded up to 4 KB, as Microsoft's page asks; on this PC an unrounded size is accepted too, so the rounding changes nothing observed here.
+Step 2: minor, to step 9: ADR 0007 records that a commit inside a mappable reservation stops before the alignment is looked at (this differs from the wording of plan ruling 2).
