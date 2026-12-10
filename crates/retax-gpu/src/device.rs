@@ -125,9 +125,13 @@ fn amd_adapter(factory: &IDXGIFactory4) -> windows::core::Result<Option<IDXGIAda
     Ok(pick_amd(&infos).and_then(|index| adapters.into_iter().nth(index)))
 }
 
-/// How many times `pc_device` asked the PC for a device with an output pointer; only tests count it.
+/// How many `D3D12CreateDevice` calls `pc_device` has made. Only test builds count them.
 #[cfg(test)]
-static PC_DEVICES_ASKED_FOR: AtomicUsize = AtomicUsize::new(0);
+static PC_CREATE_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+/// How many of those calls had a null output pointer, so that the PC had nothing to write a device to.
+#[cfg(test)]
+static PC_CREATE_NULL_OUTPUTS: AtomicUsize = AtomicUsize::new(0);
 
 /// Makes the PC device on the adapter `choice` asks for, and writes it to `out` when `out` is given.
 /// `Ok(false)` when there is no such adapter, so no device is made.
@@ -145,13 +149,16 @@ fn pc_device(
         return Ok(false);
     };
     let out = match out {
-        Some(device) => {
-            #[cfg(test)]
-            PC_DEVICES_ASKED_FOR.fetch_add(1, Ordering::SeqCst);
-            &raw mut *device
-        }
+        Some(device) => &raw mut *device,
         None => null_mut(),
     };
+    #[cfg(test)]
+    {
+        PC_CREATE_CALLS.fetch_add(1, Ordering::SeqCst);
+        if out.is_null() {
+            PC_CREATE_NULL_OUTPUTS.fetch_add(1, Ordering::SeqCst);
+        }
+    }
     // SAFETY: `adapter` is a live adapter, and `out` is null or points to a live `Option` the binding writes to.
     unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, out) }?;
     Ok(true)
@@ -536,8 +543,8 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use super::{
-        PC_DEVICES_ASKED_FOR, amd_adapter_present, create_device, factory, functions,
-        set_device_choice,
+        PC_CREATE_CALLS, PC_CREATE_NULL_OUTPUTS, amd_adapter_present, create_device, factory,
+        functions, set_device_choice,
     };
     use crate::DeviceChoice;
     use crate::child::in_child;
@@ -627,7 +634,9 @@ mod tests {
         let result =
             unsafe { create_device(DeviceChoice::Software, &ID3D12Device::IID, null_mut()) };
         assert_eq!(result.0, 1);
-        assert_eq!(PC_DEVICES_ASKED_FOR.load(Ordering::SeqCst), 0);
+        // The one PC call must receive a null output, so that the PC has nothing to write a device to.
+        assert_eq!(PC_CREATE_CALLS.load(Ordering::SeqCst), 1);
+        assert_eq!(PC_CREATE_NULL_OUTPUTS.load(Ordering::SeqCst), 1);
     }
 
     /// Whether the PC device behind `device` is Windows' software device.

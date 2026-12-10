@@ -302,8 +302,21 @@ fn child() {
             // are objects.
             let call: unsafe extern "system" fn(*mut c_void, *mut c_void) =
                 unsafe { method_as(device, 17) };
-            // SAFETY: `foreign` is a live array of one word. The second argument is given as null, because a stop
-            // reads it when the first is not an object retax made.
+            // SAFETY: `foreign` is a live array of one word. The second argument is given as null, which is not read:
+            // a stop reads a pointer only when it is a live object that retax made.
+            unsafe { call(foreign.as_mut_ptr().cast(), null_mut()) };
+        }
+        "a foreign object that starts like a device" => {
+            let device = create(&ID3D12Device::IID);
+            // SAFETY: the device is live, so its first word is the pointer to its table.
+            let table = unsafe { device.cast::<usize>().read() };
+            let mut foreign = [table];
+            // SAFETY: position 17 of a device is a stop, which takes two pointers and reads them only when they
+            // are objects.
+            let call: unsafe extern "system" fn(*mut c_void, *mut c_void) =
+                unsafe { method_as(device, 17) };
+            // SAFETY: `foreign` is a live array of one word that holds a device's table but is not an object retax
+            // made. The second argument is given as null, which is not read.
             unsafe { call(foreign.as_mut_ptr().cast(), null_mut()) };
         }
         "a result place first, then the device" => {
@@ -514,6 +527,14 @@ fn the_last_position_of_the_table_stops_too() {
 fn a_method_called_on_a_foreign_object_stops() {
     assert_stops(
         "object retax did not make",
+        "error: method 17 was called on an object retax did not make\n",
+    );
+}
+
+#[test]
+fn a_foreign_object_that_starts_like_a_device_stops_as_foreign() {
+    assert_stops(
+        "a foreign object that starts like a device",
         "error: method 17 was called on an object retax did not make\n",
     );
 }

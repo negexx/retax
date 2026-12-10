@@ -29,5 +29,12 @@ pub(crate) fn in_child(name: &str) -> bool {
         stdout.contains("running 1 test\n"),
         "{name} did not run as exactly one test\nstdout:\n{stdout}"
     );
+    // The test that ran must be the named one, so its line is looked for. With --nocapture, the test's own output can
+    // come between that line and its `ok`, so only the start of the line is checked.
+    let line = format!("test {name} ...");
+    assert!(
+        stdout.lines().any(|text| text.starts_with(&line)),
+        "the child did not run {name}\nstdout:\n{stdout}"
+    );
     true
 }

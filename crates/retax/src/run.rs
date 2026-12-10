@@ -1335,7 +1335,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stop_while_a_thread_exits_is_a_stop_with_any_exit_code() {
+    fn a_stop_while_a_thread_exits_is_recorded_and_classified_as_a_stop() {
         // The stop is the drop of a thread-local value, which runs while the thread exits.
         struct StopOnDrop;
 
@@ -1358,7 +1358,7 @@ mod tests {
         let folder = scratch_dir("stop_while_a_thread_exits");
 
         let (code, stderr) = run_child(
-            "run::tests::a_stop_while_a_thread_exits_is_a_stop_with_any_exit_code",
+            "run::tests::a_stop_while_a_thread_exits_is_recorded_and_classified_as_a_stop",
             &folder,
         );
 

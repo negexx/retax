@@ -346,6 +346,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::child::in_child;
 
     /// A PC device on Windows' software device, which makes the resources of the test.
     fn pc_device() -> ID3D12Device {
@@ -425,6 +426,12 @@ mod tests {
     /// The PC rejects an aliasing barrier on committed resources, which retax can make, so the swap is tested on its own.
     #[test]
     fn an_aliasing_barrier_gives_the_pc_resource_of_each_of_its_two_resources() {
+        // A wrong swap stops the run, so the test runs in a child process, which keeps the test binary going.
+        if in_child(
+            "list::tests::an_aliasing_barrier_gives_the_pc_resource_of_each_of_its_two_resources",
+        ) {
+            return;
+        }
         let device = pc_device();
         let (before, after) = (pc_resource(&device), pc_resource(&device));
         let (pc_before, pc_after) = (before.as_raw(), after.as_raw());
