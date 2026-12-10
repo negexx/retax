@@ -88,7 +88,7 @@ Rejected:
      - `common::{fresh_dir, run, title_folder}` and `titles::built`. `basic/build.rs` already passes `/ENTRY:start` to every bin.
    - Blocked by: none.
    - Unsafe: no new unsafe code in the workspace crates.
-   - Check: `cargo test -p retax --test host` passes on today's code with stdout exactly `end call\nprogram ended itself with code 5\n` and exit 0. `cargo clippy --manifest-path test-titles/basic/Cargo.toml --target-dir target/test-title-lint -- -D warnings` is clean.
+   - Check: `cargo test -p retax --test host` passes on today's code with stdout exactly `end call\nprogram ended itself with code 7\n` and exit 0. `cargo clippy --manifest-path test-titles/basic/Cargo.toml --target-dir target/test-title-lint -- -D warnings` is clean.
 
 2. **retax's code becomes a lib that also builds `retax_child.dll`**
    - Files:

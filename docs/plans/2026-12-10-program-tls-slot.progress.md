@@ -3,3 +3,7 @@ Issue: #14
 
 Ruling: the work stays on branch `claude/slice7-crash-1d01e1`, the linked worktree already in use — the execute skill uses an existing worktree — a different branch name than usual, nothing else.
 Ruling: the plan's "run-child stays in retax.exe" and the name `retax_child.dll` stand — the user approved the plan that lists both — a later rename or removal.
+Step 1: implementer sonnet — unsafe code (a no_std test program)
+Ruling: Haiku subagents (implementer, reviewer) run at effort xhigh, not max, for this session — the user asked on 2026-12-10 — weaker results, caught by each step's check and review.
+Step 1: complete (commits 045fbc4..97d59ee, check: cargo test -p retax --test host -> pass; review: no blockers or majors)
+Step 1 minors: the test should use `run_title` (checks the program's folder and the temp folder), and the callback's length 9 should come from the text. Both go into step 5, which edits the same files. The sonnet override ran at effort high.
