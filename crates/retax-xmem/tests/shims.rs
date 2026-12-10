@@ -36,8 +36,8 @@ use windows_sys::Win32::System::Memory::{
     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
     PAGE_EXECUTE_READ, PAGE_GRAPHICS_COHERENT, PAGE_GRAPHICS_EXECUTE, PAGE_GRAPHICS_EXECUTE_READ,
     PAGE_GRAPHICS_EXECUTE_READWRITE, PAGE_GRAPHICS_NOACCESS, PAGE_GRAPHICS_NOCACHE,
-    PAGE_GRAPHICS_READONLY, PAGE_GRAPHICS_READWRITE, PAGE_NOCACHE, PAGE_READONLY, PAGE_READWRITE,
-    UnmapViewOfFile, VirtualAlloc, VirtualQuery,
+    PAGE_GRAPHICS_READONLY, PAGE_GRAPHICS_READWRITE, PAGE_GUARD, PAGE_NOCACHE, PAGE_READONLY,
+    PAGE_READWRITE, PAGE_WRITECOMBINE, UnmapViewOfFile, VirtualAlloc, VirtualQuery,
 };
 
 /// The console's `MEM_64K_PAGES`.
@@ -618,6 +618,14 @@ fn graphics_access_bits_are_removed_before_windows_is_asked() {
                 assert_eq!(release(block, 0, MEM_RELEASE), 1);
             }
         }
+        // The large-page rows with the guard and cache modifiers, on PAGE_READWRITE.
+        for modifier in [PAGE_GUARD, PAGE_NOCACHE, PAGE_WRITECOMBINE] {
+            let protect = PAGE_READWRITE | modifier;
+            let block = virtual_alloc(0, PAGE, LARGE, protect | bit);
+            assert_ne!(block, 0, "{protect:#x} {bit:#x}");
+            assert_eq!(query(block).Protect, protect, "{bit:#x}");
+            assert_eq!(release(block, 0, MEM_RELEASE), 1);
+        }
         let mappable = MEM_RESERVE | MEM_64K_PAGES;
         let base = virtual_alloc(0, PAGE, mappable, PAGE_READWRITE | bit);
         assert_ne!(base, 0, "a mappable reservation with {bit:#x}");
@@ -734,6 +742,11 @@ fn a_commit_inside_a_mappable_reservation_stops_the_program() {
     assert_stops(
         "large-inside",
         "xmem.dll XMemVirtualAlloc: address 0x600000000 is not understood",
+    );
+    // One page into the reservation, a large-page request is stopped rather than refused for its address.
+    assert_stops(
+        "large-inside-off-boundary",
+        "xmem.dll XMemVirtualAlloc: address 0x600010000 is not understood",
     );
 }
 
@@ -869,6 +882,14 @@ fn child() {
                 PLACE
             );
             virtual_alloc(PLACE, PAGE, LARGE, PAGE_READWRITE);
+        }
+        "large-inside-off-boundary" => {
+            assert_eq!(
+                virtual_alloc(PLACE, 4 * PAGE, mappable, PAGE_READWRITE),
+                PLACE
+            );
+            // One page into the reservation, so the address is off the 2 MB boundary.
+            virtual_alloc(PLACE + PAGE, PAGE, LARGE, PAGE_READWRITE);
         }
         "large-reserve" => {
             virtual_alloc(0, PAGE, MEM_RESERVE | MEM_LARGE_PAGES, PAGE_READWRITE);

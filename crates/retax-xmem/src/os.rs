@@ -22,7 +22,7 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use crate::checks::{LARGE_BOUNDARY, MEM_TOP_DOWN};
 use crate::pages::Os;
-use crate::{PAGE, SECTION_PAGES};
+use crate::{PAGE, SECTION_PAGES, WINDOWS_PAGE};
 
 /// The `VirtualFree` flag that merges adjacent placeholders. `windows-sys` gives it only under
 /// `Win32_System_SystemServices`, which this crate does not enable.
@@ -80,10 +80,18 @@ pub(crate) unsafe fn virtual_alloc(
     Ok(block)
 }
 
-/// A new block of `size` bytes of committed memory with the protection `protect`, which starts on a boundary of
-/// `LARGE_BOUNDARY` bytes. It is one ordinary Windows allocation, which `VirtualFree` with `MEM_RELEASE` gives back. The
-/// error is the Windows error code.
+/// `size` rounded up to a page of Windows, or `None` when the rounded size does not fit in a `usize`.
+fn round_up_to_page(size: usize) -> Option<usize> {
+    size.div_ceil(WINDOWS_PAGE).checked_mul(WINDOWS_PAGE)
+}
+
+/// A new block of `size` bytes, rounded up to a page of Windows, of committed memory with the protection `protect`,
+/// which starts on a boundary of `LARGE_BOUNDARY` bytes. It is one ordinary Windows allocation, which `VirtualFree`
+/// with `MEM_RELEASE` gives back. The error is the Windows error code.
 pub(crate) fn allocate_aligned(size: usize, protect: u32) -> Result<*mut c_void, u32> {
+    // VirtualAlloc2 takes a size that is a multiple of the page size. A size that does not round up goes to Windows
+    // as it is, and Windows refuses it.
+    let size = round_up_to_page(size).unwrap_or(size);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: null_mut(),
         HighestEndingAddress: null_mut(),
@@ -466,5 +474,31 @@ mod tests {
         let mut os = WindowsOs::default();
         assert_eq!(os.zero(SECTION_PAGES), Err(ERROR_INVALID_PARAMETER));
         assert_eq!(os.zero(u32::MAX), Err(ERROR_INVALID_PARAMETER));
+    }
+
+    #[test]
+    fn a_size_of_one_byte_gives_a_block() {
+        let block = allocate_aligned(1, PAGE_READWRITE).expect("Windows gives a block of one byte");
+        assert!(!block.is_null());
+        // SAFETY: `block` is the block that `allocate_aligned` gave, released here once, and nothing else refers to it.
+        assert_eq!(unsafe { virtual_free(block, 0, MEM_RELEASE) }, Ok(()));
+    }
+
+    #[test]
+    fn a_size_is_rounded_up_to_a_page_of_windows() {
+        assert_eq!(round_up_to_page(0), Some(0));
+        assert_eq!(round_up_to_page(1), Some(0x1000));
+        assert_eq!(round_up_to_page(0x1000), Some(0x1000));
+        assert_eq!(round_up_to_page(0x1001), Some(0x2000));
+        // A size that does not round up gives None, and `allocate_aligned` passes that size to Windows unchanged.
+        assert_eq!(round_up_to_page(usize::MAX), None);
+    }
+
+    #[test]
+    fn a_size_that_does_not_round_up_is_refused_by_windows() {
+        assert!(
+            allocate_aligned(usize::MAX, PAGE_READWRITE).is_err(),
+            "Windows refuses the size"
+        );
     }
 }

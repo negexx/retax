@@ -137,8 +137,9 @@ impl PageTester {
     }
 }
 
-/// The size of a page of Windows on x64. `VirtualFree` rounds an address down to it.
-const WINDOWS_PAGE: usize = 0x1000;
+/// The size of a page of Windows on x64. `VirtualFree` rounds an address down to it, and `allocate_aligned` rounds a
+/// size up.
+pub(crate) const WINDOWS_PAGE: usize = 0x1000;
 
 /// `XMemVirtualAlloc`. A reservation of 64 KB pages without commit is one that physical pages can be mapped into. A
 /// large-page request gets normal pages on a 2 MB boundary: at address 0 Windows chooses one, and an address off that
@@ -160,20 +161,6 @@ pub unsafe extern "system" fn x_mem_virtual_alloc(
 ) -> *mut c_void {
     let result = virtual_alloc_request(allocation_type, console_flags, protect)
         .map_err(Failed::Stop)
-        // A large-page request at an address is a plain one there, if the address is on the boundary.
-        .and_then(|request| match request {
-            Request::Large { windows_protect } if address != 0 => {
-                if address.is_multiple_of(LARGE_BOUNDARY) {
-                    Ok(Request::Plain {
-                        windows_type: MEM_COMMIT | MEM_RESERVE,
-                        windows_protect,
-                    })
-                } else {
-                    Err(Failed::Refused)
-                }
-            }
-            request => Ok(request),
-        })
         .and_then(|request| match request {
             Request::Mappable { top_down, protect } => {
                 with_memory(|memory| memory.pages.reserve(address, size, top_down, protect))
@@ -185,22 +172,29 @@ pub unsafe extern "system" fn x_mem_virtual_alloc(
                 windows_protect,
             } => with_memory(|memory| {
                 let commits = (windows_type & MEM_COMMIT) != 0;
-                if commits && address != 0 && memory.pages.overlaps_mappable(address, size) {
-                    return Err(Failed::Stop(Stop {
-                        function: "XMemVirtualAlloc",
-                        argument: "address",
-                        // An address has at most 64 bits here, so nothing is lost.
-                        value: address as u64,
-                    }));
+                if commits && address != 0 {
+                    check_commit(&memory.pages, address, size)?;
                 }
                 // SAFETY: the caller says that the program may change the memory at `address`. A commit in a mappable
                 // reservation was stopped above, and Windows refuses to reserve over one.
                 Ok(unsafe { os::virtual_alloc(address, size, windows_type, windows_protect) })
             }),
-            // Only a request at address 0 is still a large one here.
-            Request::Large { windows_protect } => {
-                with_memory(|_| Ok(os::allocate_aligned(size, windows_protect)))
-            }
+            // At address 0 Windows places the block. At an address, a commit in a mappable reservation stops the
+            // program first, and only then is an address off the 2 MB boundary refused.
+            Request::Large { windows_protect } => with_memory(|memory| {
+                if address == 0 {
+                    return Ok(os::allocate_aligned(size, windows_protect));
+                }
+                check_commit(&memory.pages, address, size)?;
+                if !address.is_multiple_of(LARGE_BOUNDARY) {
+                    return Err(Failed::Refused);
+                }
+                // SAFETY: the caller says that the program may change the memory at `address`. A commit in a mappable
+                // reservation was stopped above, and Windows refuses to reserve over one.
+                Ok(unsafe {
+                    os::virtual_alloc(address, size, MEM_COMMIT | MEM_RESERVE, windows_protect)
+                })
+            }),
         });
     match finish(result, Err(ERROR_INVALID_PARAMETER)) {
         Ok(block) => block,
@@ -209,6 +203,20 @@ pub unsafe extern "system" fn x_mem_virtual_alloc(
             null_mut()
         }
     }
+}
+
+/// Checks a commit of `size` bytes at `address` against the mappable reservations. A commit that overlaps one is a
+/// stop, whatever its alignment. The caller holds the lock of the records across this check and the commit after it.
+fn check_commit(pages: &Pages<WindowsOs>, address: usize, size: usize) -> Result<(), Failed> {
+    if pages.overlaps_mappable(address, size) {
+        return Err(Failed::Stop(Stop {
+            function: "XMemVirtualAlloc",
+            argument: "address",
+            // An address has at most 64 bits here, so nothing is lost.
+            value: address as u64,
+        }));
+    }
+    Ok(())
 }
 
 /// `XMemAllocatePhysicalPages`: puts the numbers of `*count` new pages in `numbers`, all or none. `*count` stays as it
