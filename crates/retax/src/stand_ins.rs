@@ -1,11 +1,14 @@
 //! The stand-ins that answer a test program's imports. Each one returns a fixed value, so a program that calls it shows
 //! that the call reached retax. They stand in for the real console libraries, which are not written yet. The rows of
-//! `xmem.dll` are the exception: they are the functions of `retax-xmem`, which do the real work.
+//! `xmem.dll` and the rows of `VirtualFree` are the exception: they are the functions of `retax-xmem`, which do the real
+//! work.
 
 use retax_loader::{StandIn, Symbol};
 use retax_xmem::{
-    x_mem_alloc, x_mem_alloc_default, x_mem_free, x_mem_free_default, x_mem_is_tools_mem_available,
-    x_mem_transfer_memory,
+    virtual_free, x_mem_alloc, x_mem_alloc_default, x_mem_allocate_physical_pages, x_mem_free,
+    x_mem_free_default, x_mem_free_physical_pages, x_mem_is_tools_mem_available,
+    x_mem_map_physical_pages, x_mem_map_physical_pages_scatter, x_mem_transfer_memory,
+    x_mem_virtual_alloc,
 };
 
 /// The stand-in for `XGameRuntimeInitialize`. It returns 0, the success value.
@@ -82,6 +85,41 @@ pub fn table() -> Vec<StandIn> {
             symbol: Symbol::Name("XMemIsToolsMemAvailable"),
             address: x_mem_is_tools_mem_available as *const () as usize,
         },
+        StandIn {
+            library: "xmem.dll",
+            symbol: Symbol::Name("XMemVirtualAlloc"),
+            address: x_mem_virtual_alloc as *const () as usize,
+        },
+        StandIn {
+            library: "xmem.dll",
+            symbol: Symbol::Name("XMemAllocatePhysicalPages"),
+            address: x_mem_allocate_physical_pages as *const () as usize,
+        },
+        StandIn {
+            library: "xmem.dll",
+            symbol: Symbol::Name("XMemFreePhysicalPages"),
+            address: x_mem_free_physical_pages as *const () as usize,
+        },
+        StandIn {
+            library: "xmem.dll",
+            symbol: Symbol::Name("XMemMapPhysicalPages"),
+            address: x_mem_map_physical_pages as *const () as usize,
+        },
+        StandIn {
+            library: "xmem.dll",
+            symbol: Symbol::Name("XMemMapPhysicalPagesScatter"),
+            address: x_mem_map_physical_pages_scatter as *const () as usize,
+        },
+        StandIn {
+            library: "kernel32.dll",
+            symbol: Symbol::Name("VirtualFree"),
+            address: virtual_free as *const () as usize,
+        },
+        StandIn {
+            library: "api-ms-win-core-memory-l1-1-0.dll",
+            symbol: Symbol::Name("VirtualFree"),
+            address: virtual_free as *const () as usize,
+        },
     ]
 }
 
@@ -149,6 +187,41 @@ mod tests {
                 library: "xmem.dll",
                 symbol: Symbol::Name("XMemIsToolsMemAvailable"),
                 address: x_mem_is_tools_mem_available as *const () as usize,
+            },
+            StandIn {
+                library: "xmem.dll",
+                symbol: Symbol::Name("XMemVirtualAlloc"),
+                address: x_mem_virtual_alloc as *const () as usize,
+            },
+            StandIn {
+                library: "xmem.dll",
+                symbol: Symbol::Name("XMemAllocatePhysicalPages"),
+                address: x_mem_allocate_physical_pages as *const () as usize,
+            },
+            StandIn {
+                library: "xmem.dll",
+                symbol: Symbol::Name("XMemFreePhysicalPages"),
+                address: x_mem_free_physical_pages as *const () as usize,
+            },
+            StandIn {
+                library: "xmem.dll",
+                symbol: Symbol::Name("XMemMapPhysicalPages"),
+                address: x_mem_map_physical_pages as *const () as usize,
+            },
+            StandIn {
+                library: "xmem.dll",
+                symbol: Symbol::Name("XMemMapPhysicalPagesScatter"),
+                address: x_mem_map_physical_pages_scatter as *const () as usize,
+            },
+            StandIn {
+                library: "kernel32.dll",
+                symbol: Symbol::Name("VirtualFree"),
+                address: virtual_free as *const () as usize,
+            },
+            StandIn {
+                library: "api-ms-win-core-memory-l1-1-0.dll",
+                symbol: Symbol::Name("VirtualFree"),
+                address: virtual_free as *const () as usize,
             },
         ];
         assert_eq!(table(), expected);

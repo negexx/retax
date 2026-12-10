@@ -970,6 +970,58 @@ fn a_stand_in_answers_a_dll_import_of_a_library_that_is_not_beside_the_program()
 }
 
 #[test]
+fn a_stand_in_for_virtual_free_answers_the_program_and_the_system_is_never_asked() {
+    // VirtualFree is exported by kernel32.dll, and the API set that a program may import it from has it too. A stand-in
+    // answers under each of the two names, so neither is asked of the system.
+    for library in ["kernel32.dll", "api-ms-win-core-memory-l1-1-0.dll"] {
+        let pe = with_imports(library, 0x2000, vec![by_name("VirtualFree")]);
+        let stand_ins = [StandIn {
+            library,
+            symbol: Symbol::Name("VirtualFree"),
+            address: 0x1111,
+        }];
+        let slots = resolve_imports(&pe, &stand_ins, |asked, _| {
+            panic!("the system was asked about {asked}")
+        });
+        assert_eq!(
+            slots,
+            Ok(vec![Slot {
+                rva: 0x2000,
+                address: 0x1111
+            }]),
+            "{library}"
+        );
+    }
+}
+
+#[test]
+fn a_dll_beside_the_program_gets_a_stand_in_for_virtual_free_under_both_library_names() {
+    let k = dll(
+        vec![returns(Some("F"), 1)],
+        &[
+            ("kernel32.dll", &[Ok("VirtualFree")]),
+            ("api-ms-win-core-memory-l1-1-0.dll", &[Ok("VirtualFree")]),
+        ],
+    );
+    let p = program(&[("k.dll", &[Ok("F")])]);
+    let stand_ins = [
+        StandIn {
+            library: "kernel32.dll",
+            symbol: Symbol::Name("VirtualFree"),
+            address: 0x1000,
+        },
+        StandIn {
+            library: "api-ms-win-core-memory-l1-1-0.dll",
+            symbol: Symbol::Name("VirtualFree"),
+            address: 0x2000,
+        },
+    ];
+    let (result, asked) = resolve(&p, &stand_ins, &[("k.dll", k)], &[]);
+    assert_eq!(result, Ok(()));
+    assert_eq!(asked, Vec::<String>::new(), "the system is not asked");
+}
+
+#[test]
 fn an_export_name_is_matched_exactly_including_its_case() {
     let k = dll(vec![returns(Some("Answer"), 1)], &[]);
     let p = program(&[("k.dll", &[Ok("answer"), Ok("Answer")])]);

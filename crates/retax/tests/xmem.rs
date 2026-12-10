@@ -66,6 +66,28 @@ fn assert_passed(output: &Output) {
     assert_eq!(stderr(output), "");
 }
 
+/// Checks a run that stopped at an address, which Windows picks, so only its form is checked. The first error line is
+/// `before`, then hexadecimal digits, then ` is not understood`. The second is `program was stopped`. The exit code is 1
+/// and stdout is empty.
+fn assert_stopped_at_an_address(output: &Output, before: &str) {
+    let text = stderr(output);
+    let (line, last) = text
+        .split_once('\n')
+        .expect("the run printed two error lines");
+    let digits = line
+        .strip_prefix(before)
+        .and_then(|rest| rest.strip_suffix(" is not understood"));
+    assert!(
+        digits.is_some_and(|digits| {
+            !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_hexdigit())
+        }),
+        "the stop does not give an address: {line}"
+    );
+    assert_eq!(last, "error: program was stopped\n");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+    assert_eq!(output.status.code(), Some(1));
+}
+
 #[test]
 fn the_hooks_of_a_program_get_the_calls_of_the_program_and_of_its_dll() {
     assert_passed(&run_xmem("hooks", "xmem_hooks.exe"));
@@ -105,4 +127,55 @@ fn freeing_an_address_that_is_no_block_stops_the_program() {
         &["xmem.dll XMemFreeDefault: address 0x1234 is not understood"],
         "program was stopped",
     );
+}
+
+#[test]
+fn a_console_flag_that_is_not_zero_stops_the_program() {
+    let output = run_case("flags", "flags");
+
+    assert_errors_then(
+        &output,
+        &["xmem.dll XMemVirtualAlloc: flags 0x1 is not understood"],
+        "program was stopped",
+    );
+}
+
+#[test]
+fn a_type_that_retax_does_not_understand_stops_the_program() {
+    let output = run_case("type", "type");
+
+    assert_errors_then(
+        &output,
+        &["xmem.dll XMemVirtualAlloc: type 0x82000 is not understood"],
+        "program was stopped",
+    );
+}
+
+#[test]
+fn a_protection_that_is_two_base_values_stops_the_program() {
+    let output = run_case("protect", "protect");
+
+    assert_errors_then(
+        &output,
+        &["xmem.dll XMemVirtualAlloc: protect 0x14 is not understood"],
+        "program was stopped",
+    );
+}
+
+#[test]
+fn a_protection_that_mapped_pages_cannot_have_stops_at_the_reservation() {
+    let output = run_case("map_protect", "map-protect");
+
+    assert_errors_then(
+        &output,
+        &["xmem.dll XMemVirtualAlloc: protect 0x20 is not understood"],
+        "program was stopped",
+    );
+}
+
+#[test]
+fn committing_inside_a_mappable_reservation_stops_the_program() {
+    let output = run_case("commit_inside", "commit-inside");
+
+    assert_stopped_at_an_address(&output, "error: xmem.dll XMemVirtualAlloc: address 0x");
 }
