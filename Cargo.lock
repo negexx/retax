@@ -51,6 +51,13 @@ name = "retax-dstorage"
 version = "0.1.0"
 
 [[package]]
+name = "retax-files"
+version = "0.1.0"
+dependencies = [
+ "windows-sys",
+]
+
+[[package]]
 name = "retax-gpu"
 version = "0.1.0"
 dependencies = [
