@@ -9,6 +9,7 @@
 mod alloc;
 mod checks;
 mod os;
+mod pages;
 
 pub use alloc::{
     install, x_mem_alloc, x_mem_alloc_default, x_mem_free, x_mem_free_default,
