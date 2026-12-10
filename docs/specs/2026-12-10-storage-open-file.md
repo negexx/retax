@@ -1,6 +1,6 @@
 # Console DirectStorage: open a file
 
-Status: draft.
+Status: approved on 2026-12-11.
 
 ## Goal
 
