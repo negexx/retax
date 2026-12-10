@@ -440,9 +440,10 @@ fn child_steps(
         code: 1,
         text: "the status file for a stop is already set".to_string(),
     })?;
-    // The graphics stops end the run in the same way, so they call `stop_program` too. The hook is set before the
-    // program loads.
+    // The graphics and storage stops end the run in the same way, so they call `stop_program` too. The hooks are set
+    // before the program loads.
     retax_gpu::set_stop_hook(stop_program);
+    retax_dstorage::set_stop_hook(stop_program);
     let loaded = load_program(program, folder, options, in_slot_zero)
         .map_err(|text| Stop { code: 3, text })?;
     record(&mut status, "loaded")?;
