@@ -1335,6 +1335,19 @@ impl Display for Kill {
     }
 }
 
+impl Outcome {
+    /// Whether the child is known to be gone, so that the next case may start. A child that exited is gone. A child that
+    /// timed out, or whose state could not be read, is gone only when its kill confirmed it.
+    fn child_gone(&self) -> bool {
+        match self {
+            Self::Exited(_) => true,
+            Self::TimedOut { kill, .. } | Self::StateUnreadable { kill, .. } => {
+                matches!(kill, Kill::Gone)
+            }
+        }
+    }
+}
+
 /// The command that runs `case` in a child: this test binary, once, with the case named.
 fn case_command(case: &str) -> Command {
     let mut command = Command::new(env::current_exe().expect("the path of this test binary"));
@@ -1417,6 +1430,32 @@ fn run_child(command: &mut Command, limit: Duration) -> Outcome {
     supervise(&mut child, limit, REAP_WAIT)
 }
 
+/// Where `run_cases` stopped: after `after`, whose child may still run, so the cases in `not_run` did not start.
+#[derive(Debug, PartialEq, Eq)]
+struct Halt<'a> {
+    after: &'a str,
+    not_run: &'a [&'a str],
+}
+
+/// Runs the cases in order, each with `run`, which prints the case's lines and gives its outcome. A case whose child may
+/// still run (see `Outcome::child_gone`) ends the run, so the cases after it do not start. Gives where the run stopped,
+/// or `None` when every case ran.
+fn run_cases<'a>(
+    cases: &'a [&'a str],
+    mut run: impl FnMut(&'a str) -> Outcome,
+) -> Option<Halt<'a>> {
+    for (position, &case) in cases.iter().enumerate() {
+        if !run(case).child_gone() {
+            let not_run = cases.get(position + 1..).unwrap_or_default();
+            return Some(Halt {
+                after: case,
+                not_run,
+            });
+        }
+    }
+    None
+}
+
 #[test]
 #[ignore = "run by hand on a PC with an AMD card: docs/plans/2026-12-10-gpu-memory-setup.md"]
 fn existing_heaps_on_this_pc() {
@@ -1425,7 +1464,7 @@ fn existing_heaps_on_this_pc() {
         return;
     }
     header();
-    for case in CASES {
+    let halt = run_cases(&CASES, |case| {
         if Some(&case) == CASES.last() {
             print_line(
                 "--- every other case is done; the next case unmaps a page under an open heap",
@@ -1434,6 +1473,16 @@ fn existing_heaps_on_this_pc() {
         print_line(format_args!("--- {case}"));
         let outcome = run_child(&mut case_command(case), CASE_LIMIT);
         print_line(format_args!("{case}: {outcome}"));
+        outcome
+    });
+    if let Some(halt) = halt {
+        print_line(format_args!(
+            "--- stopped after {}: its process may still run on the card, so no later case starts",
+            halt.after
+        ));
+        if !halt.not_run.is_empty() {
+            print_line(format_args!("--- not run: {}", halt.not_run.join(" ")));
+        }
     }
 }
 
@@ -1587,6 +1636,88 @@ fn a_child_still_there_after_the_kill_is_said_so_in_its_line() {
         line,
         "timed out after 300 s, and still running after the kill"
     );
+}
+
+#[test]
+fn a_child_is_known_gone_only_when_it_exited_or_its_kill_confirmed_it() {
+    let limit = Duration::from_secs(300);
+    assert!(Outcome::Exited(0).child_gone());
+    assert!(
+        Outcome::TimedOut {
+            limit,
+            kill: Kill::Gone
+        }
+        .child_gone()
+    );
+    assert!(
+        Outcome::StateUnreadable {
+            error: "gone".to_owned(),
+            kill: Kill::Gone
+        }
+        .child_gone()
+    );
+    let unconfirmed = || {
+        [
+            Kill::StillThere,
+            Kill::Unread("no state".to_owned()),
+            Kill::Failed("access is denied".to_owned()),
+        ]
+    };
+    for kill in unconfirmed() {
+        assert!(!Outcome::TimedOut { limit, kill }.child_gone());
+    }
+    for kill in unconfirmed() {
+        assert!(
+            !Outcome::StateUnreadable {
+                error: "no state".to_owned(),
+                kill
+            }
+            .child_gone()
+        );
+    }
+}
+
+#[test]
+fn a_case_whose_child_may_still_run_ends_the_run_before_the_next_case() {
+    let cases = ["one", "two", "three", "four"];
+    let limit = Duration::from_secs(300);
+    let mut started = Vec::new();
+    let halt = run_cases(&cases, |case| {
+        started.push(case);
+        match case {
+            // Killed and gone: the run goes on.
+            "one" => Outcome::TimedOut {
+                limit,
+                kill: Kill::Gone,
+            },
+            // Still there after the kill: the run stops here.
+            "two" => Outcome::TimedOut {
+                limit,
+                kill: Kill::StillThere,
+            },
+            _ => Outcome::Exited(0),
+        }
+    });
+    assert_eq!(started, ["one", "two"]);
+    assert_eq!(
+        halt,
+        Some(Halt {
+            after: "two",
+            not_run: &["three", "four"],
+        })
+    );
+}
+
+#[test]
+fn cases_whose_children_all_end_run_to_the_last_one() {
+    let cases = ["one", "two"];
+    let mut started = Vec::new();
+    let halt = run_cases(&cases, |case| {
+        started.push(case);
+        Outcome::Exited(0)
+    });
+    assert_eq!(started, ["one", "two"]);
+    assert_eq!(halt, None);
 }
 
 #[test]
