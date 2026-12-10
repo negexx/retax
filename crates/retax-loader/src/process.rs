@@ -4,10 +4,13 @@
 //! the same for a program with no DLLs. `Loaded::run` then starts the DLLs, runs the program's process-start routines,
 //! opens the thread events, calls the program's entry point and runs the stop routines of every module.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::{size_of, transmute};
 use std::path::Path;
-use std::ptr::{null_mut, with_exposed_provenance, with_exposed_provenance_mut};
+use std::ptr::{
+    copy_nonoverlapping, null_mut, with_exposed_provenance, with_exposed_provenance_mut,
+};
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use retax_pe::{PeFile, parse};
@@ -18,15 +21,17 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
 use windows_sys::Win32::System::Memory::{PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE};
 use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 
-use crate::checks::{check_supported, entry_rva, library_entry_rva};
+use crate::checks::{check_supported, entry_rva, is_forwarder, library_entry_rva};
 use crate::error::{LoadError, combine};
 use crate::image::{
-    Protection, check_table_readable, exception_table, layout, protection_plan, relocate,
+    Protection, check_table_readable, exception_table, is_readable, layout, protection_plan,
+    relocate,
 };
 use crate::imports::{
     PendingSlot, Slot, StandIn, Target, resolve_set, shares_a_slot, system_resolver, write_slots,
 };
 use crate::memory::Reservation;
+use crate::missing::{self, LoadOptions, StubBlock};
 use crate::modules::{FindLibrary, MAX_TOTAL_BYTES, Module, find_modules};
 use crate::threads::{
     DllEntry, HelperTls, ModuleRoutines, TlsRoutine, forward_modules, load_helper, mark_started,
@@ -102,6 +107,10 @@ pub struct Loaded {
     /// The indices into `modules` of the DLLs, in the order they were found, which is the order in which Windows was seen
     /// to give a new thread's attach event.
     attach_order: Vec<usize>,
+    /// The program's named exports, with what each name selects.
+    program_exports: HashMap<String, NamedExport>,
+    /// The program's `SizeOfImage`.
+    program_size: u32,
 }
 
 /// One module that `load_with_libraries` mapped: the program, whose name is empty, or a DLL.
@@ -113,6 +122,8 @@ struct LoadedModule {
     /// The entry point's RVA. The program always has one. A DLL has one unless its header says 0.
     entry_rva: Option<u32>,
     routines: Vec<u32>,
+    /// The protections that the module's memory has.
+    plan: Vec<Protection>,
 }
 
 /// What `write_image` leaves for `load_with_libraries`: the exception table to register, the thread routines to forward,
@@ -185,6 +196,31 @@ pub fn load_with_libraries(
     find: &mut FindLibrary<'_>,
     helper_folder: &Path,
 ) -> Result<Loaded, LoadError> {
+    load_with_options(
+        program,
+        stand_ins,
+        find,
+        helper_folder,
+        LoadOptions::default(),
+    )
+}
+
+/// `load_with_libraries`, with `options`. With `stop_on_missing`, an import that nothing answers, of the program or of a
+/// DLL, from a library that is not beside the program, does not refuse the load: its slot gets a stand-in, which passes
+/// the message that `missing_stand_ins` gives for it to that function when the program calls it. An import that a DLL
+/// beside the program lacks is still refused.
+///
+/// # Errors
+///
+/// The same as `load_with_libraries`, except that with `stop_on_missing` the imports that get a stand-in are not
+/// `MissingImports`.
+pub fn load_with_options(
+    program: &[u8],
+    stand_ins: &[StandIn],
+    find: &mut FindLibrary<'_>,
+    helper_folder: &Path,
+    options: LoadOptions,
+) -> Result<Loaded, LoadError> {
     let claim = Claim::take()?;
     let pe = parse(program).map_err(LoadError::Parse)?;
     check_supported(&pe)?;
@@ -192,7 +228,9 @@ pub fn load_with_libraries(
     let mut problems = std::mem::take(&mut set.problems);
     let (checked, check_problems) = check_modules(&set.modules);
     problems.extend(check_problems);
-    let (pending, missing) = resolve_set(&set, stand_ins, &mut system_resolver());
+    let mut names = Vec::new();
+    let stubbed = options.stop_on_missing.is_some().then_some(&mut names);
+    let (pending, missing) = resolve_set(&set, stand_ins, stubbed, &mut system_resolver());
     problems.extend(missing);
     if images_over_total(set.modules.iter().map(|module| module.pe.size_of_image)) {
         problems.push(LoadError::Refused(
@@ -206,6 +244,11 @@ pub fn load_with_libraries(
             "the checks did not cover every module".to_string(),
         ));
     }
+
+    // The list of stand-ins is complete only when no problem was found, so their block is made from here on.
+    let stubs = (!names.is_empty())
+        .then(|| StubBlock::new(names.len()))
+        .transpose()?;
 
     // Every module is reserved before any is written, so each one's address is known when the import slots are made.
     let mut reservations = Vec::with_capacity(set.modules.len());
@@ -227,7 +270,7 @@ pub fn load_with_libraries(
         .zip(&mut reservations);
     for (((module, check), pending), reservation) in work {
         let base = reservation.address();
-        let outcome = make_slots(pending, &set.modules, &bases).and_then(|slots| {
+        let outcome = make_slots(pending, &set.modules, &bases, stubs.as_ref()).and_then(|slots| {
             write_image(
                 &module.pe,
                 &module.bytes,
@@ -243,17 +286,27 @@ pub fn load_with_libraries(
             Err(error) => problems.push(in_module(&module.name, error)),
         }
     }
-    // A refusal here drops `written` and `reservations`: the helper DLLs are unloaded and the memory is released.
+    // A refusal here drops `written`, `reservations` and `stubs`: the helper DLLs are unloaded and the memory is
+    // released.
     combine(problems)?;
 
-    let mapped = match protect_and_register(&set.modules, &checked, written, reservations) {
+    let mapped = match protect_and_register(&set.modules, &checked, written, reservations, stubs) {
         Ok(mapped) => mapped,
         Err((protected, error)) => return Err(refuse_late(claim, protected, error)),
     };
     claim.finish();
+    // A stand-in can be called once the program runs, so what it reports is kept.
+    if let Some(stop) = options.stop_on_missing {
+        missing::set_table(names, stop);
+    }
+    // The program is last in start order.
+    let (program_exports, program_size) =
+        set.modules.last().map_or((HashMap::new(), 0), |program| {
+            (named_exports(&program.pe), program.pe.size_of_image)
+        });
     // The modules can run from here on, so their helper DLLs stay loaded for the rest of the process.
     let mut modules = Vec::with_capacity(mapped.len());
-    for ((module, check), (base, done)) in set.modules.iter().zip(&checked).zip(mapped) {
+    for ((module, check), (base, done)) in set.modules.iter().zip(checked).zip(mapped) {
         if let Some(helper) = done.helper {
             helper.keep();
         }
@@ -262,26 +315,64 @@ pub fn load_with_libraries(
             base,
             entry_rva: check.entry,
             routines: done.routines,
+            plan: check.plan,
         });
     }
     Ok(Loaded {
         modules,
         attach_order: set.discovery,
+        program_exports,
+        program_size,
     })
 }
 
-/// Protects every module, then registers every exception table. Gives each module's base with what its layout left.
+/// What a name of the program's exports selects.
+#[derive(Clone, Copy, Debug)]
+enum NamedExport {
+    /// A function at this RVA.
+    Code(u32),
+    /// A forwarder.
+    Forwarder,
+    /// A function slot whose RVA is 0, which points nowhere.
+    Nowhere,
+}
+
+/// The named exports of `pe`. If two exports share a name, the first counts, and a real export wins over a name that
+/// points nowhere.
+fn named_exports(pe: &PeFile) -> HashMap<String, NamedExport> {
+    let mut named = HashMap::new();
+    for function in pe.exports.iter().flat_map(|table| &table.functions) {
+        let export = if is_forwarder(pe, function.rva) {
+            NamedExport::Forwarder
+        } else {
+            NamedExport::Code(function.rva)
+        };
+        for name in &function.names {
+            named.entry(name.clone()).or_insert(export);
+        }
+    }
+    for name in pe.exports.iter().flat_map(|table| &table.empty_names) {
+        named.entry(name.clone()).or_insert(NamedExport::Nowhere);
+    }
+    named
+}
+
+/// Protects every module, registers every exception table, then protects the stand-ins. Gives each module's base with what
+/// its layout left.
 ///
 /// # Errors
 ///
-/// Returns the refusal of Windows, with its module's name in front, and how many modules were protected when it came. A
-/// protected module stays in memory, because `protect` has kept it. The helper DLLs of the load are unloaded, because
-/// what was written drops.
+/// Returns the refusal of Windows. A refusal of a module's protection or exception table has the module's name in front,
+/// but a refusal of the stand-ins has none, since they belong to no module. The error comes with how many modules were
+/// protected when it came, which is all of them for a refusal of the stand-ins. A protected module stays in memory,
+/// because `protect` has kept it. The helper DLLs of the load are unloaded, because what was written drops, and the
+/// memory of the stand-ins is released.
 fn protect_and_register(
     modules: &[Module<'_>],
     checked: &[Checked],
     written: Vec<Written>,
     reservations: Vec<Reservation>,
+    stubs: Option<StubBlock>,
 ) -> Result<Vec<(usize, Written)>, (usize, LoadError)> {
     let mut mapped = Vec::with_capacity(modules.len());
     let protecting = modules.iter().zip(checked).zip(written).zip(reservations);
@@ -297,6 +388,11 @@ fn protect_and_register(
             register_exception_table(*base, rva, count)
                 .map_err(|error| (mapped.len(), in_module(&module.name, error)))?;
         }
+    }
+    // The stand-ins are protected last. A load that fails before this drops `stubs`, which releases their memory, and a
+    // refusal here releases it too, because a failed `protect` releases the reservation that it was given.
+    if let Some(stubs) = stubs {
+        stubs.protect().map_err(|error| (mapped.len(), error))?;
     }
     Ok(mapped)
 }
@@ -377,11 +473,13 @@ fn images_over_total(sizes: impl IntoIterator<Item = u32>) -> bool {
 /// # Errors
 ///
 /// Returns `OutOfBounds("export")` for an export whose RVA is at or past the end of its module's image or whose address
-/// does not fit, and `Refused` for a target that names a module that the load does not have, which the code cannot make.
+/// does not fit, and `Refused` for a target that names a module that the load does not have, or a stand-in that `stubs`
+/// does not have, which the code cannot make.
 fn make_slots(
     pending: &[PendingSlot],
     modules: &[Module<'_>],
     bases: &[usize],
+    stubs: Option<&StubBlock>,
 ) -> Result<Vec<Slot>, LoadError> {
     pending
         .iter()
@@ -403,6 +501,13 @@ fn make_slots(
                         .ok()
                         .and_then(|base| base.checked_add(u64::from(rva)))
                         .ok_or_else(outside)?
+                }
+                Target::Missing(index) => {
+                    stubs
+                        .and_then(|stubs| stubs.address(index))
+                        .ok_or_else(|| {
+                            LoadError::Refused("a missing function has no stand-in".to_string())
+                        })?
                 }
             };
             Ok(Slot {
@@ -526,6 +631,72 @@ impl Loaded {
             .iter()
             .map(|module| (module.name.clone(), module.base))
             .collect()
+    }
+
+    /// The first `len` bytes of the program's export `name`, as they are in memory, or `None` if the program has no export
+    /// of that name. The exports of the DLLs are not looked at.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Refused` if no program is loaded, if the export is a forwarder or points nowhere, or if a byte of the range
+    /// is in memory that cannot be read. Returns `OutOfBounds("export")` if the range does not end inside the program's
+    /// image.
+    pub fn read_program_export(
+        &self,
+        name: &str,
+        len: usize,
+    ) -> Result<Option<Vec<u8>>, LoadError> {
+        let program = self
+            .modules
+            .last()
+            .ok_or_else(|| LoadError::Refused("no program is loaded".to_string()))?;
+        let Some(&found) = self.program_exports.get(name) else {
+            return Ok(None);
+        };
+        let rva = match found {
+            NamedExport::Code(rva) => rva,
+            NamedExport::Forwarder => {
+                return Err(LoadError::Refused(format!(
+                    "the export {name} is a forwarder"
+                )));
+            }
+            NamedExport::Nowhere => {
+                return Err(LoadError::Refused(format!(
+                    "the export {name} points nowhere"
+                )));
+            }
+        };
+        let outside = || LoadError::OutOfBounds("export");
+        let start = u64::from(rva);
+        let end = u64::try_from(len)
+            .ok()
+            .and_then(|len| start.checked_add(len))
+            .filter(|&end| end <= u64::from(self.program_size))
+            .ok_or_else(outside)?;
+        if !is_readable(&program.plan, start, end) {
+            return Err(LoadError::Refused(format!(
+                "the export {name} is in memory that cannot be read"
+            )));
+        }
+        let source = with_exposed_provenance::<u8>(program.code_address(rva)?);
+        let mut bytes = vec![0; len];
+        // SAFETY: the `len` bytes at `source` lie in ranges of the program's plan that allow a read (checked above), in an
+        // image that `protect` has given those protections and keeps for the rest of the process. Nothing writes them
+        // during the copy, because no code of a module runs before `run`, which takes `self`. `bytes` is a new buffer of
+        // `len` bytes, so the two do not overlap, and a `u8` needs no alignment.
+        unsafe { copy_nonoverlapping(source, bytes.as_mut_ptr(), len) };
+        Ok(Some(bytes))
+    }
+
+    /// Whether `address` is in executable memory of the program's own image. The code of a DLL is not the program's.
+    #[must_use]
+    pub fn is_program_code(&self, address: usize) -> bool {
+        self.modules.last().is_some_and(|program| {
+            address
+                .checked_sub(program.base)
+                .and_then(|offset| u32::try_from(offset).ok())
+                .is_some_and(|rva| check_executable(&program.plan, rva, "the address").is_ok())
+        })
     }
 }
 
@@ -750,7 +921,9 @@ mod tests {
     use windows_sys::Win32::System::Diagnostics::Debug::{
         RtlLookupFunctionEntry, UNWIND_HISTORY_TABLE,
     };
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE};
+    use windows_sys::Win32::System::Memory::{
+        MEM_FREE, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualQuery,
+    };
 
     use super::*;
 
@@ -840,7 +1013,7 @@ mod tests {
             },
         }];
         assert_eq!(
-            make_slots(&pending, &[], &[0x1000]),
+            make_slots(&pending, &[], &[0x1000], None),
             Err(LoadError::Refused(
                 "an import resolved to a module that is not there".to_string()
             ))
@@ -887,7 +1060,7 @@ mod tests {
         };
         // The base is the one of the module that exports, not of the first or of the importer.
         assert_eq!(
-            make_slots(&slot(1, 0x1FFF), &modules, &bases),
+            make_slots(&slot(1, 0x1FFF), &modules, &bases, None),
             Ok(vec![Slot {
                 rva: 0x2000,
                 address: 0x2_0000_1FFF
@@ -895,14 +1068,14 @@ mod tests {
         );
         // The same RVA is inside the first module's image and outside the second's.
         assert_eq!(
-            make_slots(&slot(0, 0x2000), &modules, &bases),
+            make_slots(&slot(0, 0x2000), &modules, &bases, None),
             Ok(vec![Slot {
                 rva: 0x2000,
                 address: 0x1_0000_2000
             }])
         );
         assert_eq!(
-            make_slots(&slot(1, 0x2000), &modules, &bases),
+            make_slots(&slot(1, 0x2000), &modules, &bases, None),
             Err(LoadError::OutOfBounds("export"))
         );
     }
@@ -914,12 +1087,39 @@ mod tests {
             target: Target::Address(0x1234),
         }];
         assert_eq!(
-            make_slots(&pending, &[], &[]),
+            make_slots(&pending, &[], &[], None),
             Ok(vec![Slot {
                 rva: 0x2000,
                 address: 0x1234
             }])
         );
+    }
+
+    #[test]
+    fn a_missing_function_gets_the_address_of_its_own_stand_in() {
+        let _reserving = crate::memory::RESERVING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stubs = StubBlock::new(2).expect("Windows reserves the block");
+        let pending = |index| {
+            [PendingSlot {
+                rva: 0x2000,
+                target: Target::Missing(index),
+            }]
+        };
+        assert_eq!(
+            make_slots(&pending(1), &[], &[], Some(&stubs)),
+            Ok(vec![Slot {
+                rva: 0x2000,
+                address: stubs.address(1).expect("the block has a second stand-in")
+            }])
+        );
+        // A target with no stand-in is refused, and no slot is left out.
+        let refused = Err(LoadError::Refused(
+            "a missing function has no stand-in".to_string(),
+        ));
+        assert_eq!(make_slots(&pending(2), &[], &[], Some(&stubs)), refused);
+        assert_eq!(make_slots(&pending(0), &[], &[], None), refused);
     }
 
     #[test]
@@ -1008,5 +1208,74 @@ mod tests {
         }
         // Windows keeps the table registered, so the memory must outlive this test. It is kept, as a loaded program's is.
         std::mem::forget(reservation);
+    }
+
+    #[test]
+    fn a_loaded_set_with_no_program_refuses_an_export_read_instead_of_having_none() {
+        // `load_with_options` gives a `Loaded` only with the program as its last module, so this one is made by hand.
+        let loaded = Loaded {
+            modules: Vec::new(),
+            attach_order: Vec::new(),
+            program_exports: HashMap::new(),
+            program_size: 0,
+        };
+        assert_eq!(
+            loaded.read_program_export("__XMemAllocationHooks__", 16),
+            Err(LoadError::Refused("no program is loaded".to_string()))
+        );
+    }
+
+    /// The state that Windows gives the memory at `address`, which is `MEM_FREE` once it is released.
+    fn state_at(address: usize) -> u32 {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: `info` is the structure that `VirtualQuery` fills, and it lives until the call returns. The query reads
+        // none of the bytes at `address`, so the address may be free.
+        let written = unsafe {
+            VirtualQuery(
+                with_exposed_provenance(address),
+                &raw mut info,
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        assert_ne!(written, 0, "VirtualQuery describes the address");
+        info.State
+    }
+
+    #[test]
+    fn a_refused_protection_after_the_stand_ins_are_made_frees_them() {
+        let _reserving = crate::memory::RESERVING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stubs = StubBlock::new(1).expect("Windows reserves the block");
+        let stand_in = stubs.address(0).expect("the block has a stand-in");
+        let stand_in = usize::try_from(stand_in).expect("an address fits in usize");
+        // The range runs past the image, so `protect` refuses it before any protection changes, and drops the reservation.
+        let plan = vec![Protection {
+            rva: 0,
+            size: 0x2000,
+            flags: PAGE_READONLY,
+        }];
+        let refused = protect_and_register(
+            &[empty_module(0x1000)],
+            &[Checked { plan, entry: None }],
+            vec![Written {
+                exceptions: None,
+                routines: Vec::new(),
+                helper: None,
+            }],
+            vec![Reservation::new(0x1000).expect("Windows reserves a page")],
+            Some(stubs),
+        );
+        assert_eq!(
+            refused.err(),
+            Some((
+                0,
+                LoadError::InModule {
+                    module: "a.dll".to_string(),
+                    error: Box::new(LoadError::OutOfBounds("protection")),
+                }
+            ))
+        );
+        assert_eq!(state_at(stand_in), MEM_FREE, "the stand-ins are released");
     }
 }

@@ -72,6 +72,8 @@ pub enum ExportSpec {
         ordinal: u16,
         import: usize,
     },
+    /// A function slot whose RVA is 0, so the name points nowhere. It has no code.
+    Empty { name: String, ordinal: u16 },
 }
 
 impl ExportSpec {
@@ -80,7 +82,8 @@ impl ExportSpec {
             Self::Returns { ordinal, .. }
             | Self::Faults { ordinal, .. }
             | Self::Forwarder { ordinal, .. }
-            | Self::CallsImport { ordinal, .. } => *ordinal,
+            | Self::CallsImport { ordinal, .. }
+            | Self::Empty { ordinal, .. } => *ordinal,
         }
     }
 
@@ -89,7 +92,8 @@ impl ExportSpec {
             Self::Returns { name, .. } => name.as_deref(),
             Self::Faults { name, .. }
             | Self::Forwarder { name, .. }
-            | Self::CallsImport { name, .. } => Some(name.as_str()),
+            | Self::CallsImport { name, .. }
+            | Self::Empty { name, .. } => Some(name.as_str()),
         }
     }
 }
@@ -440,6 +444,8 @@ enum Target<'a> {
     Code(u32),
     /// The text of a forwarder, which goes into the export directory.
     Forward(&'a str),
+    /// No code: the function table entry is 0.
+    Empty,
 }
 
 /// Refuses a spec that cannot be built.
@@ -498,6 +504,7 @@ fn build(spec: &LibrarySpec) -> (Vec<u8>, LibraryOffsets) {
             ExportSpec::Faults { .. } => Target::Code(text.add(Stub::Faults)),
             ExportSpec::CallsImport { import, .. } => Target::Code(text.add(Stub::Jumps(*import))),
             ExportSpec::Forwarder { target, .. } => Target::Forward(target),
+            ExportSpec::Empty { .. } => Target::Empty,
         })
         .collect();
     let entry = match spec.entry {
@@ -648,6 +655,7 @@ fn write_exports(rdata: &mut Part, exports: &[ExportSpec], targets: &[Target<'_>
         let function_rva = match target {
             Target::Code(code) => *code,
             Target::Forward(text) => rdata.push_text(text),
+            Target::Empty => 0,
         };
         rdata.set(
             function_table + 4 * (u32::from(export.ordinal()) - 1),

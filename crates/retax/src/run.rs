@@ -2,31 +2,45 @@
 
 use std::collections::HashMap;
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Display;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, ExitCode};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
 use retax_gpu::DeviceChoice;
-use retax_loader::{LoadError, Loaded, load_with_libraries, quiet_crash_dialogs};
+use retax_loader::{
+    LoadError, LoadOptions, Loaded, end_now, load_with_options, quiet_crash_dialogs,
+};
+use retax_xmem::{AllocationHooks, HOOKS_EXPORT, HOOKS_LEN};
 
 use crate::inspect::{MAX_FILE_LEN, TOO_LARGE};
 use crate::stand_ins;
+use crate::{RunOptions, SOFTWARE_DEVICE, STOP_ON_MISSING};
 
 /// The file in the run folder where the child records what it did.
 const STATUS_FILE: &str = "status";
 
-/// The option that runs the program on Windows' software Direct3D 12 device, not on an AMD card. `retax run` reads it,
-/// and passes it on to the child.
-pub const SOFTWARE_DEVICE: &str = "--software-device";
-
 /// The most of the status file that is read. The child writes two short lines, so a longer file is cut here.
 const STATUS_LIMIT: u64 = 4096;
+
+/// The exit code of a child that `stop_program` ended after it wrote the `stopped` line.
+const STOP_EXIT: u8 = 4;
+
+/// The exit code of a child that `stop_program` ended when it could not write the `stopped` line. It is
+/// `STATUS_UNSUCCESSFUL`, an NTSTATUS exception code, so the parent reads the child as crashed.
+const UNRECORDED_STOP: u32 = 0xC000_0001;
+
+/// The status file of this child, which `child_steps` sets. `stop_program` writes its line through a copy of it.
+static STOP_STATUS: OnceLock<File> = OnceLock::new();
+
+/// Set by the first call of `stop_program`. A later call finds it set, and waits.
+static STOPPING: AtomicBool = AtomicBool::new(false);
 
 /// The removal of the run folder is tried this many times, with `REMOVE_WAIT` between tries. A child's helper DLL can
 /// stay mapped for a moment after the child exits.
@@ -63,13 +77,6 @@ impl IndexedListing {
     }
 }
 
-/// The options of `retax run`, which `main.rs` reads. Another option is one more field here.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct RunOptions {
-    /// Whether the program runs on Windows' software device, not on an AMD card.
-    pub software_device: bool,
-}
-
 /// How a program ended.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -77,23 +84,23 @@ pub enum Outcome {
     Returned(u32),
     /// The program ended on its own with this exit code, and did not crash.
     EndedItself(u32),
+    /// The status file has a complete `stopped` line, which `stop_program` writes before it ends the child
+    /// with `STOP_EXIT`.
+    Stopped,
     /// The program crashed with this exception code.
     Crashed(u32),
     /// The child crashed with this exception code before it wrote `loaded`, so the program never started.
     ChildCrashed(u32),
     /// The program never started.
     NotLoaded,
-    /// The program called a method that retax does not implement, and the child stopped there.
-    Stopped,
 }
 
 /// Decides how a program ended, from the child's status file and its exit code.
 ///
-/// A complete `stopped` line makes the outcome `Stopped`, whatever the exit code and whatever other lines there are.
-/// The stop hook writes that line, and then the child exits, but the exit code is not always 4: the process can end
-/// with a crash code when the stop comes from a DLL's thread-detach routine, or with 0 when the program's entry thread
-/// returns before the stop exits. The program can write that line too, which only turns its own success into a
-/// failure. A `stopped` line that the cap cut short does not count.
+/// A complete `stopped` line, which `stop_program` writes before it ends the child, makes the outcome `Stopped`,
+/// whatever the exit code is and whether or not there is a `returned` line. The exit code is not always `STOP_EXIT`:
+/// it is 0 when the entry thread returns before the stop ends the child. A `stopped` line that a newline does not
+/// end does not count. The program can write to the status file too, so a line it wrote counts in the same way.
 ///
 /// Otherwise, the first `returned N` line whose `N` is a u32 is the program's result, but only when the child exits
 /// with 0. With any other exit code, a crash code makes the outcome `Crashed`, and any other code means the program
@@ -111,7 +118,6 @@ pub fn classify(status: &str, exit_code: Option<i32>) -> Outcome {
     let code = exit_code.map_or(u32::MAX, i32::cast_unsigned);
     // The text up to the last newline. A line that the cap cut short has no newline after it, so it is left out.
     let complete = status.rsplit_once('\n').map_or("", |(lines, _)| lines);
-    // Checked before the exit code, which a stop does not always leave as 4.
     if complete.lines().any(|line| line == "stopped") {
         return Outcome::Stopped;
     }
@@ -218,19 +224,33 @@ fn create_run_folder() -> Result<PathBuf, String> {
     Err("cannot create the run folder: every name is taken".to_string())
 }
 
+/// The arguments of the child: `run-child <folder> <program>`, and then the options that are given.
+fn child_args(folder: &Path, program: &Path, options: RunOptions) -> Vec<OsString> {
+    let mut args = vec![
+        OsString::from("run-child"),
+        folder.as_os_str().to_os_string(),
+        program.as_os_str().to_os_string(),
+    ];
+    if options.software_device {
+        args.push(OsString::from(SOFTWARE_DEVICE));
+    }
+    if options.stop_on_missing {
+        args.push(OsString::from(STOP_ON_MISSING));
+    }
+    args
+}
+
 /// Starts `retax run-child` on `program` with `folder` as its run folder, and waits for it. Returns its exit code. A
-/// child with no exit code gives `None`, which `classify` reads as a crash. The options are passed on to the child.
+/// child with no exit code gives `None`, which `classify` reads as a crash.
 fn run_child_process(
     folder: &Path,
     program: &Path,
     options: RunOptions,
 ) -> io::Result<Option<i32>> {
-    let mut command = Command::new(env::current_exe()?);
-    command.arg("run-child").arg(folder).arg(program);
-    if options.software_device {
-        command.arg(SOFTWARE_DEVICE);
-    }
-    Ok(command.status()?.code())
+    let status = Command::new(env::current_exe()?)
+        .args(child_args(folder, program, options))
+        .status()?;
+    Ok(status.code())
 }
 
 /// Removes the run folder, trying up to `REMOVE_TRIES` times. Returns false if it is still there after the last try.
@@ -263,6 +283,10 @@ fn report(outcome: &Outcome) -> ExitCode {
             println!("program ended itself with code {code}");
             ExitCode::SUCCESS
         }
+        Outcome::Stopped => {
+            eprintln!("error: program was stopped");
+            ExitCode::from(1)
+        }
         Outcome::Crashed(code) => {
             eprintln!("error: program crashed with exception {code:#010x}");
             ExitCode::from(1)
@@ -275,10 +299,6 @@ fn report(outcome: &Outcome) -> ExitCode {
             eprintln!("error: program was not started");
             ExitCode::from(1)
         }
-        Outcome::Stopped => {
-            eprintln!("error: program was stopped");
-            ExitCode::from(1)
-        }
     }
 }
 
@@ -286,14 +306,15 @@ fn report(outcome: &Outcome) -> ExitCode {
 /// report with it. It writes `loaded` to the status file once the program is loaded, and `returned N` once the program
 /// has returned. It exits with 3 when the program cannot be read or loaded, and when running it fails before its entry
 /// point, such as a DLL's start routine that reports failure; in the second case it first writes `not started`. It exits
-/// with 1 for any other failure. With the software device option, the graphics device is Windows' software device. A
-/// stop exits with 4, after it writes `stopped`.
+/// with 1 for any other failure, with `STOP_EXIT` when `stop_program` stops the program and writes its line, and with
+/// `UNRECORDED_STOP` when it stops the program and cannot write that line. With the software device option, the
+/// graphics device is Windows' software device.
 pub fn run_child(folder: &Path, program: &Path, options: RunOptions) -> ExitCode {
     quiet_crash_dialogs();
     if options.software_device {
         retax_gpu::set_device_choice(DeviceChoice::Software);
     }
-    match child_steps(folder, program) {
+    match child_steps(folder, program, options) {
         Ok(()) => ExitCode::SUCCESS,
         Err(stop) => {
             for line in stop.text.lines() {
@@ -310,26 +331,26 @@ struct Stop {
     text: String,
 }
 
-/// A copy of the status file's handle, for `stop_program`. `File::try_clone` shares the position with the original, so
-/// a line that the copy writes comes after the lines that `record` wrote.
-static STATUS: OnceLock<File> = OnceLock::new();
-
 /// The child's steps, in order. The status file is created before the program is read, and `loaded` is written before the
 /// program runs. So a program runs only when the parent can see that it loaded.
-fn child_steps(folder: &Path, program: &Path) -> Result<(), Stop> {
+fn child_steps(folder: &Path, program: &Path, options: RunOptions) -> Result<(), Stop> {
     let mut status = File::create_new(folder.join(STATUS_FILE)).map_err(|err| Stop {
         code: 1,
         text: format!("cannot create the status file: {err}"),
     })?;
-    let copy = status.try_clone().map_err(|err| Stop {
+    let stop_copy = status.try_clone().map_err(|err| Stop {
         code: 1,
-        text: format!("cannot create the status file: {err}"),
+        text: format!("cannot copy the status file handle: {err}"),
     })?;
-    // Nothing else sets STATUS, and this function runs once in each child process, so the cell is empty here and `set`
-    // gives Ok. It is set before the stop hook, so that a stop always finds the file.
-    let _ = STATUS.set(copy);
+    // `run_child` runs once in each process, so the cell is still empty here.
+    STOP_STATUS.set(stop_copy).map_err(|_| Stop {
+        code: 1,
+        text: "the status file for a stop is already set".to_string(),
+    })?;
+    // The graphics stops end the run in the same way, so they call `stop_program` too. The hook is set before the
+    // program loads.
     retax_gpu::set_stop_hook(stop_program);
-    let loaded = load_program(program, folder).map_err(|text| Stop { code: 3, text })?;
+    let loaded = load_program(program, folder, options).map_err(|text| Stop { code: 3, text })?;
     record(&mut status, "loaded")?;
     let returned = returned_or_not_started(&mut status, run_program(loaded))?;
     record(&mut status, format!("returned {returned}"))?;
@@ -353,34 +374,6 @@ fn returned_or_not_started(status: &mut File, result: Result<u32, LoadError>) ->
     }
 }
 
-/// The stop hook of `retax-gpu`, called when the program calls a method that retax does not implement. The status
-/// file gets `stopped` as one line, the message is printed, and the child exits with 4, so the DLLs' end routines run.
-/// Two cases differ. A stop raised from a thread-detach routine ends the process with a crash code, before any process
-/// detach runs: on build 26300, `ExitProcess` from such a routine ends the process that way (docs/decisions/0004). The
-/// parent still reports it as a stop, because the `stopped` line was written. And if the `stopped` line cannot be
-/// written, the failure and the message are printed and the child aborts. The parent reports that as a crash, and no
-/// end routine runs, so a stop never reads as a program that ended itself. It runs on the program's threads, so it does
-/// not panic.
-fn stop_program(message: &str) -> ! {
-    // `STATUS` is set before this hook is set, so every stop finds it. `stop_program` only reads it, and a `OnceLock`
-    // cannot be emptied, so it stays set. The `None` arm is only there because `get` returns an `Option`; it counts as
-    // a failed write.
-    let written = match STATUS.get() {
-        Some(mut status) => write_status_line(&mut status, "stopped"),
-        None => Err(io::Error::other("the status file is not open")),
-    };
-    if let Err(err) = written {
-        // The child cannot say that it stopped, and an exit with 4 would read as a program that ended itself, so it
-        // aborts. The parent reports the abort as a crash.
-        let _ = writeln!(io::stderr(), "error: cannot write the status file: {err}");
-        let _ = writeln!(io::stderr(), "error: {message}");
-        process::abort();
-    }
-    // Not `eprintln!`, which panics when stderr cannot be written.
-    let _ = writeln!(io::stderr(), "error: {message}");
-    process::exit(4);
-}
-
 /// Runs `loaded` and returns what its entry point returns. This is the one place in retax where a program's code is
 /// called. It runs in the child process, which exists only to run the program, so a program that corrupts it costs only
 /// the child.
@@ -397,15 +390,48 @@ fn run_program(loaded: Loaded) -> Result<u32, LoadError> {
 }
 
 /// Reads the program and loads it with the stand-ins and the DLLs beside it. The helper DLLs of the modules that need
-/// one go into `folder`. The error is the text to print, which has one line for each problem.
-fn load_program(program: &Path, folder: &Path) -> Result<Loaded, String> {
+/// one go into `folder`. With `--stop-on-missing`, each import that nothing answers gets a stand-in, which calls
+/// `stop_program` when the program calls it. The loaded program's allocation hooks are then given to `xmem.dll`. The
+/// error is the text to print, which has one line for each problem.
+fn load_program(program: &Path, folder: &Path, options: RunOptions) -> Result<Loaded, String> {
     let file = File::open(program).map_err(|err| format!("cannot read the program: {err}"))?;
     let bytes = read_limited(file, 0, MAX_FILE_LEN, "program")?;
     // A name that is not Unicode can equal no import name, so the empty name serves for it.
     let name = program.file_name().and_then(OsStr::to_str);
     let mut find = beside_finder(program_folder(program), name.unwrap_or_default());
-    load_with_libraries(&bytes, &stand_ins::table(), &mut find, folder)
-        .map_err(|err| err.to_string())
+    let stop_on_missing = options
+        .stop_on_missing
+        .then_some(stop_program as fn(&str) -> !);
+    let load = LoadOptions { stop_on_missing };
+    let loaded = load_with_options(&bytes, &stand_ins::table(), &mut find, folder, load)
+        .map_err(|err| err.to_string())?;
+    install_xmem(&loaded)?;
+    Ok(loaded)
+}
+
+/// Gives the functions of `xmem.dll` the allocation hooks that the program of `loaded` exports, if it exports them, and
+/// `stop_program`. It is called before `Loaded::run`, so none of the code of the program or of its DLLs has run: their
+/// thread routines, entry points and the program's entry point are all called there. The error is the reason the
+/// program is refused.
+#[allow(
+    unsafe_code,
+    reason = "xmem.dll calls the addresses that it is given here"
+)]
+fn install_xmem(loaded: &Loaded) -> Result<(), String> {
+    let export = loaded
+        .read_program_export(HOOKS_EXPORT, HOOKS_LEN)
+        .map_err(|err| err.to_string())?;
+    let hooks = match export {
+        Some(bytes) => {
+            AllocationHooks::from_export(&bytes, |address| loaded.is_program_code(address))?
+        }
+        None => None,
+    };
+    // SAFETY: `from_export` found each address of `hooks` in the executable code of this program's image, and retax
+    // never unmaps it. That they are functions with the signatures of `XMemAlloc` and `XMemFree` is what the program
+    // says by exporting the table. retax cannot check that, so it accepts it, as it accepts the entry point in
+    // `run_program`.
+    unsafe { retax_xmem::install(hooks, stop_program) }
 }
 
 /// The library finder for the program with the file name `program` in `folder`. The folder is listed once, at the first
@@ -568,20 +594,63 @@ fn read_status(reader: impl Read) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// Writes one line to the status file, in one write call. A failed write stops the child with exit code 1.
-fn record(status: &mut File, line: impl Display) -> Result<(), Stop> {
-    write_status_line(status, line).map_err(|err| Stop {
-        code: 1,
-        text: format!("cannot write the status file: {err}"),
-    })
+/// Writes one line to the status file, with its newline, in one write call, so a write from another handle cannot
+/// land between the text and its newline. A failed write stops the child with exit code 1.
+fn record(status: &mut impl Write, line: impl Display) -> Result<(), Stop> {
+    let with_newline = format!("{line}\n");
+    status
+        .write_all(with_newline.as_bytes())
+        .map_err(|err| Stop {
+            code: 1,
+            text: format!("cannot write the status file: {err}"),
+        })
 }
 
-/// Writes `line` and a newline to `status` with one `write_all` call, so that a stop on another thread cannot land
-/// inside the line. The line is formatted first: `writeln!` makes one write call for the text and another for the
-/// newline. Returns the error when the write fails.
-fn write_status_line(status: &mut impl Write, line: impl Display) -> io::Result<()> {
-    let text = format!("{line}\n");
-    status.write_all(text.as_bytes())
+/// Writes the `stopped` line to `status`, which is a copy of the status file that shares its file offset, so the line
+/// comes after the lines already written. It is one write call, as `record` makes each line.
+fn record_stop(mut status: impl Write) -> io::Result<()> {
+    status.write_all(b"stopped\n")
+}
+
+/// The exit code that `stop_program` ends the child with. A stop whose `stopped` line was written ends with
+/// `STOP_EXIT`, which the parent reads as a stop. A stop whose line was not written ends with `UNRECORDED_STOP`,
+/// which the parent reads as a crash, so that a stop never reads as an exit of the program.
+fn stop_exit_code(recorded: bool) -> u32 {
+    if recorded {
+        u32::from(STOP_EXIT)
+    } else {
+        UNRECORDED_STOP
+    }
+}
+
+/// Prints `text` as an error line on stderr. `eprintln!` panics when stderr cannot be written, and a panic in a stop
+/// would end the process before the stop is recorded, so a failed write is ignored here.
+fn print_error(text: &str) {
+    let _ = writeln!(io::stderr(), "error: {text}");
+}
+
+/// Stops the program. The first stop prints `message` as an error, writes `stopped` to the status file and ends the
+/// child with `STOP_EXIT`. If the line cannot be written, the reason is printed too, and the child ends with
+/// `UNRECORDED_STOP` instead. A message that cannot be printed is dropped, and the stop goes on. No end call runs
+/// and no DLL is told that the process ends, since the program is stopped in a state that may be broken. A later stop
+/// waits here, so that its text is not printed beside the first one.
+fn stop_program(message: &str) -> ! {
+    if STOPPING.swap(true, Ordering::SeqCst) {
+        loop {
+            thread::park();
+        }
+    }
+    print_error(message);
+    let recorded = match STOP_STATUS.get() {
+        Some(status) => {
+            record_stop(status).map_err(|err| format!("cannot write the status file: {err}"))
+        }
+        None => Err("the status file of the child is not set".to_string()),
+    };
+    if let Err(reason) = &recorded {
+        print_error(reason);
+    }
+    end_now(stop_exit_code(recorded.is_ok()))
 }
 
 #[cfg(test)]
@@ -786,43 +855,32 @@ mod tests {
     }
 
     #[test]
-    fn a_stopped_line_is_a_stop_with_any_exit_code() {
-        for code in [0, 1, 3, 4] {
+    fn a_stopped_line_is_a_stop_whatever_the_exit_code() {
+        for code in [
+            Some(0),
+            Some(1),
+            Some(4),
+            Some(0xC000_0005_u32.cast_signed()),
+            None,
+        ] {
             assert_eq!(
-                classify("loaded\nstopped\n", Some(code)),
+                classify("loaded\nstopped\n", code),
                 Outcome::Stopped,
-                "exit code {code}"
+                "exit code {code:?}"
             );
         }
-        assert_eq!(classify("loaded\nstopped\n", None), Outcome::Stopped);
-    }
-
-    #[test]
-    fn a_stopped_line_with_a_crash_code_is_a_stop() {
-        // A stop raised in a DLL's thread-detach routine ends the process with this code, after the line is written.
-        assert_eq!(
-            classify("loaded\nstopped\n", Some(0xC000_0409_u32.cast_signed())),
-            Outcome::Stopped
-        );
-        assert_eq!(
-            classify("loaded\nstopped\n", Some(0xC000_0005_u32.cast_signed())),
-            Outcome::Stopped
-        );
     }
 
     #[test]
     fn a_stopped_line_beside_a_returned_line_is_a_stop() {
-        // A stop that races the entry thread returning leaves both lines. The exit code is 4, or 0 when the process
-        // ends before the stop exits.
-        for code in [0, 4] {
-            assert_eq!(
-                classify("loaded\nreturned 7\nstopped\n", Some(code)),
-                Outcome::Stopped,
-                "exit code {code}"
-            );
-        }
+        // The program returned on its main thread, and then another thread called a missing function, so the stop
+        // comes after the result.
         assert_eq!(
-            classify("loaded\nstopped\nreturned 7\n", Some(0)),
+            classify("loaded\nreturned 7\nstopped\n", Some(4)),
+            Outcome::Stopped
+        );
+        assert_eq!(
+            classify("loaded\nreturned 7\nstopped\n", Some(0)),
             Outcome::Stopped
         );
     }
@@ -832,6 +890,244 @@ mod tests {
         assert_eq!(
             classify("loaded\nstopped", Some(4)),
             Outcome::EndedItself(4)
+        );
+    }
+
+    #[test]
+    fn the_stop_line_comes_after_the_lines_already_written() {
+        // The copy that a stop writes through shares the file offset, so its line follows the `loaded` line.
+        let folder = scratch_dir("stop_line");
+        let mut status = File::create_new(folder.join(STATUS_FILE)).unwrap();
+        let copy = status.try_clone().unwrap();
+        writeln!(status, "loaded").unwrap();
+
+        record_stop(&copy).unwrap();
+
+        drop(status);
+        drop(copy);
+        assert_eq!(
+            fs::read_to_string(folder.join(STATUS_FILE)).unwrap(),
+            "loaded\nstopped\n"
+        );
+    }
+
+    /// Stands for another thread that writes to the same status file. After every write call that it receives, a stop
+    /// line lands, as a stop from a clone of the handle could land between the writes of one line. `calls` keeps the
+    /// bytes of each write call, and `text` keeps everything written.
+    #[derive(Default)]
+    struct StopAfterEachWrite {
+        calls: Vec<Vec<u8>>,
+        text: Vec<u8>,
+    }
+
+    impl Write for StopAfterEachWrite {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.calls.push(buf.to_vec());
+            self.text.extend_from_slice(buf);
+            self.text.extend_from_slice(b"stopped\n");
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_stop_from_another_thread_cannot_split_the_returned_line() {
+        let mut status = StopAfterEachWrite::default();
+        assert!(record(&mut status, "returned 7").is_ok());
+        let text = String::from_utf8(status.text).unwrap();
+        assert_eq!(text.lines().collect::<Vec<_>>(), ["returned 7", "stopped"]);
+        assert_eq!(classify(&text, Some(4)), Outcome::Stopped);
+    }
+
+    #[test]
+    fn the_stop_line_is_one_write_call() {
+        let mut status = StopAfterEachWrite::default();
+        record_stop(&mut status).unwrap();
+        assert_eq!(status.calls, [b"stopped\n".to_vec()]);
+    }
+
+    #[test]
+    fn a_status_line_that_cannot_be_written_stops_the_child_with_exit_code_1() {
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::other("broken"))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let stop = record(&mut Broken, "stopped").unwrap_err();
+
+        assert_eq!(stop.code, 1);
+        assert_eq!(stop.text, "cannot write the status file: broken");
+    }
+
+    #[test]
+    fn a_stop_whose_line_is_recorded_ends_with_the_stop_code() {
+        assert_eq!(stop_exit_code(true), u32::from(STOP_EXIT));
+    }
+
+    #[test]
+    fn a_stop_whose_line_is_not_recorded_ends_with_a_crash_code() {
+        // The parent reads this exit as a crash, so a stop that could not be recorded never reads as a normal exit.
+        let code = stop_exit_code(false);
+        assert_eq!(code, 0xC000_0001);
+        assert_eq!(
+            classify("loaded\n", Some(code.cast_signed())),
+            Outcome::Crashed(0xC000_0001)
+        );
+    }
+
+    #[test]
+    fn the_child_gets_the_option_after_its_folder_and_program() {
+        let options = RunOptions {
+            stop_on_missing: true,
+            ..RunOptions::default()
+        };
+        assert_eq!(
+            child_args(Path::new("folder"), Path::new("game.exe"), options),
+            ["run-child", "folder", "game.exe", "--stop-on-missing"].map(OsString::from)
+        );
+    }
+
+    #[test]
+    fn the_child_gets_no_option_when_none_is_given() {
+        assert_eq!(
+            child_args(
+                Path::new("folder"),
+                Path::new("game.exe"),
+                RunOptions::default()
+            ),
+            ["run-child", "folder", "game.exe"].map(OsString::from)
+        );
+    }
+
+    #[test]
+    fn both_options_are_accepted_by_run_and_carried_to_the_child() {
+        let args =
+            ["run", "--software-device", "game.exe", "--stop-on-missing"].map(OsString::from);
+        let Ok(crate::Command::Run(program, options)) = crate::parse_command(&args) else {
+            panic!("run refused both options");
+        };
+        assert_eq!(
+            child_args(Path::new("folder"), &program, options),
+            [
+                "run-child",
+                "folder",
+                "game.exe",
+                "--software-device",
+                "--stop-on-missing",
+            ]
+            .map(OsString::from)
+        );
+    }
+
+    /// The environment variable that marks a child process of this test binary. Its value is the folder that the child
+    /// uses. A stop ends the process, so the tests of stops run in a child and read how it ended.
+    const CHILD_FOLDER: &str = "RETAX_RUN_UNIT_CHILD_FOLDER";
+
+    /// Runs the test `name` in a child process of this test binary, with `folder` in `CHILD_FOLDER`. Gives the exit
+    /// code of the child and its stderr. A name that matches no test runs zero tests and passes, so the child must run
+    /// exactly one.
+    fn run_in_child(name: &str, folder: &Path) -> (Option<i32>, String) {
+        let output = Command::new(env::current_exe().expect("the path of this test binary"))
+            .args([name, "--exact", "--nocapture"])
+            .env(CHILD_FOLDER, folder)
+            .output()
+            .expect("the child process starts");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("running 1 test\n"),
+            "{name} did not run as exactly one test:\n{stdout}"
+        );
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    }
+
+    #[test]
+    fn a_stop_that_cannot_write_its_status_line_ends_as_a_crash() {
+        if let Some(folder) = env::var_os(CHILD_FOLDER) {
+            // The status file has its `loaded` line, and then the stop's own write fails, because the handle is
+            // read-only.
+            let folder = PathBuf::from(folder);
+            let mut status = File::create_new(folder.join(STATUS_FILE)).unwrap();
+            writeln!(status, "loaded").unwrap();
+            let read_only = File::open(folder.join(STATUS_FILE)).unwrap();
+            let _ = STOP_STATUS.set(read_only);
+            stop_program("a stop whose status line cannot be written");
+        }
+        let folder = scratch_dir("stop_read_only_status");
+
+        let (code, stderr) = run_in_child(
+            "run::tests::a_stop_that_cannot_write_its_status_line_ends_as_a_crash",
+            &folder,
+        );
+
+        assert!(
+            stderr.contains("cannot write the status file"),
+            "exit code {code:?}:\n{stderr}"
+        );
+        assert_eq!(
+            code,
+            Some(UNRECORDED_STOP.cast_signed()),
+            "stderr:\n{stderr}"
+        );
+        let status = fs::read_to_string(folder.join(STATUS_FILE)).unwrap();
+        assert_eq!(status, "loaded\n", "exit code {code:?}");
+        let outcome = classify(&status, code);
+        assert!(
+            matches!(outcome, Outcome::Crashed(_)),
+            "exit code {code:?} gave {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn a_stop_while_a_thread_exits_is_recorded_and_classified_as_a_stop() {
+        // The stop is the drop of a thread-local value, which runs while the thread exits.
+        struct StopOnDrop;
+
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                stop_program("a stop while a thread exits");
+            }
+        }
+
+        thread_local! {
+            static STOP_ON_DROP: StopOnDrop = const { StopOnDrop };
+        }
+
+        if let Some(folder) = env::var_os(CHILD_FOLDER) {
+            let folder = PathBuf::from(folder);
+            let status = File::create_new(folder.join(STATUS_FILE)).unwrap();
+            let _ = STOP_STATUS.set(status.try_clone().unwrap());
+            thread::spawn(|| STOP_ON_DROP.with(|_| {})).join().unwrap();
+        }
+        let folder = scratch_dir("stop_while_a_thread_exits");
+
+        let (code, stderr) = run_in_child(
+            "run::tests::a_stop_while_a_thread_exits_is_recorded_and_classified_as_a_stop",
+            &folder,
+        );
+
+        assert!(
+            stderr.contains("error: a stop while a thread exits\n"),
+            "exit code {code:?}:\n{stderr}"
+        );
+        assert_eq!(code, Some(i32::from(STOP_EXIT)), "stderr:\n{stderr}");
+        let status = fs::read_to_string(folder.join(STATUS_FILE)).unwrap();
+        assert_eq!(status, "stopped\n", "exit code {code:?}");
+        assert_eq!(
+            classify(&status, code),
+            Outcome::Stopped,
+            "exit code {code:?}"
         );
     }
 
@@ -913,50 +1209,6 @@ mod tests {
             }
         }
         assert_eq!(read_status(Broken), "");
-    }
-
-    /// A writer that keeps the bytes of each call to `write`, so that it has one entry for each call.
-    #[derive(Default)]
-    struct Calls(Vec<Vec<u8>>);
-
-    impl Write for Calls {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.0.push(buf.to_vec());
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn a_status_line_is_written_with_one_write_call() {
-        for (line, text) in [("returned 7", "returned 7\n"), ("stopped", "stopped\n")] {
-            let mut writer = Calls::default();
-
-            write_status_line(&mut writer, line).unwrap();
-
-            assert_eq!(writer.0, [text.as_bytes().to_vec()], "{line}");
-        }
-    }
-
-    #[test]
-    fn a_status_line_that_cannot_be_written_is_an_error() {
-        struct Broken;
-        impl Write for Broken {
-            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
-                Err(io::Error::other("broken"))
-            }
-
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let err = write_status_line(&mut Broken, "stopped").unwrap_err();
-
-        assert_eq!(err.to_string(), "broken");
     }
 
     #[test]
@@ -1278,100 +1530,5 @@ mod tests {
             "{bad:?}"
         );
         assert_eq!(good, Ok(Some(b"a".to_vec())));
-    }
-
-    /// The environment variable that marks a child process of this test binary. Its value is the folder that the child
-    /// uses. A stop ends the process, so the tests of stops run in a child and read how it ended.
-    const CHILD_FOLDER: &str = "RETAX_RUN_UNIT_CHILD_FOLDER";
-
-    /// Runs the test `name` in a child process of this test binary, with `folder` in `CHILD_FOLDER`. Gives the exit code of
-    /// the child and its stderr. A name that matches no test runs zero tests and passes, so the child must run exactly one.
-    fn run_child(name: &str, folder: &Path) -> (Option<i32>, String) {
-        let output = Command::new(env::current_exe().expect("the path of this test binary"))
-            .args([name, "--exact", "--nocapture"])
-            .env(CHILD_FOLDER, folder)
-            .output()
-            .expect("the child process starts");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            stdout.contains("running 1 test\n"),
-            "{name} did not run as exactly one test:\n{stdout}"
-        );
-        (
-            output.status.code(),
-            String::from_utf8_lossy(&output.stderr).into_owned(),
-        )
-    }
-
-    #[test]
-    fn a_stop_that_cannot_write_its_status_line_aborts_and_is_a_crash() {
-        if let Some(folder) = env::var_os(CHILD_FOLDER) {
-            // The status file has its `loaded` line, and then the stop's own write fails, because the handle is read-only.
-            let folder = PathBuf::from(folder);
-            let mut status = File::create_new(folder.join(STATUS_FILE)).unwrap();
-            write_status_line(&mut status, "loaded").unwrap();
-            let read_only = File::open(folder.join(STATUS_FILE)).unwrap();
-            let _ = STATUS.set(read_only);
-            stop_program("a stop whose status line cannot be written");
-        }
-        let folder = scratch_dir("stop_read_only_status");
-
-        let (code, stderr) = run_child(
-            "run::tests::a_stop_that_cannot_write_its_status_line_aborts_and_is_a_crash",
-            &folder,
-        );
-
-        assert!(
-            stderr.contains("cannot write the status file"),
-            "exit code {code:?}:\n{stderr}"
-        );
-        let status = fs::read_to_string(folder.join(STATUS_FILE)).unwrap();
-        assert_eq!(status, "loaded\n", "exit code {code:?}");
-        let outcome = classify(&status, code);
-        assert!(
-            matches!(outcome, Outcome::Crashed(_)),
-            "exit code {code:?} gave {outcome:?}"
-        );
-    }
-
-    #[test]
-    fn a_stop_while_a_thread_exits_is_recorded_and_classified_as_a_stop() {
-        // The stop is the drop of a thread-local value, which runs while the thread exits.
-        struct StopOnDrop;
-
-        impl Drop for StopOnDrop {
-            fn drop(&mut self) {
-                stop_program("a stop while a thread exits");
-            }
-        }
-
-        thread_local! {
-            static STOP_ON_DROP: StopOnDrop = const { StopOnDrop };
-        }
-
-        if let Some(folder) = env::var_os(CHILD_FOLDER) {
-            let folder = PathBuf::from(folder);
-            let status = File::create_new(folder.join(STATUS_FILE)).unwrap();
-            let _ = STATUS.set(status.try_clone().unwrap());
-            thread::spawn(|| STOP_ON_DROP.with(|_| {})).join().unwrap();
-        }
-        let folder = scratch_dir("stop_while_a_thread_exits");
-
-        let (code, stderr) = run_child(
-            "run::tests::a_stop_while_a_thread_exits_is_recorded_and_classified_as_a_stop",
-            &folder,
-        );
-
-        assert!(
-            stderr.contains("error: a stop while a thread exits\n"),
-            "exit code {code:?}:\n{stderr}"
-        );
-        let status = fs::read_to_string(folder.join(STATUS_FILE)).unwrap();
-        assert_eq!(status, "stopped\n", "exit code {code:?}");
-        assert_eq!(
-            classify(&status, code),
-            Outcome::Stopped,
-            "exit code {code:?}"
-        );
     }
 }

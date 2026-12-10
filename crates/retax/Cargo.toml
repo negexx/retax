@@ -11,6 +11,7 @@ workspace = true
 retax-gpu = { path = "../retax-gpu" }
 retax-loader = { path = "../retax-loader" }
 retax-pe = { path = "../retax-pe" }
+retax-xmem = { path = "../retax-xmem" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 

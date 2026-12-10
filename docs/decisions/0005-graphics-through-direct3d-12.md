@@ -104,18 +104,15 @@ Rejected:
 - The wait uses `SetEventOnCompletion` with a null event, then checks that the fence reached 1. That the null event blocks is assumed, not checked against Microsoft's documentation.
 - These are PC-style shaders written for the test. A real title ships console shaders, which is a later slice.
 
-### Stop protocol (extends ADR 0003)
+### Stop protocol
 
-- A stop writes `stopped` as one line to the status file, prints `error: <message>`, and calls `process::exit(4)`. On Windows, `process::exit` calls `ExitProcess` directly.
-- The parent counts a complete `stopped` line as a stop, with any exit code and beside any other line. Then the report prints `error: program was stopped` and exits with 1. A cut-short `stopped` line does not count. Without a complete one, exit code 4 is not a stop; the program is reported as having ended itself. After a stop the exit code is not always 4: it can be 0 when the program's entry thread returns just before the stop exits, and a crash code in the case below.
-- `loaded` is written before any program or DLL code runs, so a stop from program code always comes after it.
-- If the `stopped` line cannot be written, the child prints the failure and the message, then calls `process::abort()`. On this toolchain (1.100.1), that fast-fails the process with 0xC0000409, which the parent reads as a crash. A probe built with the pinned toolchain exited with that code. A test in `run.rs` gives the child a read-only status file and checks that it ends as a crash.
-- A stop raised in a DLL's thread-detach routine ends the process with 0xC0000409. On build 26300, `ExitProcess` from such a routine ends the process with that code before any process-detach call (ADR 0004). The `stopped` line is written, so the parent reports a stop, and no end call runs.
-- The hook is written not to panic. Its stderr writes ignore errors (`let _ = writeln!`), because `eprintln!` panics when stderr cannot be written. If a hook panics anyway, `stop` prints the message and aborts, so the run reads as a crash and never as a program that ended itself.
-- Without a hook, as in the crate tests, a stop prints and exits with 4.
-- A stop ends the process. Other program threads may run until it has ended. The ledger rules that "the program does not continue" means this.
-- The DLLs' end calls are meant to run on this exit, as ADR 0004 describes. ADR 0004 tested `ExitProcess` only when it is called from a thread attach. A stop from program code is not tested.
-- `run` reads `--software-device` before the program and passes it to `run-child`, which accepts it anywhere.
+- A stop from `retax-gpu` goes through `stop_program` in `crates/retax/src/run.rs`, the one stop of the whole command (ADR 0006). `retax run` hands it to `retax-gpu` as its stop hook, before any program code runs.
+- The first stop prints `error: <message>`, writes `stopped` to the status file and ends the child with exit code 4 through `TerminateProcess`. No end call of the program or its DLLs runs. A later stop waits.
+- If the `stopped` line cannot be written, the child prints the reason and ends with `0xC0000001`, which the parent reads as a crash. A test in `run.rs` gives the child a read-only status file.
+- The parent counts a complete `stopped` line as a stop, with any exit code and beside any other line. Then the report prints `error: program was stopped` and exits with 1. A cut-short `stopped` line does not count. Without a complete one, exit code 4 is not a stop.
+- Without a hook, as in the crate tests, a stop prints and exits with 4. If a hook panics, `stop` prints the message and aborts, so the run reads as a crash.
+- Other program threads may run until the process has ended. The ledger rules that "the program does not continue" means the process is ended.
+- `run` and `run-child` accept `--software-device` before or after the program, once.
 
 ### Undefined behaviour the program keeps
 
@@ -167,10 +164,8 @@ Assumed. The test program shares these assumptions, so it cannot catch a wrong o
 
 - Arrays passed straight to the PC are not checked. retax never reads them, so a bad array crashes in Direct3D instead of stopping with a message.
 - A stop leaves other program threads running until the process ends.
-- CI has not run on this branch. WARP and `d3dcompiler_47.dll` on CI's image are unchecked.
 - A title that ships its own `d3d12_xs.dll` beside it gets that DLL, not retax's, because DLLs beside the program are looked up first (ADR 0004).
 - The swap in an aliasing barrier is tested on its own. A draw with one is not, because the PC rejects it on the resources retax can make.
-- A stop raised while a thread exits is tested with a Rust thread-local value, not with a loaded DLL.
 - The reference count's memory ordering cannot be tested. The comments argue it, and review reads it.
 - The end-to-end check (d) cannot tell WARP from the card.
 - The null-event wait is assumed to block. Null result answers were measured on WARP only.
@@ -182,17 +177,16 @@ From the ledger. Each is checked against the code as built.
 - Implementer: Haiku by default; Sonnet at high effort for a step that changes unsafe code, or after Haiku fails a step's check once; review fixes go to Haiku. This is a process rule, so no code depends on it. The ledger shows Sonnet wrote steps 2, 4, 5 and 6, which changed unsafe code.
 - Sources: disassembly may not enter the repository. Reading the game's code locally and writing down what it does, in words, is allowed, and that is the source of the observed list. Checked: the repository holds no disassembly, game bytes or game addresses. The machine code in the tests is built from the repository's own sources, or written out by the tests, such as the test DLLs' stub `mov eax, value; ret`.
 - Null result pointers: the device function gives `S_FALSE` (step 2). Other methods pass the PC's answer through (step 5). Checked in `device.rs` and `clear.rs`.
-- Stop: "the program does not continue" means the process is ended. Checked: `stop_program` calls `process::exit(4)`.
+- Stop: "the program does not continue" means the process is ended. Checked: `stop_program` ends the child with `TerminateProcess`.
 - Null arrays, counts above 65,536, and unknown barrier types stop the run (step 5). Checked in `object::copied` and `list::resource_barrier`.
 - Arrays passed straight to the PC are not checked (step 6). Checked: the functions for viewports, scissor rectangles, render-target views, clear colour and root-signature bytes pass them on unread.
-- `run-child` accepts `--software-device` anywhere, and `run` only before the program (step 3). Checked in `main.rs`.
+- `run` and `run-child` accept `--software-device` anywhere (step 3, changed when `main` brought `--stop-on-missing`, which follows that rule). Checked in `main.rs`.
 - The review's ADR finding (step 2): this record names the `windows` crate, and ADR 0003's `windows-sys` bullet is narrowed.
 - The pull request for step 6 cites the LUID test for "never a non-AMD device", not check (d). Checked: see Devices.
 
 ### What we will revisit
 
 - The command list's interface ID, once the game's value is known, and whether retax should accept more than the PC's ID.
-- A test for a stop from program code with the DLL end calls.
 - A method with a larger result, `fn(out, this) -> out`, when one is needed.
 - A draw with an aliasing barrier, once retax can make placed resources.
 - Vulkan, if one of the conditions above applies.

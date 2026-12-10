@@ -39,6 +39,7 @@ dependencies = [
  "retax-gpu",
  "retax-loader",
  "retax-pe",
+ "retax-xmem",
  "serde",
  "serde_json",
  "windows",
@@ -62,6 +63,13 @@ dependencies = [
 [[package]]
 name = "retax-pe"
 version = "0.1.0"
+
+[[package]]
+name = "retax-xmem"
+version = "0.1.0"
+dependencies = [
+ "windows-sys",
+]
 
 [[package]]
 name = "serde"

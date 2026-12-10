@@ -155,6 +155,7 @@ mod tests {
                         names: vec!["Named".into()],
                     },
                 ],
+                empty_names: Vec::new(),
             }),
             tls: Some(Tls {
                 raw_data_start_va: 0,

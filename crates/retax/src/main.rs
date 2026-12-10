@@ -7,17 +7,31 @@ mod report;
 mod run;
 mod stand_ins;
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use run::{RunOptions, SOFTWARE_DEVICE};
-
 const USAGE: &str = concat!(
     "usage: retax inspect <folder> --out <file>\n",
-    "       retax run [--software-device] <program>\n",
+    "       retax run [--software-device] [--stop-on-missing] <program>\n",
+    "--stop-on-missing starts a program with missing functions and stops it at the first one it calls. A missing imported variable is not told apart from a function, so reading one does not stop it.\n",
     "retax run runs the program with your full rights. It is not a sandbox.",
 );
+
+/// The option that runs the program on Windows' software Direct3D 12 device, not on an AMD card. `run` reads it, and
+/// passes it on to the child.
+const SOFTWARE_DEVICE: &str = "--software-device";
+
+/// The option that starts a program with missing functions, and stops it at the first one that it calls.
+const STOP_ON_MISSING: &str = "--stop-on-missing";
+
+/// The options that `run` and `run-child` were given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+struct RunOptions {
+    /// Whether the program runs on Windows' software device, not on an AMD card.
+    software_device: bool,
+    stop_on_missing: bool,
+}
 
 /// A command line that was read successfully.
 #[derive(Debug, PartialEq, Eq)]
@@ -61,37 +75,20 @@ fn parse_command(args: &[OsString]) -> Result<Command, String> {
     }
 }
 
-/// Reads `run [--software-device] <program>`. The options come before the program, which is the one argument that is
-/// not an option, and nothing follows it.
+/// Reads `run [--software-device] [--stop-on-missing] <program>`: exactly one argument that is not an option.
 fn parse_run(rest: &[OsString]) -> Result<Command, String> {
-    let mut options = RunOptions::default();
-    let mut args = rest.iter();
-    let program = loop {
-        match args.next() {
-            None => return Err("missing program".to_string()),
-            Some(arg) if is_option(arg) => read_option(&mut options, arg)?,
-            Some(program) => break program,
-        }
-    };
-    if args.next().is_some() {
-        return Err("too many arguments".to_string());
+    let (words, options) = split_options(rest)?;
+    match words.as_slice() {
+        [] => Err("missing program".to_string()),
+        [program] => Ok(Command::Run(PathBuf::from(program), options)),
+        _ => Err("too many arguments".to_string()),
     }
-    Ok(Command::Run(PathBuf::from(program), options))
 }
 
-/// Reads `run-child <folder> <program> [--software-device]`, where the options may come anywhere and the two paths
-/// are in order. Only `run` starts it.
+/// Reads `run-child [--software-device] [--stop-on-missing] <folder> <program>`. Only `run` starts it.
 fn parse_run_child(rest: &[OsString]) -> Result<Command, String> {
-    let mut options = RunOptions::default();
-    let mut paths = Vec::new();
-    for arg in rest {
-        if is_option(arg) {
-            read_option(&mut options, arg)?;
-        } else {
-            paths.push(arg);
-        }
-    }
-    match paths.as_slice() {
+    let (words, options) = split_options(rest)?;
+    match words.as_slice() {
         [folder, program] => Ok(Command::RunChild(
             PathBuf::from(folder),
             PathBuf::from(program),
@@ -101,23 +98,30 @@ fn parse_run_child(rest: &[OsString]) -> Result<Command, String> {
     }
 }
 
-/// Whether an argument is an option, which starts with `--`.
-fn is_option(arg: &OsStr) -> bool {
-    arg.to_string_lossy().starts_with("--")
-}
-
-/// Reads one option into `options`. Another option is one more arm here, and a repeated one is refused.
-fn read_option(options: &mut RunOptions, arg: &OsStr) -> Result<(), String> {
-    match arg.to_str() {
-        Some(SOFTWARE_DEVICE) if options.software_device => {
-            Err("--software-device given twice".to_string())
-        }
-        Some(SOFTWARE_DEVICE) => {
+/// Splits the words after `run` or `run-child` into the words that are not options, and the options. Each of the
+/// options `--software-device` and `--stop-on-missing` may come once, in any position. Any other word that starts with
+/// `--` is an unknown option.
+fn split_options(words: &[OsString]) -> Result<(Vec<&OsString>, RunOptions), String> {
+    let mut others = Vec::new();
+    let mut options = RunOptions::default();
+    for word in words {
+        if word == SOFTWARE_DEVICE {
+            if options.software_device {
+                return Err("--software-device given twice".to_string());
+            }
             options.software_device = true;
-            Ok(())
+        } else if word == STOP_ON_MISSING {
+            if options.stop_on_missing {
+                return Err("--stop-on-missing given twice".to_string());
+            }
+            options.stop_on_missing = true;
+        } else if word.to_string_lossy().starts_with("--") {
+            return Err("unknown option".to_string());
+        } else {
+            others.push(word);
         }
-        _ => Err("unknown option".to_string()),
     }
+    Ok((others, options))
 }
 
 /// Reads `inspect <folder> --out <file>`, with `--out` in either position.
@@ -161,6 +165,22 @@ mod tests {
         words.iter().map(OsString::from).collect()
     }
 
+    /// The options with `--stop-on-missing` given.
+    fn stopping() -> RunOptions {
+        RunOptions {
+            stop_on_missing: true,
+            ..RunOptions::default()
+        }
+    }
+
+    /// The options with `--software-device` given.
+    fn software() -> RunOptions {
+        RunOptions {
+            software_device: true,
+            ..RunOptions::default()
+        }
+    }
+
     #[test]
     fn run_takes_one_program() {
         assert_eq!(
@@ -169,6 +189,43 @@ mod tests {
                 PathBuf::from("title/game.exe"),
                 RunOptions::default()
             ))
+        );
+    }
+
+    #[test]
+    fn run_takes_the_option_before_the_program() {
+        assert_eq!(
+            parse_command(&args(&["run", "--stop-on-missing", "game.exe"])),
+            Ok(Command::Run(PathBuf::from("game.exe"), stopping()))
+        );
+    }
+
+    #[test]
+    fn run_takes_the_option_after_the_program() {
+        assert_eq!(
+            parse_command(&args(&["run", "game.exe", "--stop-on-missing"])),
+            Ok(Command::Run(PathBuf::from("game.exe"), stopping()))
+        );
+    }
+
+    #[test]
+    fn run_refuses_the_option_given_twice() {
+        assert_eq!(
+            parse_command(&args(&[
+                "run",
+                "--stop-on-missing",
+                "game.exe",
+                "--stop-on-missing",
+            ])),
+            Err("--stop-on-missing given twice".to_string())
+        );
+    }
+
+    #[test]
+    fn run_with_only_the_option_is_missing_a_program() {
+        assert_eq!(
+            parse_command(&args(&["run", "--stop-on-missing"])),
+            Err("missing program".to_string())
         );
     }
 
@@ -209,6 +266,23 @@ mod tests {
     }
 
     #[test]
+    fn run_child_takes_the_option_after_its_program() {
+        assert_eq!(
+            parse_command(&args(&[
+                "run-child",
+                "folder",
+                "game.exe",
+                "--stop-on-missing",
+            ])),
+            Ok(Command::RunChild(
+                PathBuf::from("folder"),
+                PathBuf::from("game.exe"),
+                stopping()
+            ))
+        );
+    }
+
+    #[test]
     fn run_child_with_one_argument_is_refused() {
         assert_eq!(
             parse_command(&args(&["run-child", "folder"])),
@@ -235,17 +309,18 @@ mod tests {
         );
     }
 
-    /// The options with the software device chosen.
-    fn software() -> RunOptions {
-        RunOptions {
-            software_device: true,
-        }
-    }
-
     #[test]
     fn run_takes_the_software_device_option_before_the_program() {
         assert_eq!(
             parse_command(&args(&["run", "--software-device", "game.exe"])),
+            Ok(Command::Run(PathBuf::from("game.exe"), software()))
+        );
+    }
+
+    #[test]
+    fn run_takes_the_software_device_option_after_the_program() {
+        assert_eq!(
+            parse_command(&args(&["run", "game.exe", "--software-device"])),
             Ok(Command::Run(PathBuf::from("game.exe"), software()))
         );
     }
@@ -256,26 +331,10 @@ mod tests {
             parse_command(&args(&[
                 "run",
                 "--software-device",
+                "game.exe",
                 "--software-device",
-                "game.exe"
             ])),
             Err("--software-device given twice".to_string())
-        );
-    }
-
-    #[test]
-    fn run_refuses_an_option_after_the_program() {
-        assert_eq!(
-            parse_command(&args(&["run", "game.exe", "--software-device"])),
-            Err("too many arguments".to_string())
-        );
-    }
-
-    #[test]
-    fn run_with_only_the_option_has_no_program() {
-        assert_eq!(
-            parse_command(&args(&["run", "--software-device"])),
-            Err("missing program".to_string())
         );
     }
 
@@ -288,13 +347,13 @@ mod tests {
     }
 
     #[test]
-    fn run_child_takes_the_software_device_option_after_the_program() {
+    fn run_child_takes_the_software_device_option_after_its_program() {
         assert_eq!(
             parse_command(&args(&[
                 "run-child",
                 "folder",
                 "game.exe",
-                "--software-device"
+                "--software-device",
             ])),
             Ok(Command::RunChild(
                 PathBuf::from("folder"),
@@ -314,6 +373,6 @@ mod tests {
 
     #[test]
     fn usage_shows_the_software_device_option() {
-        assert!(USAGE.contains("retax run [--software-device] <program>"));
+        assert!(USAGE.contains("retax run [--software-device] [--stop-on-missing] <program>"));
     }
 }
