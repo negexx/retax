@@ -16,3 +16,6 @@ Step 2 ctx7 (`windows-rs`): it did not return the extended parameter structures.
 Step 2: the temporary `Request::Large` arm of step 1 is replaced.
 Step 2: minor (kept): an extra `child` case, `large-inside`, covers the stop for a large-page request inside a mappable reservation (review focus 1).
 Ruling: one extra step after step 9 and before the pull request adds docs/roadmap.md, a rule in .claude/CLAUDE.md that each slice's pull request updates it, and a CI check for that — the owner asked for it on this branch and approved the rule and the check on 2026-12-10 — cost if wrong: one commit to revert.
+Step 2: implementer effort was high.
+Ruling: a large-page commit inside a mappable reservation stops the program whatever its alignment; only outside one is an off-boundary address refused — the shim's contract is that such a commit stops, and plan ruling 2 did not say which check comes first — cost if wrong: an error code in place of a stop message.
+Step 2: minor, to step 9: ADR 0007 records that an off-boundary address with the large page bit is refused with ERROR_INVALID_PARAMETER.
