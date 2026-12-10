@@ -322,13 +322,14 @@ fn reaches(fence: &ID3D12Fence, value: u64, limit: Duration) -> bool {
     }
 }
 
-/// Prints why the card may still use a copy's buffers, and ends the process without running destructors. A panic would
-/// unwind and release those buffers while the card may still read or write them, so no panic is made on this path.
-fn abort_card_busy(why: &str, error: &windows::core::Error) -> ! {
+/// Prints why the card may still use a copy's buffers, and exits with `CARD_BUSY_EXIT`, so no next case starts.
+/// A panic would unwind and release those buffers while the card may still read or write them, so no panic is made on
+/// this path. `exit` runs no destructors.
+fn exit_card_busy(why: &str, error: &windows::core::Error) -> ! {
     print_line(format_args!(
         "{why}: {error}; the card may still use the buffers, so the process ends without releasing them"
     ));
-    std::process::abort()
+    std::process::exit(CARD_BUSY_EXIT)
 }
 
 /// What the card's copies need: a direct queue, one list that is recorded again for each copy, and a fence.
@@ -471,11 +472,11 @@ impl Gpu {
     }
 
     /// Copies as `submit` does and waits for the card. The time is from handing the list to the queue until the card has
-    /// done it. A failure ends the process, since the card may still use the buffers (see `abort_card_busy`).
+    /// done it. A failure ends the process, since the card may still use the buffers (see `exit_card_busy`).
     fn copy(&mut self, from: &ID3D12Resource, to: &ID3D12Resource, bytes: u64) -> Duration {
         let start = self
             .submit(from, to, bytes)
-            .unwrap_or_else(|error| abort_card_busy("a copy failed", &error));
+            .unwrap_or_else(|error| exit_card_busy("a copy failed", &error));
         // The wait is for `self.next` with a null event. Microsoft's `SetEventOnCompletion` page says: "If hEvent is a
         // null handle, then this API will not return until the specified fence value(s) have been reached."
         // (learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12fence-seteventoncompletion)
@@ -484,7 +485,7 @@ impl Gpu {
             self.fence
                 .SetEventOnCompletion(self.next, HANDLE::default())
         } {
-            abort_card_busy("the wait for a copy failed", &error);
+            exit_card_busy("the wait for a copy failed", &error);
         }
         start.elapsed()
     }
@@ -1294,6 +1295,10 @@ fn header() {
     print_line(format_args!("header: profile {profile}"));
 }
 
+/// The exit code of a child that ends while the card may still use its buffers. A panic exits with 101 instead, so the
+/// parent can tell the two apart.
+const CARD_BUSY_EXIT: i32 = 75;
+
 /// How a child ended. The parent prints it after the name of the case.
 #[derive(Debug, PartialEq, Eq)]
 enum Outcome {
@@ -1310,7 +1315,7 @@ enum Outcome {
 enum Kill {
     /// The child was gone within `REAP_WAIT`.
     Gone,
-    /// The child was still running `REAP_WAIT` after the kill. The next case starts while it may still run.
+    /// The child was still running `REAP_WAIT` after the kill, so the run stops here: the child may still run.
     StillThere,
     /// The child's state could not be read after the kill, so it is not known whether the child is gone.
     Unread(String),
@@ -1346,13 +1351,25 @@ impl Display for Kill {
 }
 
 impl Outcome {
-    /// Whether the child is known to be gone, so that the next case may start. A child that exited is gone. A child that
-    /// timed out, or whose state could not be read, is gone only when its kill confirmed it.
+    /// Whether the child is known to be gone, so that the next case may start. A child that exited is gone, unless it ended
+    /// with `CARD_BUSY_EXIT`: the card may still use its buffers then. A child that timed out, or whose state could not be
+    /// read, is gone only when its kill confirmed it.
     fn child_gone(&self) -> bool {
         match self {
-            Self::Exited(_) => true,
+            Self::Exited(code) => *code != CARD_BUSY_EXIT,
             Self::TimedOut { kill, .. } | Self::StateUnreadable { kill, .. } => {
                 matches!(kill, Kill::Gone)
+            }
+        }
+    }
+
+    /// Why a run stops after this outcome, for the line the parent prints. Only an outcome that is not gone stops a run, so
+    /// an `Exited` here ended with `CARD_BUSY_EXIT`.
+    fn stop_reason(&self) -> &'static str {
+        match self {
+            Self::Exited(_) => "the child ended without releasing buffers the card may still use",
+            Self::TimedOut { .. } | Self::StateUnreadable { .. } => {
+                "its process may still run on the card"
             }
         }
     }
@@ -1440,25 +1457,29 @@ fn run_child(command: &mut Command, limit: Duration) -> Outcome {
     supervise(&mut child, limit, REAP_WAIT)
 }
 
-/// Where `run_cases` stopped: after `after`, whose child may still run, so the cases in `not_run` did not start.
+/// Where `run_cases` stopped: after `after`, whose child is not gone, as `outcome` says, so the cases in `not_run` did not
+/// start.
 #[derive(Debug, PartialEq, Eq)]
 struct Halt<'a> {
     after: &'a str,
+    outcome: Outcome,
     not_run: &'a [&'a str],
 }
 
-/// Runs the cases in order, each with `run`, which prints the case's lines and gives its outcome. A case whose child may
-/// still run (see `Outcome::child_gone`) ends the run, so the cases after it do not start. Gives where the run stopped,
-/// or `None` when every case ran.
+/// Runs the cases in order, each with `run`, which prints the case's lines and gives its outcome. A case whose child is not
+/// gone (see `Outcome::child_gone`) ends the run, so the cases after it do not start. Gives where the run stopped, or
+/// `None` when every case ran.
 fn run_cases<'a>(
     cases: &'a [&'a str],
     mut run: impl FnMut(&'a str) -> Outcome,
 ) -> Option<Halt<'a>> {
     for (position, &case) in cases.iter().enumerate() {
-        if !run(case).child_gone() {
+        let outcome = run(case);
+        if !outcome.child_gone() {
             let not_run = cases.get(position + 1..).unwrap_or_default();
             return Some(Halt {
                 after: case,
+                outcome,
                 not_run,
             });
         }
@@ -1487,8 +1508,9 @@ fn existing_heaps_on_this_pc() {
     });
     if let Some(halt) = halt {
         print_line(format_args!(
-            "--- stopped after {}: its process may still run on the card, so no later case starts",
-            halt.after
+            "--- stopped after {}: {}, so no later case starts",
+            halt.after,
+            halt.outcome.stop_reason()
         ));
         if !halt.not_run.is_empty() {
             print_line(format_args!("--- not run: {}", halt.not_run.join(" ")));
@@ -1496,13 +1518,17 @@ fn existing_heaps_on_this_pc() {
     }
 }
 
-/// The stand-in that the tests of `run_child` run as a child: this test binary, which ends with code 7 or sleeps past any
-/// limit, as `STAND_IN` says. Unset, it does nothing, so a normal run passes it.
+/// The stand-in that the tests of `run_child` run as a child: this test binary, which ends with code 7, ends as a child
+/// whose card may still be busy does, or sleeps past any limit, as `STAND_IN` says. Unset, it does nothing, so a normal run
+/// passes it.
 #[test]
 fn stand_in_child() {
     match env::var(STAND_IN).as_deref() {
         Ok("exit") => std::process::exit(7),
         Ok("sleep") => thread::sleep(Duration::from_secs(60)),
+        Ok("card_busy") => {
+            exit_card_busy("the stand-in", &windows::core::Error::from_hresult(E_FAIL))
+        }
         _ => {}
     }
 }
@@ -1521,6 +1547,12 @@ fn stand_in_command(behaviour: &str) -> Command {
 fn a_child_that_ends_is_reported_with_its_code() {
     let outcome = run_child(&mut stand_in_command("exit"), Duration::from_secs(60));
     assert_eq!(outcome, Outcome::Exited(7));
+}
+
+#[test]
+fn a_child_that_ends_for_a_busy_card_exits_with_the_card_busy_code() {
+    let outcome = run_child(&mut stand_in_command("card_busy"), Duration::from_secs(60));
+    assert_eq!(outcome, Outcome::Exited(CARD_BUSY_EXIT));
 }
 
 #[test]
@@ -1688,6 +1720,48 @@ fn a_child_is_known_gone_only_when_it_exited_or_its_kill_confirmed_it() {
 }
 
 #[test]
+fn a_child_that_ends_with_the_card_busy_code_is_not_gone() {
+    assert!(!Outcome::Exited(CARD_BUSY_EXIT).child_gone());
+    // A panic exits with 101, and that child is gone, as before.
+    assert!(Outcome::Exited(101).child_gone());
+}
+
+#[test]
+fn a_child_that_ends_with_the_card_busy_code_ends_the_run() {
+    let cases = ["one", "two", "three"];
+    let mut started = Vec::new();
+    let halt = run_cases(&cases, |case| {
+        started.push(case);
+        match case {
+            "one" => Outcome::Exited(CARD_BUSY_EXIT),
+            _ => Outcome::Exited(0),
+        }
+    });
+    assert_eq!(started, ["one"]);
+    let halt = halt.expect("the run stops after the card-busy child");
+    assert_eq!(halt.after, "one");
+    assert_eq!(halt.outcome, Outcome::Exited(CARD_BUSY_EXIT));
+    assert_eq!(halt.not_run, ["two", "three"]);
+}
+
+#[test]
+fn a_run_that_stops_says_what_became_of_the_child() {
+    assert_eq!(
+        Outcome::Exited(CARD_BUSY_EXIT).stop_reason(),
+        "the child ended without releasing buffers the card may still use"
+    );
+    let limit = Duration::from_secs(300);
+    assert_eq!(
+        Outcome::TimedOut {
+            limit,
+            kill: Kill::StillThere,
+        }
+        .stop_reason(),
+        "its process may still run on the card"
+    );
+}
+
+#[test]
 fn a_case_whose_child_may_still_run_ends_the_run_before_the_next_case() {
     let cases = ["one", "two", "three", "four"];
     let limit = Duration::from_secs(300);
@@ -1713,6 +1787,10 @@ fn a_case_whose_child_may_still_run_ends_the_run_before_the_next_case() {
         halt,
         Some(Halt {
             after: "two",
+            outcome: Outcome::TimedOut {
+                limit,
+                kill: Kill::StillThere,
+            },
             not_run: &["three", "four"],
         })
     );
@@ -1920,7 +1998,7 @@ impl Gated {
         if unsafe { self.gate.GetCompletedValue() } == 0 {
             // SAFETY: the gate is live.
             if let Err(error) = unsafe { self.gate.Signal(1) } {
-                abort_card_busy("the gate did not open", &error);
+                exit_card_busy("the gate did not open", &error);
             }
         }
     }
@@ -1935,7 +2013,7 @@ impl Drop for Gated {
                 .fence
                 .SetEventOnCompletion(self.gpu.next, HANDLE::default())
         } {
-            abort_card_busy("the wait for the queue failed", &error);
+            exit_card_busy("the wait for the queue failed", &error);
         }
     }
 }
