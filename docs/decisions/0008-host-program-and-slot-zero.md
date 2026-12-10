@@ -1,0 +1,50 @@
+# 0008. Host program and slot zero
+
+- Status: accepted
+- Date: 2026-12-10
+
+## Context
+
+Windows gives each module's per-thread data a slot. An executable built to assume slot 0 reads its data there without looking at its index. Before this change, slot 0 belonged to `retax.exe`, and the program got a later slot from its helper DLL. Such a program read retax's data and crashed at random. The spec is `docs/specs/2026-12-10-program-tls-slot.md`, the plan is `docs/plans/2026-12-10-program-tls-slot.md`, and the ledger `docs/plans/2026-12-10-program-tls-slot.progress.md` holds the rulings made while building it.
+
+## Decision
+
+`retax run` starts a host program in place of a second copy of `retax.exe`. The host holds the program's per-thread data, so Windows gives it slot 0. The host loads retax's code from a DLL.
+
+- **The host.** `retax-loader` writes `retax-host.exe` into the run folder (`host.rs`). It is an x64 console program with two sections. `.text` holds 73 bytes of code and its unwind data. `.data` holds the TLS directory, the index, one relocation block, the imports, the names, the DLL's full path and the program's per-thread data. It asks for the base `0x7_0000_0000`, and it has `DYNAMIC_BASE`, so Windows may move it. Its stack reserve is 1 MiB, the same as `retax.exe`'s.
+- **Loading the DLL.** The host imports three functions from `KERNEL32.dll` and no others. Its code calls `LoadLibraryExW` with the full path of `retax_child.dll` and flags `0x900`. Those flags search only the DLL's own folder and System32. The code then calls `GetProcAddress` for `retax_child_main`, calls it, and exits with its result. If the DLL or the export is missing, the host exits with 5 (`HOST_LOAD_FAILED`). When that happens and the child wrote no `loaded` line, `retax run` reports `error: cannot load retax_child.dll`.
+- **The DLL.** `retax_child.dll` is built beside `retax.exe` from the same crate, as the library target `retax_child`. `retax_child_main` reads the `run-child` arguments from the host's command line. It then does what the child did before.
+- **A missing DLL.** `retax run` checks that `retax_child.dll` is a file beside `retax.exe`. It does this before it makes the run folder. If the file is missing, `retax run` prints `error: retax_child.dll is missing beside retax.exe` and exits 1.
+- **The program's address.** The parent computes the program's per-thread data at the program's preferred base. The loader then reserves the program at that base first, before the stand-ins and the DLLs. If the base is not a multiple of 64 KiB, or the memory there is not free, the run is refused. The message names the address.
+- **Slot zero.** For a program with per-thread data, the loader writes 0 into its index. It makes no helper DLL for the program. Then `check_slot_zero` checks the host, before any program code runs. It refuses the run unless:
+  - the host's headers can be read, and the host has a TLS directory;
+  - the host's index is 0;
+  - the host's zero fill is 0. A zero fill would make the block longer than the data that the check compares, so the check refuses such a host. retax writes no zero fill;
+  - the host's data is as long as the program's data, and slot 0 on this thread holds the same bytes.
+- **No per-thread data.** The host has no TLS directory. The program still runs at its preferred base.
+- **Read or parse errors.** The parent computes the data only when it can read and parse the program. Otherwise the host has no TLS directory, and the child reports the refusal as before. See the open item below.
+- **Other DLLs.** DLLs beside the program keep their helper DLLs. `retax run-child` stays in `retax.exe` with the helper slot. Only the tests call it, and `retax run` never does.
+- **ADR 0003.** Two things in it are replaced. The program's per-thread data comes from the host's slot 0, not from a helper DLL. The program is placed at its preferred base.
+- **Thread routines.** retax's TLS callback in `retax-loader` (`threads.rs`, in `.CRT$XLB`) is unchanged. It now sits in the DLL, which links `retax-loader`.
+
+Rejected:
+
+- A separate crate for the DLL. A binary cannot depend on a cdylib on stable cargo.
+- A library named `retax`. Its `.pdb` would collide with the one for `retax.exe`.
+- A TLS-callback stub in the host that jumps into the DLL. It needs a patched callback and more unsafe code.
+- A host with a fixed base and no relocations. It fails under a mandatory ASLR policy.
+- The host reserving the program's address before it loads the DLL. It needs more machine code, and the refusal that names the address covers the case.
+
+## Consequences
+
+- **Search folders.** The host runs from the run folder. So Windows' application folder for DLL searches is that temp folder, not retax's folder. `retax_child.dll` is loaded by its full path with flags `0x900`. Neither the run folder, the current folder nor the program's folder is searched for it. The helper DLLs have an empty import directory, so they search for nothing. A planted `retax_child.dll` in the current or the program's folder is not loaded. A test checks this.
+- **Long paths.** A DLL path over `MAX_PATH` (260 characters) may fail to load. The host has no long-path manifest. Then the run reports `cannot load retax_child.dll`. `host_exe` accepts paths of up to 32,767 UTF-16 units.
+- **The run folder holds an executable.** The trust note of ADR 0003 extends to it. Unlike a helper DLL, the host is not held open and read back before it starts. Security software that blocks it makes the write or the start fail, and the run is refused with a message.
+- **Two reads.** The parent and the child each read the program. If the per-thread data differs between the two reads, the slot check refuses the run.
+- **Open: a read error in the parent.** When the parent cannot read the program, it writes a host with no TLS directory, and it does not report its error. If the child can read the program and the program has per-thread data, the child refuses it with `the host has no per-thread data`. That message can mislead. A program that the child cannot read gets the child's own read error, as before. The fix is for the parent to report its read error. That would also change the output for an unreadable program: the `program was not started` line would no longer print. It is not made yet.
+- **Detach order.** At `ExitProcess`, DLLs loaded after `retax_child.dll` may detach before retax forwards the end calls. An example is a system DLL that the program imports. Where Windows calls an executable's own TLS callback at exit is not documented. The `exit_process` test and the existing `retax run` tests pass.
+- **Rust start-up does not run in the DLL.** A panic in the DLL still exits with 101. Its message names the thread `<unnamed>`, though. A stack overflow prints no line. The exit code still shows a crash.
+- **Relocation.** `retax run` always places the program at its preferred base. So `test-titles/basic` check 7 requires that base. The program's own relocation is now covered only by the loader's tests. DLLs beside the program are still relocated, and `basic` check 18 covers them. `basic` also knows about the host: checks 14 and 22 walk the stack back into `retax_child.dll`.
+- **Stack and imports.** A test checks that `retax.exe` and `retax_child.dll` import only system DLLs. Another checks that `retax.exe` reserves the same stack as the host.
+- **Tests build the DLL.** `cargo test` does not put `retax_child.dll` beside `retax.exe`. The test helper builds it in the same profile, next to `retax.exe`.
+- **Assumption.** Windows gives an executable slot 0 when it has per-thread data. No public page says so. It was seen on Windows 11 build 26300. Each run with per-thread data checks it.

@@ -2,6 +2,7 @@
 
 - Status: accepted
 - Date: 2026-12-09
+- Partly superseded by 0008: the child and the program's per-thread data
 
 ## Context
 
