@@ -1,16 +1,18 @@
 //! The path rule of the title drive. A path is on the drive when it starts with `G:`, in either case, after an optional
-//! `\\?\`. Windows normalizes it, so that `..` cannot go above the root of the drive, and what follows `G:\` is a path
-//! in the program's folder.
+//! prefix: `\\?\` or `\\.\` with `\` or `/` in any mix, or `\??\`. Windows normalizes it, so that `..` cannot go above
+//! the root of the drive, and what follows `G:\` is a path in the program's folder.
 
 use std::ptr::null_mut;
 
 use windows_sys::Win32::Storage::FileSystem::GetFullPathNameW;
 
 const BACKSLASH: u16 = b'\\' as u16;
-const VERBATIM: [u16; 4] = [BACKSLASH, BACKSLASH, b'?' as u16, BACKSLASH];
+const SLASH: u16 = b'/' as u16;
+const QUESTION: u16 = b'?' as u16;
+const DOT: u16 = b'.' as u16;
 
-/// How many units settle whether a path is on the drive: those of `\\?\` and of `G:`.
-const START: usize = VERBATIM.len() + 2;
+/// How many units settle whether a path is on the drive: the four of a prefix, and the two of `G:`.
+const START: usize = 4 + 2;
 
 /// Where a path leads.
 #[derive(Debug, PartialEq, Eq)]
@@ -26,7 +28,7 @@ pub enum Route {
 /// Where `path` leads. `path` has no NUL, and `folder`, the program's folder, is absolute and has no `\` at its end.
 #[must_use]
 pub fn route(path: &[u16], folder: &[u16]) -> Route {
-    let path = without_verbatim(path);
+    let path = without_prefix(path);
     if after_drive(path).is_none() {
         return Route::Windows;
     }
@@ -39,10 +41,6 @@ pub fn route(path: &[u16], folder: &[u16]) -> Route {
 /// # Safety
 ///
 /// `path` must be null, or point to a string that ends with a NUL or has at least `START` units.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the stand-ins, not yet written, call it")
-)]
 pub(crate) unsafe fn on_title_drive(path: *const u16) -> bool {
     if path.is_null() {
         return false;
@@ -56,7 +54,7 @@ pub(crate) unsafe fn on_title_drive(path: *const u16) -> bool {
             break;
         }
     }
-    after_drive(without_verbatim(&start)).is_some()
+    after_drive(without_prefix(&start)).is_some()
 }
 
 /// `on_title_drive` for a path of bytes. The units that decide are ASCII, which every code page writes the same way.
@@ -64,10 +62,6 @@ pub(crate) unsafe fn on_title_drive(path: *const u16) -> bool {
 /// # Safety
 ///
 /// `path` must be null, or point to a string that ends with a NUL or has at least `START` bytes.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the stand-ins, not yet written, call it")
-)]
 pub(crate) unsafe fn on_title_drive_narrow(path: *const u8) -> bool {
     if path.is_null() {
         return false;
@@ -80,12 +74,28 @@ pub(crate) unsafe fn on_title_drive_narrow(path: *const u8) -> bool {
             break;
         }
     }
-    after_drive(without_verbatim(&start)).is_some()
+    after_drive(without_prefix(&start)).is_some()
 }
 
-/// `path` without one leading `\\?\`.
-fn without_verbatim(path: &[u16]) -> &[u16] {
-    path.strip_prefix(&VERBATIM).unwrap_or(path)
+/// `path` without one leading prefix: `\\?\` or `\\.\`, with `\` or `/` in any mix, or `\??\`.
+fn without_prefix(path: &[u16]) -> &[u16] {
+    match path {
+        [first, second, mark, last, rest @ ..]
+            if is_separator(*first)
+                && is_separator(*second)
+                && (*mark == QUESTION || *mark == DOT)
+                && is_separator(*last) =>
+        {
+            rest
+        }
+        [BACKSLASH, QUESTION, QUESTION, BACKSLASH, rest @ ..] => rest,
+        _ => path,
+    }
+}
+
+/// Whether `unit` is `\` or `/`.
+fn is_separator(unit: u16) -> bool {
+    unit == BACKSLASH || unit == SLASH
 }
 
 /// What follows the `G:` or `g:` that `path` starts with, if it starts so.
@@ -133,8 +143,30 @@ mod tests {
     use super::*;
 
     /// Paths on the title drive, and paths that are not.
-    const ON_DRIVE: [&str; 6] = [r"G:\a", "g:/a", r"\\?\G:\a", "G:a", r"G:\..\a", r"G:\"];
-    const NOT_ON_DRIVE: [&str; 6] = [r"C:\a", r"GG:\a", r"\\.\G:\a", r"\??\G:\a", "", "G"];
+    const ON_DRIVE: [&str; 11] = [
+        r"G:\a",
+        "g:/a",
+        r"\\?\G:\a",
+        "G:a",
+        r"G:\..\a",
+        r"G:\",
+        "//?/G:/a",
+        r"\\?/G:/a",
+        r"\\.\G:\a",
+        "//./G:/a",
+        r"\??\G:\a",
+    ];
+    const NOT_ON_DRIVE: [&str; 9] = [
+        r"C:\a",
+        r"GG:\a",
+        r"\\.\pipe\a",
+        r"\\.\NUL",
+        r"\\?\C:\a",
+        r"\\localhost\G$\a",
+        "/??/G:/a",
+        "",
+        "G",
+    ];
 
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().collect()
