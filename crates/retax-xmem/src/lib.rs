@@ -29,7 +29,7 @@ pub use checks::{AllocationHooks, Stop};
 pub use pages::Failed;
 
 use alloc::{stop, with_memory};
-use checks::{MEM_64K_PAGES, Request, virtual_alloc_request};
+use checks::{Request, physical_pages_flags, virtual_alloc_request};
 use os::WindowsOs;
 use pages::Pages;
 
@@ -141,8 +141,9 @@ impl PageTester {
 const WINDOWS_PAGE: usize = 0x1000;
 
 /// `XMemVirtualAlloc`. A reservation of 64 KB pages without commit is one that physical pages can be mapped into. Every
-/// other request goes to `VirtualAlloc`, with the program's protection unchanged. A value that is not understood, or a
-/// commit inside a mappable reservation, stops the program. Gives null when the request fails, with the last error set.
+/// other request goes to `VirtualAlloc`, with the program's protection less its graphics access bits. A value that is
+/// not understood, or a commit inside a mappable reservation, stops the program. Gives null when the request fails, with
+/// the last error set.
 ///
 /// # Safety
 ///
@@ -164,7 +165,10 @@ pub unsafe extern "system" fn x_mem_virtual_alloc(
                     .map(|base| Ok(with_exposed_provenance_mut(base)))
             }
             // The lock is held across the check and the call, so that no reservation is made between them.
-            Request::Plain { windows_type } => with_memory(|memory| {
+            Request::Plain {
+                windows_type,
+                windows_protect,
+            } => with_memory(|memory| {
                 let commits = (windows_type & MEM_COMMIT) != 0;
                 if commits && address != 0 && memory.pages.overlaps_mappable(address, size) {
                     return Err(Failed::Stop(Stop {
@@ -176,8 +180,10 @@ pub unsafe extern "system" fn x_mem_virtual_alloc(
                 }
                 // SAFETY: the caller says that the program may change the memory at `address`. A commit in a mappable
                 // reservation was stopped above, and Windows refuses to reserve over one.
-                Ok(unsafe { os::virtual_alloc(address, size, windows_type, protect) })
+                Ok(unsafe { os::virtual_alloc(address, size, windows_type, windows_protect) })
             }),
+            // Large-page memory comes in step 2 of the plan. Until then such a request is refused.
+            Request::Large { .. } => Err(Failed::Refused), // step 2
         });
     match finish(result, Err(ERROR_INVALID_PARAMETER)) {
         Ok(block) => block,
@@ -189,7 +195,7 @@ pub unsafe extern "system" fn x_mem_virtual_alloc(
 }
 
 /// `XMemAllocatePhysicalPages`: puts the numbers of `*count` new pages in `numbers`, all or none. `*count` stays as it
-/// is on success and is set to 0 on failure. Flags other than `MEM_64K_PAGES` stop the program.
+/// is on success and is set to 0 on failure. Flags that are not in `checks::PAGE_FLAGS` stop the program.
 ///
 /// # Safety
 ///
@@ -201,12 +207,7 @@ pub unsafe extern "system" fn x_mem_allocate_physical_pages(
     count: *mut usize,
     numbers: *mut usize,
 ) -> i32 {
-    if flags != MEM_64K_PAGES {
-        let refused = Stop {
-            function: "XMemAllocatePhysicalPages",
-            argument: "flags",
-            value: u64::from(flags),
-        };
+    if let Err(refused) = physical_pages_flags(flags) {
         return finish(Err(Failed::Stop(refused)), 0);
     }
     if count.is_null() {

@@ -6,17 +6,33 @@ use std::fmt;
 
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_LARGE_PAGES, MEM_RESERVE, PAGE_EXECUTE, PAGE_EXECUTE_READ,
-    PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_NOCACHE,
-    PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOMBINE, PAGE_WRITECOPY,
+    PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GRAPHICS_COHERENT, PAGE_GRAPHICS_EXECUTE,
+    PAGE_GRAPHICS_EXECUTE_READ, PAGE_GRAPHICS_EXECUTE_READWRITE, PAGE_GRAPHICS_NOACCESS,
+    PAGE_GRAPHICS_NOCACHE, PAGE_GRAPHICS_READONLY, PAGE_GRAPHICS_READWRITE, PAGE_GUARD,
+    PAGE_NOACCESS, PAGE_NOCACHE, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOMBINE, PAGE_WRITECOPY,
 };
 
 use crate::{HOOKS_EXPORT, HOOKS_LEN};
 
 /// `MEM_TOP_DOWN`. `windows-sys` gives it only under `Win32_System_SystemServices`, which this crate does not enable.
 pub(crate) const MEM_TOP_DOWN: u32 = 0x0010_0000;
-/// The console's `MEM_64K_PAGES`: `MEM_LARGE_PAGES` with `MEM_PHYSICAL` (`0x0040_0000`). A request has all of these
-/// bits or none of them.
+/// The console's `MEM_64K_PAGES`: `MEM_LARGE_PAGES` with `MEM_PHYSICAL` (`0x0040_0000`). A 64 KB request has both bits,
+/// and a large-page request has `MEM_LARGE_PAGES` alone.
 pub(crate) const MEM_64K_PAGES: u32 = MEM_LARGE_PAGES | 0x0040_0000;
+/// The graphics access bits: the eight `PAGE_GRAPHICS_*` values of the Windows SDK, from `0x800` to `0x40000`. The
+/// console accepts them, and they are never given to Windows.
+pub(crate) const PAGE_GRAPHICS_BITS: u32 = PAGE_GRAPHICS_NOACCESS
+    | PAGE_GRAPHICS_READONLY
+    | PAGE_GRAPHICS_READWRITE
+    | PAGE_GRAPHICS_EXECUTE
+    | PAGE_GRAPHICS_EXECUTE_READ
+    | PAGE_GRAPHICS_EXECUTE_READWRITE
+    | PAGE_GRAPHICS_COHERENT
+    | PAGE_GRAPHICS_NOCACHE;
+/// The `XMemVirtualAlloc` console options that are accepted and ignored. `0` is the value of an ordinary call.
+pub(crate) const CONSOLE_FLAGS: [u32; 7] = [0, 0x3, 0x21, 0x23, 0x181, 0x183, 0x283];
+/// The first arguments of `XMemAllocatePhysicalPages` that are accepted. Each gives 64 KB pages.
+pub(crate) const PAGE_FLAGS: [u32; 4] = [MEM_64K_PAGES, 0x180, 0x280, 0x380];
 
 /// A value this crate does not understand. The command prints it and ends the program.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,10 +122,17 @@ pub(crate) enum Request {
         /// The protection of the pages mapped into the reservation.
         protect: u32,
     },
-    /// An ordinary Windows allocation, with the allocation type to give Windows.
+    /// An ordinary Windows allocation, with the allocation type and the protection to give Windows.
     Plain {
         /// The allocation type, without the console's 64 KB flag.
         windows_type: u32,
+        /// The protection to give Windows, without the graphics access bits.
+        windows_protect: u32,
+    },
+    /// A large-page allocation: normal pages on a 2 MB boundary, with the protection to give Windows.
+    Large {
+        /// The protection to give Windows, without the graphics access bits.
+        windows_protect: u32,
     },
 }
 
@@ -127,15 +150,22 @@ pub(crate) fn virtual_alloc_request(
     };
     let known_bits = MEM_COMMIT | MEM_RESERVE | MEM_TOP_DOWN | MEM_64K_PAGES;
     let pages = allocation_type & MEM_64K_PAGES;
+    let large = pages == MEM_LARGE_PAGES;
     let reserve_or_commit = (allocation_type & (MEM_COMMIT | MEM_RESERVE)) != 0;
     let whole_pages = pages == 0 || pages == MEM_64K_PAGES;
-    if (allocation_type & !known_bits) != 0 || !reserve_or_commit || !whole_pages {
+    // The large page bit alone is a large-page request, and it must come with exactly reserve and commit.
+    let accepted_type = if large {
+        allocation_type == (MEM_COMMIT | MEM_RESERVE | MEM_LARGE_PAGES)
+    } else {
+        (allocation_type & !known_bits) == 0 && reserve_or_commit && whole_pages
+    };
+    if !accepted_type {
         return Err(refuse("type", allocation_type));
     }
-    if console_flags != 0 {
+    if !CONSOLE_FLAGS.contains(&console_flags) {
         return Err(refuse("flags", console_flags));
     }
-    let base = protect & !(PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE);
+    let base = protect & !(PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE | PAGE_GRAPHICS_BITS);
     if !matches!(
         base,
         PAGE_NOACCESS
@@ -149,7 +179,10 @@ pub(crate) fn virtual_alloc_request(
     ) {
         return Err(refuse("protect", protect));
     }
-    if pages == MEM_64K_PAGES && (allocation_type & MEM_COMMIT) == 0 {
+    let windows_protect = protect & !PAGE_GRAPHICS_BITS;
+    if large {
+        Ok(Request::Large { windows_protect })
+    } else if pages == MEM_64K_PAGES && (allocation_type & MEM_COMMIT) == 0 {
         Ok(Request::Mappable {
             top_down: (allocation_type & MEM_TOP_DOWN) != 0,
             protect: map_protection(protect)?,
@@ -157,14 +190,15 @@ pub(crate) fn virtual_alloc_request(
     } else {
         Ok(Request::Plain {
             windows_type: allocation_type & !MEM_64K_PAGES,
+            windows_protect,
         })
     }
 }
 
 /// The protection that the pages mapped into a reservation get, from the protection that `XMemVirtualAlloc` was given.
-/// `PAGE_NOCACHE` and `PAGE_WRITECOMBINE` are removed. The `Stop` names `XMemVirtualAlloc`.
+/// `PAGE_NOCACHE`, `PAGE_WRITECOMBINE` and the graphics access bits are removed. The `Stop` names `XMemVirtualAlloc`.
 pub(crate) fn map_protection(protect: u32) -> Result<u32, Stop> {
-    let base = protect & !(PAGE_NOCACHE | PAGE_WRITECOMBINE);
+    let base = protect & !(PAGE_NOCACHE | PAGE_WRITECOMBINE | PAGE_GRAPHICS_BITS);
     match base {
         PAGE_NOACCESS | PAGE_READONLY | PAGE_READWRITE => Ok(base),
         _ => Err(Stop {
@@ -172,6 +206,19 @@ pub(crate) fn map_protection(protect: u32) -> Result<u32, Stop> {
             argument: "protect",
             value: u64::from(protect),
         }),
+    }
+}
+
+/// Checks the first argument of an `XMemAllocatePhysicalPages` call. The `Stop` names `XMemAllocatePhysicalPages`.
+pub(crate) fn physical_pages_flags(flags: u32) -> Result<(), Stop> {
+    if PAGE_FLAGS.contains(&flags) {
+        Ok(())
+    } else {
+        Err(Stop {
+            function: "XMemAllocatePhysicalPages",
+            argument: "flags",
+            value: u64::from(flags),
+        })
     }
 }
 
@@ -213,24 +260,28 @@ mod tests {
                 MEM_COMMIT,
                 Request::Plain {
                     windows_type: MEM_COMMIT,
+                    windows_protect: PAGE_READWRITE,
                 },
             ),
             (
                 MEM_RESERVE,
                 Request::Plain {
                     windows_type: MEM_RESERVE,
+                    windows_protect: PAGE_READWRITE,
                 },
             ),
             (
                 MEM_COMMIT | MEM_RESERVE,
                 Request::Plain {
                     windows_type: MEM_COMMIT | MEM_RESERVE,
+                    windows_protect: PAGE_READWRITE,
                 },
             ),
             (
                 MEM_RESERVE | MEM_TOP_DOWN,
                 Request::Plain {
                     windows_type: MEM_RESERVE | MEM_TOP_DOWN,
+                    windows_protect: PAGE_READWRITE,
                 },
             ),
             // 64 KB pages with commit are an ordinary allocation, and the console flag is removed.
@@ -238,12 +289,14 @@ mod tests {
                 MEM_COMMIT | MEM_64K_PAGES,
                 Request::Plain {
                     windows_type: MEM_COMMIT,
+                    windows_protect: PAGE_READWRITE,
                 },
             ),
             (
                 MEM_COMMIT | MEM_RESERVE | MEM_64K_PAGES,
                 Request::Plain {
                     windows_type: MEM_COMMIT | MEM_RESERVE,
+                    windows_protect: PAGE_READWRITE,
                 },
             ),
             (
@@ -340,7 +393,8 @@ mod tests {
                 assert_eq!(
                     virtual_alloc_request(MEM_COMMIT, 0, protect),
                     Ok(Request::Plain {
-                        windows_type: MEM_COMMIT
+                        windows_type: MEM_COMMIT,
+                        windows_protect: protect,
                     }),
                     "protect {protect:#x}"
                 );
@@ -357,7 +411,8 @@ mod tests {
             PAGE_GUARD,
             PAGE_NOCACHE | PAGE_WRITECOMBINE,
             0x0800,
-            PAGE_READWRITE | 0x0001_0000,
+            PAGE_READWRITE | 0x0008_0000,
+            0x2000,
         ];
         for protect in cases {
             assert_eq!(
@@ -449,7 +504,8 @@ mod tests {
             PAGE_EXECUTE_WRITECOPY,
             PAGE_NOACCESS | PAGE_READONLY,
             PAGE_READWRITE | PAGE_GUARD,
-            PAGE_NOACCESS | 0x0800,
+            PAGE_NOACCESS | 0x0008_0000,
+            0x0800,
         ];
         for protect in cases {
             assert_eq!(
@@ -530,5 +586,160 @@ mod tests {
             AllocationHooks::from_export(&[], |_| true),
             Err(refusal.to_string())
         );
+    }
+
+    /// The eight graphics access bits, as the Windows SDK names them.
+    const GRAPHICS: [u32; 8] = [
+        PAGE_GRAPHICS_NOACCESS,
+        PAGE_GRAPHICS_READONLY,
+        PAGE_GRAPHICS_READWRITE,
+        PAGE_GRAPHICS_EXECUTE,
+        PAGE_GRAPHICS_EXECUTE_READ,
+        PAGE_GRAPHICS_EXECUTE_READWRITE,
+        PAGE_GRAPHICS_COHERENT,
+        PAGE_GRAPHICS_NOCACHE,
+    ];
+
+    #[test]
+    fn the_graphics_access_bits_are_0x7f800() {
+        assert_eq!(PAGE_GRAPHICS_BITS, 0x0007_F800);
+    }
+
+    #[test]
+    fn listed_console_flags_are_accepted() {
+        for flags in [0, 0x3, 0x21, 0x23, 0x181, 0x183, 0x283] {
+            assert_eq!(
+                virtual_alloc_request(MEM_COMMIT, flags, PAGE_READWRITE),
+                Ok(Request::Plain {
+                    windows_type: MEM_COMMIT,
+                    windows_protect: PAGE_READWRITE,
+                }),
+                "flags {flags:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn unlisted_console_flags_are_refused() {
+        for flags in [0x1, 0x2, 0x22, 0x180, 0x383, 0x8000_0000] {
+            assert_eq!(
+                virtual_alloc_request(MEM_COMMIT, flags, PAGE_READWRITE),
+                Err(Stop {
+                    function: "XMemVirtualAlloc",
+                    argument: "flags",
+                    value: u64::from(flags),
+                }),
+                "flags {flags:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_large_page_bit_needs_reserve_and_commit_together() {
+        assert_eq!(
+            virtual_alloc_request(
+                MEM_COMMIT | MEM_RESERVE | MEM_LARGE_PAGES,
+                0,
+                PAGE_READWRITE
+            ),
+            Ok(Request::Large {
+                windows_protect: PAGE_READWRITE,
+            })
+        );
+        let refused = [
+            MEM_RESERVE | MEM_LARGE_PAGES,
+            MEM_COMMIT | MEM_LARGE_PAGES,
+            MEM_COMMIT | MEM_RESERVE | MEM_LARGE_PAGES | MEM_TOP_DOWN,
+            MEM_LARGE_PAGES,
+        ];
+        for allocation_type in refused {
+            assert_eq!(
+                virtual_alloc_request(allocation_type, 0, PAGE_READWRITE),
+                Err(Stop {
+                    function: "XMemVirtualAlloc",
+                    argument: "type",
+                    value: u64::from(allocation_type),
+                }),
+                "type {allocation_type:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn graphics_bits_are_removed_from_an_accepted_protection() {
+        for bit in GRAPHICS {
+            let protect = PAGE_READWRITE | bit;
+            assert_eq!(
+                virtual_alloc_request(MEM_COMMIT, 0, protect),
+                Ok(Request::Plain {
+                    windows_type: MEM_COMMIT,
+                    windows_protect: PAGE_READWRITE,
+                }),
+                "protect {protect:#x}"
+            );
+            let guarded = PAGE_READONLY | PAGE_GUARD | bit;
+            assert_eq!(
+                virtual_alloc_request(MEM_COMMIT, 0, guarded),
+                Ok(Request::Plain {
+                    windows_type: MEM_COMMIT,
+                    windows_protect: PAGE_READONLY | PAGE_GUARD,
+                }),
+                "protect {guarded:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn graphics_bits_alone_are_refused() {
+        for bit in GRAPHICS {
+            assert_eq!(
+                virtual_alloc_request(MEM_COMMIT, 0, bit),
+                Err(Stop {
+                    function: "XMemVirtualAlloc",
+                    argument: "protect",
+                    value: u64::from(bit),
+                }),
+                "protect {bit:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mappable_protection_drops_graphics_bits() {
+        for bit in GRAPHICS {
+            let protect = PAGE_READWRITE | bit;
+            assert_eq!(
+                virtual_alloc_request(MEM_RESERVE | MEM_64K_PAGES, 0, protect),
+                Ok(Request::Mappable {
+                    top_down: false,
+                    protect: PAGE_READWRITE,
+                }),
+                "protect {protect:#x}"
+            );
+            let mapped = PAGE_NOACCESS | bit;
+            assert_eq!(
+                map_protection(mapped),
+                Ok(PAGE_NOACCESS),
+                "protect {mapped:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn physical_page_flags_are_the_listed_four() {
+        for flags in [MEM_64K_PAGES, 0x180, 0x280, 0x380] {
+            assert_eq!(physical_pages_flags(flags), Ok(()), "flags {flags:#x}");
+        }
+        for flags in [0, MEM_PHYSICAL, 0x480, 0x181] {
+            assert_eq!(
+                physical_pages_flags(flags),
+                Err(Stop {
+                    function: "XMemAllocatePhysicalPages",
+                    argument: "flags",
+                    value: u64::from(flags),
+                }),
+                "flags {flags:#x}"
+            );
+        }
     }
 }
