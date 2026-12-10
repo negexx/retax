@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
-//! The checks on the values that the console memory functions receive, and the reading of a program's allocation
-//! hooks export. This module makes no Windows calls.
+//! The checks on the values that the console memory functions receive, and the parsing of the bytes of a program's
+//! allocation hooks export. This module makes no Windows calls.
 
 use std::fmt;
 
@@ -49,7 +49,7 @@ pub struct AllocationHooks {
 }
 
 impl AllocationHooks {
-    /// Reads the hooks export of a program. `bytes` holds the export's [`HOOKS_LEN`] bytes, and `is_code` tells
+    /// Parses the hooks export of a program from `bytes`, which holds the export's [`HOOKS_LEN`] bytes. `is_code` tells
     /// whether an address is in the program's own executable code. Two zero addresses mean the program has no hooks.
     ///
     /// # Errors

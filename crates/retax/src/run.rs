@@ -417,9 +417,10 @@ fn install_xmem(loaded: &Loaded) -> Result<(), String> {
         }
         None => None,
     };
-    // SAFETY: `from_export` found each address of `hooks` in the executable code of this program's image, which is never
-    // unmapped. That they are functions with the signatures of `XMemAlloc` and `XMemFree` is what the program says by
-    // exporting the table. retax cannot check that, and accepts it as it does the entry point in `run_program`.
+    // SAFETY: `from_export` found each address of `hooks` in the executable code of this program's image, and retax
+    // never unmaps it. That they are functions with the signatures of `XMemAlloc` and `XMemFree` is what the program
+    // says by exporting the table. retax cannot check that, so it accepts it, as it accepts the entry point in
+    // `run_program`.
     unsafe { retax_xmem::install(hooks, stop_program) }
 }
 

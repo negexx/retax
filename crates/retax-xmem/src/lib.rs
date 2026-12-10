@@ -300,7 +300,9 @@ pub unsafe extern "system" fn x_mem_map_physical_pages_scatter(
 
 /// The `VirtualFree` of a program. In a mappable reservation, `MEM_DECOMMIT` unmaps the pages of the range, and
 /// `MEM_RELEASE` unmaps all of them and releases the reservation. Every other address goes to Windows, and a default
-/// block that Windows releases is forgotten. Gives 0 on failure, with the last error set.
+/// block that Windows releases is forgotten. An address inside a mappable reservation is refused with any free type
+/// other than `MEM_DECOMMIT` or `MEM_RELEASE`, and `MEM_RELEASE` there is refused with a size that is not 0. Gives 0 on
+/// failure, with the last error set: `ERROR_INVALID_PARAMETER` for a refusal.
 ///
 /// # Safety
 ///

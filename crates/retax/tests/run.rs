@@ -1,12 +1,12 @@
 //! End-to-end tests for `retax run`. Each test runs the built `retax` on a program in its own folder. Most write a
-//! hand-made program with the builder in this file. The failure tests change a copy of the test program that
-//! `test_program()` builds. No program binary is in the repository, and no game file is read.
+//! hand-made program with `common::program`, the builder in `tests/common/mod.rs`. The failure tests change a copy of
+//! the test program that `test_program()` builds. No program binary is in the repository, and no game file is read.
 
 #![allow(
     clippy::arithmetic_side_effects,
     clippy::expect_used,
     clippy::indexing_slicing,
-    reason = "the program builder writes fixed offsets into a buffer it sizes itself, and the helpers fail the test with a panic when a setup step fails"
+    reason = "the program builder in `tests/common` writes fixed offsets into a buffer it sizes itself, and the helpers fail the test with a panic when a setup step fails"
 )]
 
 mod common;
