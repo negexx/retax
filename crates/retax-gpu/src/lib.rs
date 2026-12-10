@@ -10,7 +10,10 @@
 mod adapter;
 mod device;
 mod kind;
+mod list;
 mod object;
+mod queue;
+mod resource;
 mod stop;
 
 pub use adapter::{AMD_VENDOR_ID, AdapterInfo, DeviceChoice, NO_AMD_CARD, pick_amd};

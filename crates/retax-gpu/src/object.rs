@@ -2,9 +2,10 @@
 //! shape, followed by a reference count and the PC interface the object stands for.
 
 use std::ffi::c_void;
+use std::ptr::{self, null_mut};
 use std::sync::atomic::{AtomicU32, Ordering, fence};
 
-use windows::core::GUID;
+use windows::core::{GUID, Interface};
 
 use crate::kind::{self, Kind};
 use crate::stop::stop;
@@ -65,10 +66,7 @@ pub(crate) struct Header {
 #[repr(C)]
 pub(crate) struct Wrapped<T> {
     header: Header,
-    #[allow(
-        dead_code,
-        reason = "held so that dropping the block releases the PC object; no method reads it yet"
-    )]
+    /// Dropping the block releases the PC object.
     pub(crate) pc: T,
 }
 
@@ -91,6 +89,77 @@ pub(crate) fn wrap<T>(kind: Kind, pc: T) -> *mut c_void {
 unsafe fn free_wrapped<T>(header: *mut Header) {
     // SAFETY: `wrap::<T>` made this pointer from a `Box<Wrapped<T>>`, whose first field is the header.
     drop(unsafe { Box::from_raw(header.cast::<Wrapped<T>>()) });
+}
+
+/// What a stop says when `method` is passed an object that is not one retax made as a `what`.
+pub(crate) fn not_made_message(method: &str, what: &str) -> String {
+    format!("{method} was passed an object that retax did not make as a {what}")
+}
+
+/// The PC interface behind `object`, which the program passed to `method`; `None` for null. It stops unless retax made
+/// `object` as a `kind`.
+///
+/// # Safety
+///
+/// `object` must be null or point to a readable pointer, and an object that begins with the table of `kind` must be one
+/// that `wrap` made, alive for `'a`. `T` must be the type retax wraps for `kind`.
+pub(crate) unsafe fn pc_of<'a, T>(object: *mut c_void, kind: Kind, method: &str) -> Option<&'a T> {
+    if object.is_null() {
+        return None;
+    }
+    // SAFETY: `object` is not null, so it points to a readable pointer. The read does not assume alignment.
+    let table = unsafe { object.cast::<*const Table>().read_unaligned() };
+    if !ptr::eq(table, kind::table_of(kind)) {
+        stop(&not_made_message(method, kind.name()));
+    }
+    // SAFETY: the table is `kind`'s, so `wrap` made this block as a `Wrapped<T>`, and it is alive for `'a`. Only its
+    // reference count is ever written, and that is atomic.
+    let block = unsafe { &*object.cast::<Wrapped<T>>() };
+    Some(&block.pc)
+}
+
+/// As `pc_of`, for the object a method is called on, which cannot be null.
+///
+/// # Safety
+///
+/// As `pc_of`.
+pub(crate) unsafe fn this_of<'a, T>(this: *mut c_void, kind: Kind, method: &str) -> &'a T {
+    // SAFETY: the caller keeps the contract of `pc_of`.
+    match unsafe { pc_of(this, kind, method) } {
+        Some(pc) => pc,
+        None => stop(&not_made_message(method, kind.name())),
+    }
+}
+
+/// As `pc_of`, giving the pointer the PC takes in the place of `object`: null for null.
+///
+/// # Safety
+///
+/// As `pc_of`.
+pub(crate) unsafe fn pc_pointer<T: Interface>(
+    object: *mut c_void,
+    kind: Kind,
+    method: &str,
+) -> *mut c_void {
+    // SAFETY: the caller keeps the contract of `pc_of`.
+    let pc = unsafe { pc_of::<T>(object, kind, method) };
+    pc.map_or(null_mut(), Interface::as_raw)
+}
+
+/// A copy of the `count` elements at `first`, so that the program's array stays as it is. A null `first` gives none.
+///
+/// # Safety
+///
+/// `first` must be null or valid for reading `count` elements, and a `T` must own nothing, as the copy shares it with
+/// the program.
+pub(crate) unsafe fn copied<T>(first: *const T, count: u32) -> Vec<T> {
+    if first.is_null() {
+        return Vec::new();
+    }
+    (0..count as usize)
+        // SAFETY: `index` is under `count`, so the element is readable. The read does not assume alignment.
+        .map(|index| unsafe { first.wrapping_add(index).read_unaligned() })
+        .collect()
 }
 
 /// Stops unless `riid` names one of the `accepted` interfaces, which are those of the object `method` is about to

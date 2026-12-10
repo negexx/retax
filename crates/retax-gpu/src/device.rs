@@ -2,11 +2,19 @@
 
 use std::ffi::c_void;
 use std::io::{self, Write};
+use std::ptr::null_mut;
 use std::sync::OnceLock;
 
 use windows::Win32::Foundation::{S_FALSE, S_OK};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
-use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device, ID3D12Device11};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_CLEAR_VALUE, D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_QUEUE_DESC,
+    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_FENCE_FLAGS, D3D12_HEAP_FLAGS,
+    D3D12_HEAP_PROPERTIES, D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_STATES, D3D12CreateDevice, ID3D12CommandAllocator, ID3D12CommandQueue,
+    ID3D12DescriptorHeap, ID3D12Device, ID3D12Device11, ID3D12Fence, ID3D12GraphicsCommandList,
+    ID3D12Resource,
+};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS,
     DXGI_ERROR_NOT_FOUND, IDXGIAdapter1, IDXGIFactory4,
@@ -27,6 +35,13 @@ static CHOICE: OnceLock<DeviceChoice> = OnceLock::new();
 pub(crate) static DEVICE_TABLE: Table = object::table(&[
     (1, object::add_ref as *const ()),
     (2, object::release as *const ()),
+    (8, create_command_queue as *const ()),
+    (9, create_command_allocator as *const ()),
+    (12, create_command_list as *const ()),
+    (14, create_descriptor_heap as *const ()),
+    (20, create_render_target_view as *const ()),
+    (27, create_committed_resource as *const ()),
+    (36, create_fence as *const ()),
 ]);
 
 /// The functions of `LIBRARY` that retax answers: each name with the address of its stand-in.
@@ -168,6 +183,246 @@ pub unsafe fn create_device(
             result
         }
     }
+}
+
+/// Makes an object of `kind` with `create`, which calls the PC method for the interface ID it gets, and writes retax's
+/// own object to `object`. A null `object` is passed to the PC as it is, and nothing is wrapped. An interface other
+/// than `T` stops the run.
+///
+/// # Safety
+///
+/// `riid` must be null or point to a `GUID`, and `object` must be null or valid for writing a pointer. `create` must
+/// either leave the pointer it gets or, with success, write a new reference to a `T` there.
+unsafe fn make<T: Interface>(
+    kind: Kind,
+    method: &str,
+    riid: *const GUID,
+    object: *mut *mut c_void,
+    create: impl FnOnce(*const GUID, *mut *mut c_void) -> HRESULT,
+) -> HRESULT {
+    // SAFETY: the caller gives a null `riid` or one that points to a `GUID`.
+    unsafe { object::check_interface(riid, &[T::IID], method) };
+    if object.is_null() {
+        return create(&T::IID, null_mut());
+    }
+    let mut pc = null_mut();
+    let result = create(&T::IID, &raw mut pc);
+    if result.is_ok() && !pc.is_null() {
+        // SAFETY: the caller says that this is a new reference to a `T`, which is owned from here on.
+        let pc = unsafe { T::from_raw(pc) };
+        // SAFETY: `object` is not null, so the caller says it is valid for writing.
+        unsafe { object.write(object::wrap(kind, pc)) };
+    }
+    result
+}
+
+/// The PC device behind `this`.
+///
+/// # Safety
+///
+/// As `object::pc_of`.
+unsafe fn pc_of_device<'a>(this: *mut c_void, method: &str) -> &'a ID3D12Device {
+    // SAFETY: the caller keeps the contract, and a device wraps an `ID3D12Device`.
+    unsafe { object::this_of(this, Kind::Device, method) }
+}
+
+/// Source: observed: the PC position, and a queue description laid out as on the PC.
+///
+/// # Safety
+///
+/// `this` is an object retax made, and the other arguments are as the PC method asks.
+unsafe extern "system" fn create_command_queue(
+    this: *mut c_void,
+    desc: *const D3D12_COMMAND_QUEUE_DESC,
+    riid: *const GUID,
+    queue: *mut *mut c_void,
+) -> HRESULT {
+    const METHOD: &str = "device method 8";
+    // SAFETY: the program passes the object it calls the method on.
+    let device = unsafe { pc_of_device(this, METHOD) };
+    let create = |riid: *const GUID, out: *mut *mut c_void| {
+        let call = Interface::vtable(device).CreateCommandQueue;
+        // SAFETY: `device` is live, and the other pointers are the program's or `make`'s own.
+        unsafe { call(device.as_raw(), desc, riid, out) }
+    };
+    // SAFETY: `riid` and `queue` are as the PC method asks, and `create` asks the PC for that interface.
+    unsafe { make::<ID3D12CommandQueue>(Kind::CommandQueue, METHOD, riid, queue, create) }
+}
+
+/// Source: observed: the PC position.
+///
+/// # Safety
+///
+/// As `create_command_queue`.
+unsafe extern "system" fn create_command_allocator(
+    this: *mut c_void,
+    kind: D3D12_COMMAND_LIST_TYPE,
+    riid: *const GUID,
+    allocator: *mut *mut c_void,
+) -> HRESULT {
+    const METHOD: &str = "device method 9";
+    // SAFETY: the program passes the object it calls the method on.
+    let device = unsafe { pc_of_device(this, METHOD) };
+    let create = |riid: *const GUID, out: *mut *mut c_void| {
+        let call = Interface::vtable(device).CreateCommandAllocator;
+        // SAFETY: `device` is live, and the other pointers are `make`'s own.
+        unsafe { call(device.as_raw(), kind, riid, out) }
+    };
+    // SAFETY: `riid` and `allocator` are as the PC method asks, and `create` asks the PC for that interface.
+    unsafe {
+        make::<ID3D12CommandAllocator>(Kind::CommandAllocator, METHOD, riid, allocator, create)
+    }
+}
+
+/// Source: assumed from PC `ID3D12Device::CreateCommandList`, position 12.
+///
+/// # Safety
+///
+/// As `create_command_queue`.
+unsafe extern "system" fn create_command_list(
+    this: *mut c_void,
+    node_mask: u32,
+    kind: D3D12_COMMAND_LIST_TYPE,
+    allocator: *mut c_void,
+    initial_state: *mut c_void,
+    riid: *const GUID,
+    list: *mut *mut c_void,
+) -> HRESULT {
+    const METHOD: &str = "device method 12";
+    // SAFETY: the program passes the object it calls the method on.
+    let device = unsafe { pc_of_device(this, METHOD) };
+    // SAFETY: the program passes a command allocator it got from retax, or null.
+    let allocator = unsafe {
+        object::pc_pointer::<ID3D12CommandAllocator>(allocator, Kind::CommandAllocator, METHOD)
+    };
+    // retax makes no pipeline state objects yet, so one that is given is not its own.
+    if !initial_state.is_null() {
+        stop(&object::not_made_message(METHOD, "pipeline state"));
+    }
+    let create = |riid: *const GUID, out: *mut *mut c_void| {
+        let call = Interface::vtable(device).CreateCommandList;
+        // SAFETY: `device` is live, `allocator` is a PC allocator or null, and a null pipeline state is allowed.
+        unsafe {
+            call(
+                device.as_raw(),
+                node_mask,
+                kind,
+                allocator,
+                null_mut(),
+                riid,
+                out,
+            )
+        }
+    };
+    // SAFETY: `riid` and `list` are as the PC method asks, and `create` asks the PC for that interface.
+    unsafe { make::<ID3D12GraphicsCommandList>(Kind::CommandList, METHOD, riid, list, create) }
+}
+
+/// Source: observed: the PC position, and a heap description laid out as on the PC.
+///
+/// # Safety
+///
+/// As `create_command_queue`.
+unsafe extern "system" fn create_descriptor_heap(
+    this: *mut c_void,
+    desc: *const D3D12_DESCRIPTOR_HEAP_DESC,
+    riid: *const GUID,
+    heap: *mut *mut c_void,
+) -> HRESULT {
+    const METHOD: &str = "device method 14";
+    // SAFETY: the program passes the object it calls the method on.
+    let device = unsafe { pc_of_device(this, METHOD) };
+    let create = |riid: *const GUID, out: *mut *mut c_void| {
+        let call = Interface::vtable(device).CreateDescriptorHeap;
+        // SAFETY: `device` is live, and the other pointers are the program's or `make`'s own.
+        unsafe { call(device.as_raw(), desc, riid, out) }
+    };
+    // SAFETY: `riid` and `heap` are as the PC method asks, and `create` asks the PC for that interface.
+    unsafe { make::<ID3D12DescriptorHeap>(Kind::DescriptorHeap, METHOD, riid, heap, create) }
+}
+
+/// Source: assumed from PC `ID3D12Device::CreateRenderTargetView`, position 20.
+///
+/// # Safety
+///
+/// As `create_command_queue`.
+unsafe extern "system" fn create_render_target_view(
+    this: *mut c_void,
+    resource: *mut c_void,
+    desc: *const D3D12_RENDER_TARGET_VIEW_DESC,
+    view: D3D12_CPU_DESCRIPTOR_HANDLE,
+) {
+    const METHOD: &str = "device method 20";
+    // SAFETY: the program passes the object it calls the method on.
+    let device = unsafe { pc_of_device(this, METHOD) };
+    // SAFETY: the program passes a resource it got from retax, or null.
+    let resource =
+        unsafe { object::pc_pointer::<ID3D12Resource>(resource, Kind::Resource, METHOD) };
+    let call = Interface::vtable(device).CreateRenderTargetView;
+    // SAFETY: `device` is live, `resource` is a PC resource or null, and the rest is as the program passed it.
+    unsafe { call(device.as_raw(), resource, desc, view) };
+}
+
+/// Source: assumed from PC `ID3D12Device::CreateCommittedResource`, position 27.
+///
+/// # Safety
+///
+/// As `create_command_queue`.
+unsafe extern "system" fn create_committed_resource(
+    this: *mut c_void,
+    heap: *const D3D12_HEAP_PROPERTIES,
+    heap_flags: D3D12_HEAP_FLAGS,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+    clear_value: *const D3D12_CLEAR_VALUE,
+    riid: *const GUID,
+    resource: *mut *mut c_void,
+) -> HRESULT {
+    const METHOD: &str = "device method 27";
+    // SAFETY: the program passes the object it calls the method on.
+    let device = unsafe { pc_of_device(this, METHOD) };
+    let create = |riid: *const GUID, out: *mut *mut c_void| {
+        let call = Interface::vtable(device).CreateCommittedResource;
+        // SAFETY: `device` is live, and the other pointers are the program's or `make`'s own.
+        unsafe {
+            call(
+                device.as_raw(),
+                heap,
+                heap_flags,
+                desc,
+                state,
+                clear_value,
+                riid,
+                out,
+            )
+        }
+    };
+    // SAFETY: `riid` and `resource` are as the PC method asks, and `create` asks the PC for that interface.
+    unsafe { make::<ID3D12Resource>(Kind::Resource, METHOD, riid, resource, create) }
+}
+
+/// Source: assumed from PC `ID3D12Device::CreateFence`, position 36.
+///
+/// # Safety
+///
+/// As `create_command_queue`.
+unsafe extern "system" fn create_fence(
+    this: *mut c_void,
+    value: u64,
+    flags: D3D12_FENCE_FLAGS,
+    riid: *const GUID,
+    fence: *mut *mut c_void,
+) -> HRESULT {
+    const METHOD: &str = "device method 36";
+    // SAFETY: the program passes the object it calls the method on.
+    let device = unsafe { pc_of_device(this, METHOD) };
+    let create = |riid: *const GUID, out: *mut *mut c_void| {
+        let call = Interface::vtable(device).CreateFence;
+        // SAFETY: `device` is live, and the other pointers are `make`'s own.
+        unsafe { call(device.as_raw(), value, flags, riid, out) }
+    };
+    // SAFETY: `riid` and `fence` are as the PC method asks, and `create` asks the PC for that interface.
+    unsafe { make::<ID3D12Fence>(Kind::Fence, METHOD, riid, fence, create) }
 }
 
 #[cfg(test)]

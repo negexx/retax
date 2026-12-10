@@ -13,13 +13,20 @@
 
 use std::ffi::c_void;
 use std::io::{self, Write};
+use std::mem::ManuallyDrop;
 use std::process::{self, Command};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::AtomicU32;
 
 use retax_gpu::{DeviceChoice, amd_adapter_present, create_device, functions, set_stop_hook};
 use windows::Win32::Foundation::LUID;
-use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Device11, ID3D12Fence};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE,
+    D3D12_FENCE_FLAGS, D3D12_RESOURCE_ALIASING_BARRIER, D3D12_RESOURCE_BARRIER,
+    D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_TYPE, D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+    D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_UAV_BARRIER, ID3D12CommandAllocator,
+    ID3D12Device, ID3D12Device11, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource,
+};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS,
     DXGI_ERROR_NOT_FOUND, IDXGIFactory4,
@@ -48,6 +55,116 @@ fn create(riid: *const GUID) -> *mut c_void {
     assert_eq!(result.0, 0);
     assert!(!device.is_null());
     device
+}
+
+/// The method at `position` of the table that `object` points to, with the signature `F`.
+///
+/// # Safety
+///
+/// `object` must be a live object that retax made, and `F` the signature of its method at `position`.
+unsafe fn method_as<F: Copy>(object: *mut c_void, position: usize) -> F {
+    // SAFETY: the object begins with the pointer to its table of 512 methods.
+    let table = unsafe { object.cast::<*const [usize; 512]>().read() };
+    // SAFETY: that table is a static array.
+    let table = unsafe { &*table };
+    // SAFETY: the caller gives the signature of that method, which is the size of an address.
+    unsafe { std::mem::transmute_copy(&table[position]) }
+}
+
+type CreateFence = unsafe extern "system" fn(
+    *mut c_void,
+    u64,
+    D3D12_FENCE_FLAGS,
+    *const GUID,
+    *mut *mut c_void,
+) -> HRESULT;
+
+/// Asks `device` for a fence with the interface `riid`.
+fn create_fence(device: *mut c_void, riid: *const GUID) -> *mut c_void {
+    let mut fence = null_mut();
+    // SAFETY: position 36 of a device is `CreateFence`.
+    let create: CreateFence = unsafe { method_as(device, 36) };
+    // SAFETY: the device is live, `riid` points to an interface ID, and `fence` is a local.
+    let result = unsafe { create(device, 0, D3D12_FENCE_FLAG_NONE, riid, &raw mut fence) };
+    assert_eq!(result.0, 0);
+    fence
+}
+
+/// Asks `device` for a command list that starts with `pipeline` set.
+fn create_list(device: *mut c_void, pipeline: *mut c_void) -> *mut c_void {
+    let mut allocator = null_mut();
+    // SAFETY: position 9 of a device is `CreateCommandAllocator`.
+    let create_allocator: unsafe extern "system" fn(
+        *mut c_void,
+        D3D12_COMMAND_LIST_TYPE,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT = unsafe { method_as(device, 9) };
+    // SAFETY: the device is live, and the pointers live across the call.
+    let result = unsafe {
+        create_allocator(
+            device,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            &ID3D12CommandAllocator::IID,
+            &raw mut allocator,
+        )
+    };
+    assert_eq!(result.0, 0);
+
+    let mut list = null_mut();
+    // SAFETY: position 12 of a device is `CreateCommandList`.
+    let create: unsafe extern "system" fn(
+        *mut c_void,
+        u32,
+        D3D12_COMMAND_LIST_TYPE,
+        *mut c_void,
+        *mut c_void,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT = unsafe { method_as(device, 12) };
+    // SAFETY: the device and the allocator are live, and the pointers live across the call.
+    let result = unsafe {
+        create(
+            device,
+            0,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            allocator,
+            pipeline,
+            &ID3D12GraphicsCommandList::IID,
+            &raw mut list,
+        )
+    };
+    assert_eq!(result.0, 0);
+    list
+}
+
+/// A retax object in the place where a PC structure holds a resource, as a program fills it in.
+fn as_resource(object: *mut c_void) -> ManuallyDrop<Option<ID3D12Resource>> {
+    // SAFETY: both are one pointer wide, and the value is never used as an interface nor dropped.
+    unsafe { std::mem::transmute(object) }
+}
+
+/// Records `barrier` in `list`.
+fn record(list: *mut c_void, barrier: &D3D12_RESOURCE_BARRIER) {
+    // SAFETY: position 26 of a command list is `ResourceBarrier`.
+    let record: unsafe extern "system" fn(*mut c_void, u32, *const D3D12_RESOURCE_BARRIER) =
+        unsafe { method_as(list, 26) };
+    // SAFETY: the list is open, and the one barrier lives across the call.
+    unsafe { record(list, 1, barrier) };
+}
+
+/// Records one barrier of the type `kind` whose resource is `object`.
+fn record_barrier(list: *mut c_void, kind: D3D12_RESOURCE_BARRIER_TYPE, object: *mut c_void) {
+    let barrier = D3D12_RESOURCE_BARRIER {
+        Type: kind,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: as_resource(object),
+            }),
+        },
+        ..Default::default()
+    };
+    record(list, &barrier);
 }
 
 /// Makes a device for `riid` and gives it back. In a child, a stop means the interface is not accepted.
@@ -155,6 +272,59 @@ fn child() {
             };
             let _ = serialize();
         }
+        "fence as a barrier's resource" => {
+            let device = create(&ID3D12Device::IID);
+            let fence = create_fence(device, &ID3D12Fence::IID);
+            let list = create_list(device, null_mut());
+            record_barrier(list, D3D12_RESOURCE_BARRIER_TYPE_UAV, fence);
+        }
+        "fence as an aliasing barrier's second resource" => {
+            let device = create(&ID3D12Device::IID);
+            let fence = create_fence(device, &ID3D12Fence::IID);
+            let list = create_list(device, null_mut());
+            let barrier = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Aliasing: ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                        pResourceBefore: as_resource(null_mut()),
+                        pResourceAfter: as_resource(fence),
+                    }),
+                },
+                ..Default::default()
+            };
+            record(list, &barrier);
+        }
+        "unknown barrier type" => {
+            let device = create(&ID3D12Device::IID);
+            let list = create_list(device, null_mut());
+            record_barrier(list, D3D12_RESOURCE_BARRIER_TYPE(3), null_mut());
+        }
+        "unknown fence interface" => {
+            let device = create(&ID3D12Device::IID);
+            create_fence(device, &ID3D12Resource::IID);
+        }
+        "initial pipeline state" => {
+            let device = create(&ID3D12Device::IID);
+            let fence = create_fence(device, &ID3D12Fence::IID);
+            create_list(device, fence);
+        }
+        "fence as a device" => {
+            let device = create(&ID3D12Device::IID);
+            let fence = create_fence(device, &ID3D12Fence::IID);
+            // SAFETY: position 36 of a device is `CreateFence`.
+            let create: CreateFence = unsafe { method_as(device, 36) };
+            let mut other = null_mut();
+            // SAFETY: the object passed first is checked before anything else is done with it.
+            let _ = unsafe {
+                create(
+                    fence,
+                    0,
+                    D3D12_FENCE_FLAG_NONE,
+                    &ID3D12Fence::IID,
+                    &raw mut other,
+                )
+            };
+        }
         other => panic!("unknown case {other}"),
     }
 }
@@ -245,6 +415,55 @@ fn serializing_a_root_signature_stops_for_now() {
         "serialize",
         "error: D3D12SerializeVersionedRootSignature is not implemented
 ",
+    );
+}
+
+#[test]
+fn a_barrier_on_an_object_that_is_not_a_resource_stops() {
+    assert_stops(
+        "fence as a barrier's resource",
+        "error: command list method 26 was passed an object that retax did not make as a resource\n",
+    );
+}
+
+#[test]
+fn both_resources_of_an_aliasing_barrier_are_checked() {
+    assert_stops(
+        "fence as an aliasing barrier's second resource",
+        "error: command list method 26 was passed an object that retax did not make as a resource\n",
+    );
+}
+
+#[test]
+fn a_barrier_of_an_unknown_type_stops() {
+    assert_stops(
+        "unknown barrier type",
+        "error: command list method 26 was passed a barrier of type 3, which is not implemented\n",
+    );
+}
+
+#[test]
+fn an_unknown_interface_of_a_new_object_stops() {
+    // The ID of `ID3D12Resource` in `d3d12.h`.
+    assert_stops(
+        "unknown fence interface",
+        "error: device method 36 was asked for interface 696442BE-A72E-4059-BC79-5B5C98040FAD, which retax does not make\n",
+    );
+}
+
+#[test]
+fn an_initial_pipeline_state_retax_did_not_make_stops() {
+    assert_stops(
+        "initial pipeline state",
+        "error: device method 12 was passed an object that retax did not make as a pipeline state\n",
+    );
+}
+
+#[test]
+fn a_method_called_on_another_kind_of_object_stops() {
+    assert_stops(
+        "fence as a device",
+        "error: device method 36 was passed an object that retax did not make as a device\n",
     );
 }
 

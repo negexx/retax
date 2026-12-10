@@ -3,18 +3,45 @@
 use std::ptr;
 
 use crate::device::DEVICE_TABLE;
+use crate::list::COMMAND_LIST_TABLE;
 use crate::object::Table;
+use crate::queue::COMMAND_QUEUE_TABLE;
+use crate::resource::{
+    COMMAND_ALLOCATOR_TABLE, DESCRIPTOR_HEAP_TABLE, FENCE_TABLE, RESOURCE_TABLE,
+};
 
 /// A kind of object retax makes.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     Device,
+    CommandQueue,
+    CommandAllocator,
+    CommandList,
+    DescriptorHeap,
+    Resource,
+    Fence,
 }
 
 impl Kind {
+    const ALL: [Kind; 7] = [
+        Kind::Device,
+        Kind::CommandQueue,
+        Kind::CommandAllocator,
+        Kind::CommandList,
+        Kind::DescriptorHeap,
+        Kind::Resource,
+        Kind::Fence,
+    ];
+
     pub(crate) fn name(self) -> &'static str {
         match self {
             Kind::Device => "device",
+            Kind::CommandQueue => "command queue",
+            Kind::CommandAllocator => "command allocator",
+            Kind::CommandList => "command list",
+            Kind::DescriptorHeap => "descriptor heap",
+            Kind::Resource => "resource",
+            Kind::Fence => "fence",
         }
     }
 }
@@ -23,12 +50,18 @@ impl Kind {
 pub(crate) fn table_of(kind: Kind) -> *const Table {
     match kind {
         Kind::Device => &raw const DEVICE_TABLE,
+        Kind::CommandQueue => &raw const COMMAND_QUEUE_TABLE,
+        Kind::CommandAllocator => &raw const COMMAND_ALLOCATOR_TABLE,
+        Kind::CommandList => &raw const COMMAND_LIST_TABLE,
+        Kind::DescriptorHeap => &raw const DESCRIPTOR_HEAP_TABLE,
+        Kind::Resource => &raw const RESOURCE_TABLE,
+        Kind::Fence => &raw const FENCE_TABLE,
     }
 }
 
 /// The kind whose method table is `table`, if retax made that table.
 pub(crate) fn of_table(table: *const Table) -> Option<Kind> {
-    [Kind::Device]
+    Kind::ALL
         .into_iter()
         .find(|&kind| ptr::eq(table_of(kind), table))
 }
@@ -40,7 +73,14 @@ pub(crate) fn stop_message(kind: Kind, position: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Kind, stop_message};
+    use super::{Kind, of_table, stop_message, table_of};
+
+    #[test]
+    fn each_kind_has_a_table_of_its_own() {
+        for kind in Kind::ALL {
+            assert_eq!(of_table(table_of(kind)), Some(kind));
+        }
+    }
 
     #[test]
     fn a_stop_names_the_object_and_the_position() {
