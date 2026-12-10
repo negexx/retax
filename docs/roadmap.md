@@ -25,7 +25,7 @@ In rough order. Each line says what done means for the stage.
 - **4. Console memory library:** `xmem.dll`. Issue [6](https://github.com/negexx/retax/issues/6), pull request [10](https://github.com/negexx/retax/pull/10).
 - **5. Graphics, first draw:** one triangle drawn through the console calls. Issue [7](https://github.com/negexx/retax/issues/7), pull request [11](https://github.com/negexx/retax/pull/11).
 - **6. Console GPU memory setup and what the card can read.** Issue [12](https://github.com/negexx/retax/issues/12). Pull request [13](https://github.com/negexx/retax/pull/13). See [ADR 0007](decisions/0007-gpu-reads-program-memory.md).
-- **7. Host program: the program's per-thread data in slot 0.** Issue [14](https://github.com/negexx/retax/issues/14). Pull request: this branch, not yet numbered. See [ADR 0008](decisions/0008-host-program-and-slot-zero.md).
+- **7. Host program: the program's per-thread data in slot 0.** Issue [14](https://github.com/negexx/retax/issues/14). Pull request [15](https://github.com/negexx/retax/pull/15). See [ADR 0008](decisions/0008-host-program-and-slot-zero.md).
 
 ## Next
 
