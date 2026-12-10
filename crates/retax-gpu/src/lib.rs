@@ -13,6 +13,7 @@ mod child;
 mod device;
 mod kind;
 mod list;
+mod memory;
 mod object;
 mod pipeline;
 mod queue;
