@@ -136,6 +136,42 @@ unsafe extern "system" fn copy_texture_region(
     }
 }
 
+/// Replaces the retax resources that `barrier` names with the PC ones, in the members that its type says the union holds.
+/// A barrier of another type stops the run, because nothing in its union can be swapped.
+///
+/// # Safety
+///
+/// The members of `barrier` that its type names are null or hold pointers that the program passed as resources.
+unsafe fn swap_barrier(barrier: &mut D3D12_RESOURCE_BARRIER, method: &str) {
+    match barrier.Type {
+        D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
+            // SAFETY: the type says that the union holds a transition.
+            let transition = unsafe { &mut barrier.Anonymous.Transition };
+            // SAFETY: the program filled in the transition's resource.
+            unsafe { swap(&mut transition.pResource, Kind::Resource, method) };
+        }
+        D3D12_RESOURCE_BARRIER_TYPE_ALIASING => {
+            // SAFETY: the type says that the union holds an aliasing barrier.
+            let aliasing = unsafe { &mut barrier.Anonymous.Aliasing };
+            // SAFETY: the program filled in the resource before.
+            unsafe { swap(&mut aliasing.pResourceBefore, Kind::Resource, method) };
+            // SAFETY: the program filled in the resource after.
+            unsafe { swap(&mut aliasing.pResourceAfter, Kind::Resource, method) };
+        }
+        D3D12_RESOURCE_BARRIER_TYPE_UAV => {
+            // SAFETY: the type says that the union holds an unordered access barrier.
+            let uav = unsafe { &mut barrier.Anonymous.UAV };
+            // SAFETY: the program filled in the barrier's resource.
+            unsafe { swap(&mut uav.pResource, Kind::Resource, method) };
+        }
+        // What the union holds is not known, so no object in it could be swapped.
+        other => stop(&format!(
+            "{method} was passed a barrier of type {}, which is not implemented",
+            other.0
+        )),
+    }
+}
+
 /// Source: assumed from PC `ID3D12GraphicsCommandList::ResourceBarrier`, position 26.
 ///
 /// # Safety
@@ -152,33 +188,8 @@ unsafe extern "system" fn resource_barrier(
     // SAFETY: the program passes `count` barriers, and a barrier owns nothing.
     let mut barriers = unsafe { object::copied(barriers, count, METHOD) };
     for barrier in &mut barriers {
-        match barrier.Type {
-            D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
-                // SAFETY: the type says that the union holds a transition.
-                let transition = unsafe { &mut barrier.Anonymous.Transition };
-                // SAFETY: the program filled in the transition's resource.
-                unsafe { swap(&mut transition.pResource, Kind::Resource, METHOD) };
-            }
-            D3D12_RESOURCE_BARRIER_TYPE_ALIASING => {
-                // SAFETY: the type says that the union holds an aliasing barrier.
-                let aliasing = unsafe { &mut barrier.Anonymous.Aliasing };
-                // SAFETY: the program filled in the resource before.
-                unsafe { swap(&mut aliasing.pResourceBefore, Kind::Resource, METHOD) };
-                // SAFETY: the program filled in the resource after.
-                unsafe { swap(&mut aliasing.pResourceAfter, Kind::Resource, METHOD) };
-            }
-            D3D12_RESOURCE_BARRIER_TYPE_UAV => {
-                // SAFETY: the type says that the union holds an unordered access barrier.
-                let uav = unsafe { &mut barrier.Anonymous.UAV };
-                // SAFETY: the program filled in the barrier's resource.
-                unsafe { swap(&mut uav.pResource, Kind::Resource, METHOD) };
-            }
-            // What the union holds is not known, so no object in it could be swapped.
-            other => stop(&format!(
-                "{METHOD} was passed a barrier of type {}, which is not implemented",
-                other.0
-            )),
-        }
+        // SAFETY: the program passes each barrier with retax's resources in the members its type names.
+        unsafe { swap_barrier(barrier, METHOD) };
     }
     // There are no more barriers than `count`, so the length fits.
     let count = u32::try_from(barriers.len()).unwrap_or_default();
@@ -316,4 +327,126 @@ unsafe extern "system" fn om_set_render_targets(
     let call = Interface::vtable(list).OMSetRenderTargets;
     // SAFETY: `list` is live, and the other arguments hold no objects, so they are as the program passed them.
     unsafe { call(list.as_raw(), count, views, single_range, depth_view) };
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ptr::null_mut;
+
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_RESOURCE_ALIASING_BARRIER, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_DESC,
+        D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON,
+        D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12CreateDevice, ID3D12Device, ID3D12Resource,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
+    };
+
+    use super::*;
+
+    /// A PC device on Windows' software device, which makes the resources of the test.
+    fn pc_device() -> ID3D12Device {
+        // SAFETY: the call has no pointer arguments; the binding owns the factory it returns.
+        let factory: IDXGIFactory4 =
+            unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.unwrap();
+        // SAFETY: the factory is live, and the binding passes the interface ID for the type asked for.
+        let warp = unsafe { factory.EnumWarpAdapter::<IDXGIAdapter1>() }.unwrap();
+        let mut device = None;
+        // SAFETY: `warp` is a live adapter, and `device` is a local the binding writes the device to.
+        unsafe { D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_12_0, &raw mut device) }.unwrap();
+        device.unwrap()
+    }
+
+    /// A new buffer of 256 bytes in the default heap.
+    fn pc_resource(device: &ID3D12Device) -> ID3D12Resource {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Alignment: 0,
+            Width: 256,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let mut resource = None;
+        // SAFETY: the device is live, the descriptions live across the call, and no clear value is given.
+        unsafe {
+            device.CreateCommittedResource(
+                &raw const heap,
+                D3D12_HEAP_FLAG_NONE,
+                &raw const desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &raw mut resource,
+            )
+        }
+        .unwrap();
+        resource.unwrap()
+    }
+
+    /// A retax object in the place where a PC structure holds a resource, as a program fills it in.
+    fn as_resource(object: *mut c_void) -> ManuallyDrop<Option<ID3D12Resource>> {
+        // SAFETY: both are one pointer wide, and the value is never used as an interface nor dropped.
+        unsafe { std::mem::transmute(object) }
+    }
+
+    /// The pointer in the place where a PC structure holds a resource.
+    fn address_of(resource: &ManuallyDrop<Option<ID3D12Resource>>) -> *mut c_void {
+        resource.as_ref().map_or(null_mut(), Interface::as_raw)
+    }
+
+    /// An aliasing barrier whose resources are the retax objects `before` and `after`.
+    fn aliasing(before: *mut c_void, after: *mut c_void) -> D3D12_RESOURCE_BARRIER {
+        D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Aliasing: ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                    pResourceBefore: as_resource(before),
+                    pResourceAfter: as_resource(after),
+                }),
+            },
+            ..Default::default()
+        }
+    }
+
+    /// The PC rejects an aliasing barrier on committed resources, which retax can make, so the swap is tested on its own.
+    #[test]
+    fn an_aliasing_barrier_gives_the_pc_resource_of_each_of_its_two_resources() {
+        let device = pc_device();
+        let (before, after) = (pc_resource(&device), pc_resource(&device));
+        let (pc_before, pc_after) = (before.as_raw(), after.as_raw());
+        // Each PC resource is owned by a retax object, as a program holds the resources it gets from retax.
+        let wrapped = [
+            object::wrap(Kind::Resource, before),
+            object::wrap(Kind::Resource, after),
+        ];
+        let mut barrier = aliasing(wrapped[0], wrapped[1]);
+
+        // SAFETY: the barrier is aliasing, and its two resources are the retax objects that the test holds.
+        unsafe { swap_barrier(&mut barrier, "command list method 26") };
+
+        // SAFETY: the type of the barrier is aliasing, so its union holds an aliasing barrier.
+        let fields = unsafe { &barrier.Anonymous.Aliasing };
+        assert_eq!(address_of(&fields.pResourceBefore), pc_before);
+        assert_eq!(address_of(&fields.pResourceAfter), pc_after);
+
+        for wrapped_object in wrapped {
+            let header = wrapped_object.cast::<object::Header>();
+            // SAFETY: the test holds the only reference to each object, and does not use it after giving it back.
+            assert_eq!(unsafe { object::release(header) }, 0);
+        }
+    }
 }

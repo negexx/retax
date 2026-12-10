@@ -8,6 +8,8 @@
 )]
 
 mod adapter;
+#[cfg(test)]
+mod child;
 mod device;
 mod kind;
 mod list;

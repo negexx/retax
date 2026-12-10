@@ -288,3 +288,22 @@ unsafe extern "system" fn stop_at<const N: usize>(
         "method {N} was called on an object retax did not make"
     ));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::child::in_child;
+
+    #[test]
+    fn a_freed_object_leaves_the_live_set() {
+        if in_child("object::tests::a_freed_object_leaves_the_live_set") {
+            return;
+        }
+        let object = wrap(Kind::Fence, ()).cast::<Header>();
+        let address = object.addr();
+        assert!(live().contains(&address));
+        // SAFETY: the test holds the only reference, and does not use `object` after giving it back.
+        assert_eq!(unsafe { release(object) }, 0);
+        assert!(!live().contains(&address));
+    }
+}

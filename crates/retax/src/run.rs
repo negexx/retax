@@ -1279,4 +1279,99 @@ mod tests {
         );
         assert_eq!(good, Ok(Some(b"a".to_vec())));
     }
+
+    /// The environment variable that marks a child process of this test binary. Its value is the folder that the child
+    /// uses. A stop ends the process, so the tests of stops run in a child and read how it ended.
+    const CHILD_FOLDER: &str = "RETAX_RUN_UNIT_CHILD_FOLDER";
+
+    /// Runs the test `name` in a child process of this test binary, with `folder` in `CHILD_FOLDER`. Gives the exit code of
+    /// the child and its stderr. A name that matches no test runs zero tests and passes, so the child must run exactly one.
+    fn run_child(name: &str, folder: &Path) -> (Option<i32>, String) {
+        let output = Command::new(env::current_exe().expect("the path of this test binary"))
+            .args([name, "--exact", "--nocapture"])
+            .env(CHILD_FOLDER, folder)
+            .output()
+            .expect("the child process starts");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("running 1 test\n"),
+            "{name} did not run as exactly one test:\n{stdout}"
+        );
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    }
+
+    #[test]
+    fn a_stop_that_cannot_write_its_status_line_aborts_and_is_a_crash() {
+        if let Some(folder) = env::var_os(CHILD_FOLDER) {
+            // The status file has its `loaded` line, and then the stop's own write fails, because the handle is read-only.
+            let folder = PathBuf::from(folder);
+            let mut status = File::create_new(folder.join(STATUS_FILE)).unwrap();
+            write_status_line(&mut status, "loaded").unwrap();
+            let read_only = File::open(folder.join(STATUS_FILE)).unwrap();
+            let _ = STATUS.set(read_only);
+            stop_program("a stop whose status line cannot be written");
+        }
+        let folder = scratch_dir("stop_read_only_status");
+
+        let (code, stderr) = run_child(
+            "run::tests::a_stop_that_cannot_write_its_status_line_aborts_and_is_a_crash",
+            &folder,
+        );
+
+        assert!(
+            stderr.contains("cannot write the status file"),
+            "exit code {code:?}:\n{stderr}"
+        );
+        let status = fs::read_to_string(folder.join(STATUS_FILE)).unwrap();
+        assert_eq!(status, "loaded\n", "exit code {code:?}");
+        let outcome = classify(&status, code);
+        assert!(
+            matches!(outcome, Outcome::Crashed(_)),
+            "exit code {code:?} gave {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn a_stop_while_a_thread_exits_is_a_stop_with_any_exit_code() {
+        // The stop is the drop of a thread-local value, which runs while the thread exits.
+        struct StopOnDrop;
+
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                stop_program("a stop while a thread exits");
+            }
+        }
+
+        thread_local! {
+            static STOP_ON_DROP: StopOnDrop = const { StopOnDrop };
+        }
+
+        if let Some(folder) = env::var_os(CHILD_FOLDER) {
+            let folder = PathBuf::from(folder);
+            let status = File::create_new(folder.join(STATUS_FILE)).unwrap();
+            let _ = STATUS.set(status.try_clone().unwrap());
+            thread::spawn(|| STOP_ON_DROP.with(|_| {})).join().unwrap();
+        }
+        let folder = scratch_dir("stop_while_a_thread_exits");
+
+        let (code, stderr) = run_child(
+            "run::tests::a_stop_while_a_thread_exits_is_a_stop_with_any_exit_code",
+            &folder,
+        );
+
+        assert!(
+            stderr.contains("error: a stop while a thread exits\n"),
+            "exit code {code:?}:\n{stderr}"
+        );
+        let status = fs::read_to_string(folder.join(STATUS_FILE)).unwrap();
+        assert_eq!(status, "stopped\n", "exit code {code:?}");
+        assert_eq!(
+            classify(&status, code),
+            Outcome::Stopped,
+            "exit code {code:?}"
+        );
+    }
 }

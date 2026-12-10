@@ -513,6 +513,7 @@ mod tests {
 
     use super::{amd_adapter_present, create_device, factory, functions, set_device_choice};
     use crate::DeviceChoice;
+    use crate::child::in_child;
     use crate::object::Wrapped;
     use crate::pipeline::d3d12_serialize_versioned_root_signature;
 
@@ -546,6 +547,9 @@ mod tests {
 
     #[test]
     fn references_taken_and_given_back_by_many_threads_cancel_out() {
+        if in_child("device::tests::references_taken_and_given_back_by_many_threads_cancel_out") {
+            return;
+        }
         let mut device = null_mut();
         // SAFETY: both pointers are to locals of the right types.
         let result =
@@ -578,6 +582,9 @@ mod tests {
 
     #[test]
     fn a_null_result_pointer_gives_s_false() {
+        if in_child("device::tests::a_null_result_pointer_gives_s_false") {
+            return;
+        }
         // SAFETY: a null result pointer is allowed.
         let result =
             unsafe { create_device(DeviceChoice::Software, &ID3D12Device::IID, null_mut()) };
@@ -633,6 +640,9 @@ mod tests {
 
     #[test]
     fn the_console_call_creates_the_device_that_was_chosen_first() {
+        if in_child("device::tests::the_console_call_creates_the_device_that_was_chosen_first") {
+            return;
+        }
         set_device_choice(DeviceChoice::Software);
         set_device_choice(DeviceChoice::Amd);
         let (_, address) = functions()
@@ -664,6 +674,11 @@ mod tests {
 
     #[test]
     fn only_an_amd_card_is_used_when_the_software_device_is_not_asked_for() {
+        if in_child(
+            "device::tests::only_an_amd_card_is_used_when_the_software_device_is_not_asked_for",
+        ) {
+            return;
+        }
         let mut device = null_mut();
         // SAFETY: both pointers are to locals of the right types.
         let result =
@@ -683,6 +698,9 @@ mod tests {
 
     #[test]
     fn a_device_counts_its_references_and_releases_the_pc_device() {
+        if in_child("device::tests::a_device_counts_its_references_and_releases_the_pc_device") {
+            return;
+        }
         let mut device = null_mut();
         // SAFETY: both pointers are to locals of the right types.
         let result = unsafe {
@@ -898,6 +916,11 @@ mod tests {
     /// leave the description naming it, or the second call would pass the PC's own root signature where retax's is expected.
     #[test]
     fn the_pipeline_description_still_names_the_root_signature_after_the_call() {
+        if in_child(
+            "device::tests::the_pipeline_description_still_names_the_root_signature_after_the_call",
+        ) {
+            return;
+        }
         let mut device = null_mut();
         // SAFETY: both pointers are to locals of the right types.
         let result =
