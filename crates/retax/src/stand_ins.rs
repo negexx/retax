@@ -1,7 +1,7 @@
 //! The stand-ins that answer a test program's imports. The ones here return a fixed value, so a program that calls one
 //! shows that the call reached retax. They stand in for the real console libraries, which are not written yet. The rows
-//! of `xmem.dll` and the rows of `VirtualFree` are the exception: they are the functions of `retax-xmem`, which do the
-//! real work. The graphics stand-ins come from `retax_gpu`, and `table` includes them.
+//! of `xmem.dll`, of `VirtualFree` and of `DStorageGetFactory` are the exception: they are the functions of `retax-xmem`
+//! and `retax-dstorage`, which do the real work. The graphics stand-ins come from `retax_gpu`, and `table` includes them.
 
 use retax_loader::{StandIn, Symbol};
 use retax_xmem::{
@@ -120,6 +120,11 @@ pub fn table() -> Vec<StandIn> {
             symbol: Symbol::Name("VirtualFree"),
             address: virtual_free as *const () as usize,
         },
+        StandIn {
+            library: retax_dstorage::LIBRARY,
+            symbol: Symbol::Name("DStorageGetFactory"),
+            address: retax_dstorage::dstorage_get_factory as *const () as usize,
+        },
     ];
     table.extend(graphics());
     table
@@ -236,6 +241,11 @@ mod tests {
                 symbol: Symbol::Name("VirtualFree"),
                 address: virtual_free as *const () as usize,
             },
+            StandIn {
+                library: "XCRDAPI.dll",
+                symbol: Symbol::Name("DStorageGetFactory"),
+                address: retax_dstorage::dstorage_get_factory as *const () as usize,
+            },
         ];
         assert_eq!(table()[..expected.len()], expected);
     }
@@ -256,5 +266,18 @@ mod tests {
             .find(|stand_in| stand_in.symbol == Symbol::Name("D3D12ConfigureVirtualMemoryX"))
             .expect("the table has D3D12ConfigureVirtualMemoryX");
         assert_eq!(stand_in.library, "d3d12_xs.dll");
+    }
+
+    #[test]
+    fn the_storage_factory_function_is_answered_from_the_console_library() {
+        let stand_in = table()
+            .into_iter()
+            .find(|stand_in| stand_in.symbol == Symbol::Name("DStorageGetFactory"))
+            .expect("the table has DStorageGetFactory");
+        assert_eq!(stand_in.library, "XCRDAPI.dll");
+        assert_eq!(
+            stand_in.address,
+            retax_dstorage::dstorage_get_factory as *const () as usize
+        );
     }
 }
