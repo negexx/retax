@@ -40,8 +40,8 @@ fn run_xmem(name: &str, program: &str) -> Output {
     run_title(&root, &title, program, &tmp)
 }
 
-/// Runs `retax run` on `xmem_plain.exe` in a new folder `name`, with `case` as its case. Checks that the run left nothing
-/// in the temp folder and did not change the title folder.
+/// Runs `retax run` on `xmem_plain.exe` in a new folder `name`, with `case` as its case. Checks that the run left
+/// nothing in the temp folder and did not change the title folder.
 fn run_case(name: &str, case: &str) -> Output {
     let (root, title, tmp) = xmem_title(name, "xmem_plain.exe");
     let before = file_bytes(&title);
@@ -67,8 +67,8 @@ fn assert_passed(output: &Output) {
 }
 
 /// Checks a run that stopped at an address, which Windows picks, so only its form is checked. The first error line is
-/// `before`, then hexadecimal digits, then ` is not understood`. The second is `program was stopped`. The exit code is 1
-/// and stdout is empty.
+/// `before`, then hexadecimal digits, then ` is not understood`. The second is `program was stopped`. The exit code
+/// is 1 and stdout is empty.
 fn assert_stopped_at_an_address(output: &Output, before: &str) {
     let text = stderr(output);
     let (line, last) = text
@@ -114,7 +114,7 @@ fn a_program_with_a_hook_outside_its_code_is_not_started() {
 }
 
 #[test]
-fn a_program_without_hooks_gets_the_default_blocks() {
+fn a_program_without_hooks_passes_all_its_checks() {
     assert_passed(&run_xmem("plain", "xmem_plain.exe"));
 }
 

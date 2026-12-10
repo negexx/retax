@@ -1,7 +1,7 @@
 //! The stand-ins that answer a test program's imports. Each one returns a fixed value, so a program that calls it shows
 //! that the call reached retax. They stand in for the real console libraries, which are not written yet. The rows of
-//! `xmem.dll` and the rows of `VirtualFree` are the exception: they are the functions of `retax-xmem`, which do the real
-//! work.
+//! `xmem.dll` and the rows of `VirtualFree` are the exception: they are the functions of `retax-xmem`, which do the
+//! real work.
 
 use retax_loader::{StandIn, Symbol};
 use retax_xmem::{

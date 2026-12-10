@@ -1,10 +1,10 @@
 //! A program with no hooks table, so `XMemAlloc` and `XMemFree` do what the default functions do. It checks the default
 //! blocks, the same blocks through `XMemAlloc` and `XMemFree`, the two functions that need no memory, and the physical
 //! pages: their mapping, unmapping and freeing, `VirtualFree`, and two threads that use pages of their own. It returns
-//! `PASS`, or the number of its first failed check. The variable `RETAX_TEST_XMEM_CASE` names a case, which runs in place
-//! of the checks. Each stopping case calls a function with a value that retax does not understand, which must stop the
-//! program: `free-default`, `flags`, `type`, `protect`, `map-protect` and `commit-inside`. Any other name returns
-//! `UNKNOWN_CASE`.
+//! `PASS`, or the number of its first failed check. The variable `RETAX_TEST_XMEM_CASE` names a case, which runs in
+//! place of the checks. Each stopping case calls a function with a value that retax does not understand, which must
+//! stop the program: `free-default`, `flags`, `type`, `protect`, `map-protect` and `commit-inside`. Any other name
+//! returns `UNKNOWN_CASE`.
 
 #![no_std]
 #![no_main]
@@ -179,12 +179,12 @@ static CASES: [Case; 6] = [
     (COMMIT_INSIDE, commit_inside_case),
 ];
 
-/// Whether `RETAX_TEST_XMEM_CASE` is set. A call with a null buffer and size 0 gives back the size that the value needs,
-/// which is 0 when the variable is not set, and it writes nothing.
+/// Whether `RETAX_TEST_XMEM_CASE` is set. A call with a null buffer and size 0 gives back the size that the value
+/// needs, which is 0 when the variable is not set, and it writes nothing.
 fn case_is_set() -> bool {
     let name = case_variable();
-    // SAFETY: `name` holds the variable's name and ends in a zero, as the call needs. The null buffer of size 0 asks only
-    // for the size, so the call writes nothing.
+    // SAFETY: `name` holds the variable's name and ends in a zero, as the call needs. The null buffer of size 0 asks
+    // only for the size, so the call writes nothing.
     unsafe { GetEnvironmentVariableW(name.as_ptr(), null_mut(), 0) != 0 }
 }
 
@@ -199,8 +199,8 @@ fn case_is(case: &[u8]) -> bool {
 }
 
 /// Whether `block` is non-null, on a multiple of `BOUNDARY`, and holds the bytes written to it. A block of size 0 holds
-/// one byte. The bytes are written and read with volatile accesses, so the loops are not turned into a call to `memset`,
-/// which this no-CRT link does not provide.
+/// one byte. The bytes are written and read with volatile accesses, so the loops are not turned into a call to
+/// `memset`, which this no-CRT link does not provide.
 fn block_works(block: *mut c_void, size: usize) -> bool {
     if block.is_null() || !block.addr().is_multiple_of(BOUNDARY) {
         return false;
@@ -221,20 +221,24 @@ fn block_works(block: *mut c_void, size: usize) -> bool {
 }
 
 /// Checks the blocks that `allocate` gives. A block of 0 bytes and one of 100 bytes must work, and while both are live
-/// they must be at different addresses. `free` must ignore null.
+/// they must be at different addresses. `free` must ignore null, and must release each block: after it, `VirtualQuery`
+/// reports the block's address as free memory.
 fn check_blocks(allocate: Allocate, free: Free) -> bool {
     // SAFETY: `allocate` is one of the allocation functions, which take a size and attributes and read no memory.
     let empty = unsafe { allocate(0, 0) };
     // SAFETY: as above.
     let hundred = unsafe { allocate(100, 0) };
     let works = block_works(empty, 0) && block_works(hundred, 100) && empty != hundred;
-    // SAFETY: `free` ignores null, and each block above was given by `allocate` and is freed once here.
+    // SAFETY: `free` ignores null, and `empty` was given by `allocate` and is freed once here.
     unsafe {
         free(null_mut(), 0);
         free(empty, 0);
-        free(hundred, 0);
     }
-    works
+    let empty_released = state(empty.addr()) == MEM_FREE;
+    // SAFETY: `hundred` was given by `allocate` and is freed once here, and nothing uses it afterwards.
+    unsafe { free(hundred, 0) };
+    let hundred_released = state(hundred.addr()) == MEM_FREE;
+    works && empty_released && hundred_released
 }
 
 /// Whether the transfer succeeds and the tools memory is not available.
@@ -259,8 +263,21 @@ fn peek(address: usize) -> u8 {
     unsafe { read_volatile(with_exposed_provenance_mut(address)) }
 }
 
-/// Reserves `size` bytes that physical pages can be mapped into, with read-write protection, and gives the base. Gives 0
-/// when the reservation fails.
+/// Writes `value` into the `len` bytes from `address`, as `poke` does for each byte. The caller gives memory as for
+/// `poke`.
+fn fill(address: usize, len: usize, value: u8) {
+    for offset in 0..len {
+        poke(address.wrapping_add(offset), value);
+    }
+}
+
+/// Whether the `len` bytes from `address` are all 0. The caller gives memory as for `peek`.
+fn all_zero(address: usize, len: usize) -> bool {
+    (0..len).all(|offset| peek(address.wrapping_add(offset)) == 0)
+}
+
+/// Reserves `size` bytes that physical pages can be mapped into, with read-write protection, and gives the base. Gives
+/// 0 when the reservation fails.
 fn reserve_mappable(size: usize) -> usize {
     // SAFETY: XMemVirtualAlloc with a null address reserves new memory, and writes no memory that the program has.
     let base = unsafe {
@@ -306,7 +323,8 @@ fn map_row(address: usize, numbers: &[usize]) -> usize {
     mapped.expose_provenance()
 }
 
-/// Unmaps `count` pages in a row from `address`, which a null list does. Gives `address`, or 0 when the call is refused.
+/// Unmaps `count` pages in a row from `address`, which a null list does. Gives `address`, or 0 when the call is
+/// refused.
 fn unmap_row(address: usize, count: usize) -> usize {
     // SAFETY: a null list has no numbers for the call to read.
     let unmapped =
@@ -351,8 +369,9 @@ fn state(address: usize) -> u32 {
     if written == 0 { 0 } else { information.state }
 }
 
-/// Check 4: four pages are reserved, three are allocated, and two of them are mapped. Each mapped page is written and read,
-/// at its first byte and its last.
+/// Check 4: four pages are reserved, three are allocated, and two of them are mapped in a row. Each mapped page is
+/// written and read, at its first byte and its last. Then the second page is mapped alone at a third address, and a
+/// byte written there must be read at the second 64 KB of the row.
 fn check_map_row() -> bool {
     let base = reserve_mappable(FOUR_PAGES);
     let Some([first, second, _]) = allocate_pages::<3>() else {
@@ -365,7 +384,15 @@ fn check_map_row() -> bool {
     poke(base, 0xA1);
     poke(next, 0xB2);
     poke(next.wrapping_add(LAST_BYTE), 0xB3);
-    peek(base) == 0xA1 && peek(next) == 0xB2 && peek(next.wrapping_add(LAST_BYTE)) == 0xB3
+    if peek(base) != 0xA1 || peek(next) != 0xB2 || peek(next.wrapping_add(LAST_BYTE)) != 0xB3 {
+        return false;
+    }
+    let third = base.wrapping_add(TWO_PAGES);
+    if map_row(third, &[second]) != third {
+        return false;
+    }
+    poke(third, 0xC4);
+    peek(next) == 0xC4
 }
 
 /// Check 5: one page is mapped at two addresses, and a byte written at one is read at the other, both ways.
@@ -432,8 +459,8 @@ fn check_scatter() -> bool {
     peek(base) == 0x6B && state(next) == MEM_RESERVE
 }
 
-/// Check 9: a call that is refused changes nothing. The refusals are a map of an unallocated number, a map into a plain
-/// block, and a free of an allocated page together with an unallocated one.
+/// Check 9: a call that is refused changes nothing. The refusals are a map of an unallocated number, a scatter with an
+/// unallocated number, a map into a plain block, and a free of an allocated page together with an unallocated one.
 fn check_refusals_change_nothing() -> bool {
     let base = reserve_mappable(FOUR_PAGES);
     let Some([kept]) = allocate_pages::<1>() else {
@@ -445,6 +472,12 @@ fn check_refusals_change_nothing() -> bool {
     }
     poke(base, 0x9A);
     if map_row(next, &[UNALLOCATED]) != 0 || state(next) != MEM_RESERVE {
+        return false;
+    }
+    // A scatter of the held page to `next` and of an unallocated number to `third` is refused, so `next` stays
+    // reserved.
+    let third = base.wrapping_add(TWO_PAGES);
+    if scatter([next, third], [kept, UNALLOCATED]) != 0 || state(next) != MEM_RESERVE {
         return false;
     }
     let plain = plain_block(PAGE);
@@ -461,7 +494,8 @@ fn check_refusals_change_nothing() -> bool {
     peek(base) == 0x9A && free_pages(&[kept]) == 1
 }
 
-/// Check 10: a page freed while it is mapped keeps its bytes, and its number is not given out again until it is unmapped.
+/// Check 10: a page freed while it is mapped keeps its bytes, and its number is not given out again until it is
+/// unmapped.
 fn check_freed_while_mapped() -> bool {
     let base = reserve_mappable(FOUR_PAGES);
     let Some([freed]) = allocate_pages::<1>() else {
@@ -480,8 +514,8 @@ fn check_freed_while_mapped() -> bool {
     !others.contains(&freed) && unmap_row(base, 1) == base && state(base) == MEM_RESERVE
 }
 
-/// Check 11: `VirtualFree` decommits the first page of a reservation, which unmaps it and leaves the second page mapped,
-/// and then releases the reservation.
+/// Check 11: `VirtualFree` decommits the first page of a reservation, which unmaps it and leaves the second page
+/// mapped, and then releases the reservation.
 fn check_virtual_free() -> bool {
     let base = reserve_mappable(FOUR_PAGES);
     let next = base.wrapping_add(PAGE);
@@ -505,12 +539,34 @@ fn check_virtual_free() -> bool {
     released != 0 && state(base) == MEM_FREE
 }
 
-/// Check 12: three pages are freed, and three are allocated again.
+/// Check 12: three pages are written, unmapped and freed. The next three allocated are the same numbers, in any order,
+/// and they read as zero when they are mapped.
 fn check_free_and_allocate_again() -> bool {
+    let base = reserve_mappable(FOUR_PAGES);
     let Some(numbers) = allocate_pages::<3>() else {
         return false;
     };
-    free_pages(&numbers) == 1 && allocate_pages::<3>().is_some()
+    if base == 0 || map_row(base, &numbers) != base {
+        return false;
+    }
+    for offset in [0, PAGE, TWO_PAGES] {
+        fill(base.wrapping_add(offset), PAGE, 0xEE);
+    }
+    if unmap_row(base, numbers.len()) != base || free_pages(&numbers) != 1 {
+        return false;
+    }
+    let Some(again) = allocate_pages::<3>() else {
+        return false;
+    };
+    let (mut sorted_numbers, mut sorted_again) = (numbers, again);
+    sorted_numbers.sort_unstable();
+    sorted_again.sort_unstable();
+    if sorted_numbers != sorted_again || map_row(base, &again) != base {
+        return false;
+    }
+    [0, PAGE, TWO_PAGES]
+        .into_iter()
+        .all(|offset| all_zero(base.wrapping_add(offset), PAGE))
 }
 
 /// Starts a thread that runs `routine`. Gives its handle, or null when Windows refuses.
@@ -544,8 +600,8 @@ unsafe extern "system" fn work_with_another_pattern(_parameter: *mut c_void) -> 
 }
 
 /// The work of a thread: `ROUNDS` rounds, each on a reservation and pages of its own. A round reserves two pages of
-/// address space, allocates two pages and maps them, writes `pattern` into each page and reads it back, then releases the
-/// reservation and frees the pages. Gives 0, or the number of the step that failed.
+/// address space, allocates two pages and maps them, writes `pattern` into each page and reads it back, then releases
+/// the reservation and frees the pages. Gives 0, or the number of the step that failed.
 fn work(pattern: u8) -> u32 {
     for _ in 0..ROUNDS {
         let base = reserve_mappable(TWO_PAGES);
@@ -561,7 +617,8 @@ fn work(pattern: u8) -> u32 {
         if peek(base) != pattern || peek(next) != pattern {
             return 3;
         }
-        // SAFETY: `base` is the base of the reservation, and the call releases all of it, so nothing uses it afterwards.
+        // SAFETY: `base` is the base of the reservation, and the call releases all of it, so nothing uses it
+        // afterwards.
         if unsafe { VirtualFree(with_exposed_provenance_mut(base), 0, MEM_RELEASE) } == 0 {
             return 4;
         }
@@ -572,11 +629,17 @@ fn work(pattern: u8) -> u32 {
     0
 }
 
-/// Check 13: two threads run at once, each with reservations and pages of its own. Each returns 0 when all its rounds pass.
+/// Check 13: two threads run at once, each with reservations and pages of its own. Each returns 0 when all its rounds
+/// pass.
 fn check_threads() -> bool {
     let first = spawn(work_with_one_pattern);
+    if first.is_null() {
+        return false;
+    }
     let second = spawn(work_with_another_pattern);
-    if first.is_null() || second.is_null() {
+    if second.is_null() {
+        // The first thread is waited for, so that it does not run on after the check has failed.
+        join(first);
         return false;
     }
     let first_code = join(first);
@@ -586,8 +649,8 @@ fn check_threads() -> bool {
 
 /// Frees an address that is no block, which must stop the program.
 fn free_default_case() {
-    // SAFETY: XMemFreeDefault takes an address and attributes. The address is no block, so the call must stop the program,
-    // and nothing reads memory through it.
+    // SAFETY: XMemFreeDefault takes an address and attributes. The address is no block, so the call must stop the
+    // program, and nothing reads memory through it.
     unsafe { XMemFreeDefault(without_provenance_mut(NO_BLOCK), 0) };
 }
 
