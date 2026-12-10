@@ -269,9 +269,19 @@ mod tests {
 
     #[test]
     fn the_table_answers_positions_1_2_and_8_and_stops_at_every_other() {
-        assert_eq!(STOPS[0], stop_at::<0> as *const ());
-        assert_eq!(STOPS[3], stop_at::<3> as *const ());
-        assert_eq!(STOPS[63], stop_at::<63> as *const ());
+        // Written out position by position, so that a mistake in `stops!` cannot hide in the expected list too.
+        macro_rules! stops_by_number {
+            ($($position:literal)*) => {
+                [$(stop_at::<$position> as *const ()),*]
+            };
+        }
+        let by_number: [*const (); METHODS] = stops_by_number!(
+            0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
+            16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31
+            32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47
+            48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63
+        );
+        assert_eq!(STOPS, by_number);
         for (position, (&method, &stop)) in TABLE.0.iter().zip(&STOPS).enumerate() {
             let expected = match position {
                 1 => add_ref as *const (),
