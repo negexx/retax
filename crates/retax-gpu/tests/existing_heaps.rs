@@ -28,7 +28,7 @@ use std::slice;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use retax_xmem::{PAGE, PageTester};
+use retax_xmem::{Failed, PAGE, PageTester};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::{
@@ -77,6 +77,10 @@ const CASES: [&str; 10] = [
 
 /// How long the parent waits for one case before it kills it.
 const CASE_LIMIT: Duration = Duration::from_secs(300);
+
+/// How long the risky case waits for one copy. Its text in the printed lines is `COPY_TIMED_OUT`.
+const COPY_LIMIT: Duration = Duration::from_secs(10);
+const COPY_TIMED_OUT: &str = "timed out after 10 s";
 
 /// What the program's memory holds when a case starts.
 const A: u8 = 0x11;
@@ -325,11 +329,12 @@ impl Gpu {
         unsafe { self.device.OpenExistingHeapFromAddress(address) }
     }
 
-    /// Copies the first `bytes` bytes of `from` to `to` and waits for the card. The time is from handing the list to the
-    /// queue until the card has done it. Buffers need no barriers here: one in `COMMON` is promoted by its first use in a
-    /// list, and decays when the list has run.
-    fn copy(&mut self, from: &ID3D12Resource, to: &ID3D12Resource, bytes: u64) -> Duration {
-        // SAFETY: every copy before this one was waited for, so the card no longer reads the allocator.
+    /// Records a copy of the first `bytes` bytes of `from` to `to` and hands it to the queue, which signals `next` when
+    /// the card has done it. Gives the time of the handing over. Buffers need no barriers here: one in `COMMON` is promoted
+    /// by its first use in a list, and decays when the list has run.
+    fn submit(&mut self, from: &ID3D12Resource, to: &ID3D12Resource, bytes: u64) -> Instant {
+        // SAFETY: every copy before this one is done: `copy` waits for it, and after a `copy_polled` that gave up no
+        // further copy is made.
         unsafe { self.allocator.Reset() }.expect("the allocator is reset");
         // SAFETY: the list is closed, and the allocator is the live one it was made with.
         unsafe { self.list.Reset(&self.allocator, None) }.expect("the list is opened");
@@ -344,10 +349,17 @@ impl Gpu {
         )];
         self.next += 1;
         let start = Instant::now();
-        // SAFETY: the one list is closed, and the buffers it copies live until the wait below is over.
+        // SAFETY: the one list is closed, and the caller keeps the buffers it copies until the card is done with them.
         unsafe { self.queue.ExecuteCommandLists(&lists) };
         // SAFETY: the fence is live.
         unsafe { self.queue.Signal(&self.fence, self.next) }.expect("the fence is signalled");
+        start
+    }
+
+    /// Copies as `submit` does and waits for the card. The time is from handing the list to the queue until the card has
+    /// done it.
+    fn copy(&mut self, from: &ID3D12Resource, to: &ID3D12Resource, bytes: u64) -> Duration {
+        let start = self.submit(from, to, bytes);
         // SAFETY: the fence is live; with no event the call returns once the value is reached.
         unsafe {
             self.fence
@@ -355,6 +367,29 @@ impl Gpu {
         }
         .expect("the copy is waited for");
         start.elapsed()
+    }
+
+    /// Copies as `submit` does and looks every 10 ms, for up to `limit`, whether the card has done it. It never blocks
+    /// for longer. After `false` the list is still in use, so no further copy may be made. A removed device counts as
+    /// done, because its fence reads `u64::MAX`.
+    fn copy_polled(
+        &mut self,
+        from: &ID3D12Resource,
+        to: &ID3D12Resource,
+        bytes: u64,
+        limit: Duration,
+    ) -> bool {
+        let start = self.submit(from, to, bytes);
+        loop {
+            // SAFETY: the fence is live.
+            if unsafe { self.fence.GetCompletedValue() } >= self.next {
+                return true;
+            }
+            if start.elapsed() >= limit {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// GB/s from the fastest of 5 copies.
@@ -398,20 +433,21 @@ fn open_failed(case: &str, error: &windows::core::Error) {
 unsafe fn check_heap(case: &str, gpu: &mut Gpu, memory: *mut u8, bytes: usize) {
     let open = |gpu: &Gpu| gpu.open(memory.cast_const().cast());
     // SAFETY: the caller says what `check_heap_with` asks for, and the heap of an allocation's address is over it.
-    unsafe { check_heap_with(case, gpu, memory, bytes, open) };
+    unsafe { check_heap_with(case, gpu, memory, bytes, A, open) };
 }
 
 /// The checks of `check_heap`, over the heap that `open` makes.
 ///
 /// # Safety
 ///
-/// `memory` must be the start of `bytes` bytes that the CPU can read and write, that hold pattern `A` and that nothing
-/// else uses until this returns. The heap that `open` makes must be over those bytes.
+/// `memory` must be the start of `bytes` bytes that the CPU can read and write, that hold the pattern of `first_seed`
+/// and that nothing else uses until this returns. The heap that `open` makes must be over those bytes.
 unsafe fn check_heap_with(
     case: &str,
     gpu: &mut Gpu,
     memory: *mut u8,
     bytes: usize,
+    first_seed: u8,
     open: impl Fn(&Gpu) -> windows::core::Result<ID3D12Heap>,
 ) {
     let size = u64::try_from(bytes).expect("the size fits");
@@ -446,7 +482,7 @@ unsafe fn check_heap_with(
         let read = map(&readback).cast_const();
         gpu.copy(&placed, &readback, size);
         // SAFETY: the mapped buffer holds `bytes` bytes, and the card has finished writing them.
-        let out = verdict(unsafe { slice::from_raw_parts(read, bytes) }, A);
+        let out = verdict(unsafe { slice::from_raw_parts(read, bytes) }, first_seed);
         report(case, "bytes out", out);
 
         let upload = gpu.buffer(D3D12_HEAP_TYPE_UPLOAD, size);
@@ -539,6 +575,7 @@ struct Row {
     tester: PageTester,
     base: usize,
     count: usize,
+    numbers: Vec<u32>,
 }
 
 impl Row {
@@ -556,6 +593,7 @@ impl Row {
             tester,
             base,
             count,
+            numbers,
         }
     }
 
@@ -569,11 +607,25 @@ impl Row {
         self.count * PAGE
     }
 
-    fn unmap(mut self) {
-        self.tester
-            .map_row(self.base, self.count, None)
-            .expect("the pages are unmapped");
+    /// Unmaps the pages. They keep their bytes, and `map_again` puts them back.
+    fn try_unmap(&mut self) -> Result<(), Failed> {
+        self.tester.map_row(self.base, self.count, None)
     }
+
+    /// Maps the same pages at the same address.
+    fn map_again(&mut self) -> Result<(), Failed> {
+        self.tester
+            .map_row(self.base, self.count, Some(&self.numbers))
+    }
+
+    fn unmap(mut self) {
+        self.try_unmap().expect("the pages are unmapped");
+    }
+}
+
+/// `ok`, or why the pages could not be mapped or unmapped.
+fn map_verdict(result: Result<(), Failed>) -> String {
+    result.map_or_else(|failed| format!("{failed:?}"), |()| "ok".to_owned())
 }
 
 /// Measures one page.
@@ -616,7 +668,7 @@ fn pages_row(case: &str, gpu: &mut Gpu) {
                 unsafe { device.OpenExistingHeapFromAddress1(memory.cast_const().cast(), bytes) }
             };
             // SAFETY: the pages hold pattern A, only this function knows them, and the heap is over the same range.
-            unsafe { check_heap_with(case, gpu, memory, bytes, open) };
+            unsafe { check_heap_with(case, gpu, memory, bytes, A, open) };
         }
         Err(_) => report(case, "OpenExistingHeapFromAddress1", "not in this runtime"),
     }
@@ -663,6 +715,107 @@ fn pages_many(case: &str, gpu: &Gpu) {
     row.unmap();
 }
 
+/// Measures a page that is unmapped and mapped again between two heaps over it.
+fn page_remap(case: &str, gpu: &mut Gpu) {
+    let mut row = Row::new(1);
+    let memory = row.memory();
+    let bytes = row.len();
+    // SAFETY: the page is mapped read-write, and only this function knows it.
+    fill(unsafe { slice::from_raw_parts_mut(memory, bytes) }, A);
+    // SAFETY: as above, and it now holds pattern A.
+    unsafe { check_heap(case, gpu, memory, bytes) };
+    // The heap is released by now. The page ends the checks holding pattern C.
+    let again = row.try_unmap().and_then(|()| row.map_again());
+    let mapped = again.is_ok();
+    report(case, "map again", map_verdict(again));
+    if !mapped {
+        return;
+    }
+    let open = |gpu: &Gpu| gpu.open(memory.cast_const().cast());
+    // SAFETY: the page is mapped read-write at the same address, holds pattern C and only this function knows it.
+    unsafe { check_heap_with(case, gpu, memory, bytes, C, open) };
+    row.unmap();
+}
+
+/// What a copy of a page left in a readback buffer that held pattern `C` before it: the page's pattern `A` (`same`),
+/// zeros, nothing at all (`unwritten`), or something else, with the offset of the first byte that is not pattern `A`.
+fn readback_verdict(bytes: &[u8]) -> String {
+    let Some(at) = first_wrong(bytes, A) else {
+        return "same".to_owned();
+    };
+    if bytes.iter().all(|&byte| byte == 0) {
+        "zero".to_owned()
+    } else if first_wrong(bytes, C).is_none() {
+        "unwritten".to_owned()
+    } else {
+        format!("other at {at}")
+    }
+}
+
+/// Copies the page's buffer to `readback` with a limit, and prints whether the card finished, the device, and what
+/// arrived. `when` names the copy in the lines. Gives whether the card finished.
+fn copy_and_report(
+    case: &str,
+    gpu: &mut Gpu,
+    placed: &ID3D12Resource,
+    readback: &ID3D12Resource,
+    when: &str,
+) -> bool {
+    let read = map(readback);
+    // SAFETY: the mapped buffer holds `PAGE` bytes, and the card does not use it now.
+    fill(unsafe { slice::from_raw_parts_mut(read, PAGE) }, C);
+    let size = u64::try_from(PAGE).expect("the size fits");
+    let done = gpu.copy_polled(placed, readback, size, COPY_LIMIT);
+    let outcome = if done { "done" } else { COPY_TIMED_OUT };
+    report(case, &format!("copy {when}"), outcome);
+    device_line(case, &gpu.device);
+    if done {
+        // SAFETY: the mapped buffer holds `PAGE` bytes, and the card has finished with it.
+        let arrived = readback_verdict(unsafe { slice::from_raw_parts(read, PAGE) });
+        report(case, &format!("bytes {when}"), arrived);
+    }
+    done
+}
+
+/// Measures what happens when a page is unmapped while a heap is open over it. This may remove the device or reset the
+/// display driver, so it runs last, and every line is printed as soon as it is known.
+fn page_unmap_open(case: &str, gpu: &mut Gpu) {
+    let mut row = Row::new(1);
+    let bytes = row.len();
+    let size = u64::try_from(bytes).expect("the size fits");
+    // SAFETY: the page is mapped read-write, and only this function knows it.
+    fill(unsafe { slice::from_raw_parts_mut(row.memory(), bytes) }, A);
+    let heap = match gpu.open(row.memory().cast_const().cast()) {
+        Ok(heap) => heap,
+        Err(error) => {
+            open_failed(case, &error);
+            return;
+        }
+    };
+    let placed = gpu.placed(&heap, size);
+    let readback = gpu.buffer(D3D12_HEAP_TYPE_READBACK, size);
+    gpu.copy(&placed, &readback, size);
+    // SAFETY: the mapped buffer holds `bytes` bytes, and the card has finished writing them.
+    let out = verdict(unsafe { slice::from_raw_parts(map(&readback), bytes) }, A);
+    report(case, "bytes out", out);
+
+    // From here on the CPU does not touch the page while it is unmapped.
+    report(case, "unmap while open", map_verdict(row.try_unmap()));
+    let done = copy_and_report(case, gpu, &placed, &readback, "after unmap");
+
+    report(case, "map again", map_verdict(row.map_again()));
+    // A list that is still in use cannot be recorded again, and a removed device takes no more work.
+    // SAFETY: the call has no pointer arguments.
+    if done && unsafe { gpu.device.GetDeviceRemovedReason() }.is_ok() {
+        copy_and_report(case, gpu, &placed, &readback, "after map again");
+    } else {
+        print_line(format_args!("{case}: copy after map again skipped"));
+    }
+    drop(placed);
+    drop(heap);
+    print_line(format_args!("{case}: released"));
+}
+
 /// Runs one case in this process. A name that is not a case fails here, before the card is asked.
 fn run_case(case: &str) {
     assert!(
@@ -684,7 +837,9 @@ fn run_case(case: &str) {
         "page-one" => page_one(case, &mut gpu()),
         "pages-row" => pages_row(case, &mut gpu()),
         "pages-many" => pages_many(case, &gpu()),
-        _ => print_line(format_args!("{case}: not built yet")),
+        "page-remap" => page_remap(case, &mut gpu()),
+        "page-unmap-open" => page_unmap_open(case, &mut gpu()),
+        _ => panic!("no code runs the case {case}"),
     }
 }
 
@@ -905,6 +1060,74 @@ fn pages_mapped_in_a_row_are_one_run_of_bytes() {
     fill(bytes, A);
     assert_eq!(first_wrong(bytes, A), None);
     row.unmap();
+}
+
+#[test]
+fn a_page_mapped_again_holds_its_bytes() {
+    let mut row = Row::new(1);
+    // SAFETY: the page is mapped read-write, and only this test knows it.
+    fill(
+        unsafe { slice::from_raw_parts_mut(row.memory(), row.len()) },
+        A,
+    );
+    assert_eq!(row.try_unmap(), Ok(()));
+    assert_eq!(row.map_again(), Ok(()));
+    // SAFETY: the page is mapped again, and only this test knows it.
+    let bytes = unsafe { slice::from_raw_parts(row.memory(), row.len()) };
+    assert_eq!(first_wrong(bytes, A), None);
+    row.unmap();
+}
+
+#[test]
+fn what_a_copy_left_in_the_readback_buffer_is_named() {
+    let mut bytes = vec![0; 1000];
+    assert_eq!(readback_verdict(&bytes), "zero");
+    fill(&mut bytes, A);
+    assert_eq!(readback_verdict(&bytes), "same");
+    bytes[600] ^= 1;
+    assert_eq!(readback_verdict(&bytes), "other at 600");
+    fill(&mut bytes, C);
+    assert_eq!(readback_verdict(&bytes), "unwritten");
+}
+
+/// On the software device, with ordinary buffers. The queue first waits on a gate, so the copy cannot finish.
+#[test]
+fn a_polled_copy_gives_up_at_its_limit() {
+    const BYTES: usize = 256;
+    // SAFETY: the call has no pointer arguments; the binding owns the factory it returns.
+    let factory: IDXGIFactory4 =
+        unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.expect("a factory");
+    // SAFETY: the call has no pointer arguments.
+    let warp = unsafe { factory.EnumWarpAdapter::<IDXGIAdapter1>() }.expect("a software adapter");
+    let mut gpu = Gpu::new(device(&warp));
+    let size = u64::try_from(BYTES).expect("the size fits");
+    let upload = gpu.buffer(D3D12_HEAP_TYPE_UPLOAD, size);
+    let readback = gpu.buffer(D3D12_HEAP_TYPE_READBACK, size);
+    // SAFETY: the mapped buffer holds `BYTES` bytes, and the card does not use it yet.
+    fill(unsafe { slice::from_raw_parts_mut(map(&upload), BYTES) }, B);
+    // SAFETY: the call has no pointer arguments.
+    let gate: ID3D12Fence =
+        unsafe { gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("a gate");
+    // SAFETY: the gate is live until the queue has passed it.
+    unsafe { gpu.queue.Wait(&gate, 1) }.expect("the queue waits");
+    assert!(!gpu.copy_polled(&upload, &readback, size, Duration::from_millis(50)));
+
+    // SAFETY: the gate is live.
+    unsafe { gate.Signal(1) }.expect("the gate opens");
+    // The first copy is waited for before the list is recorded again.
+    // SAFETY: the fence is live.
+    while unsafe { gpu.fence.GetCompletedValue() } < gpu.next {
+        thread::sleep(Duration::from_millis(10));
+    }
+    // SAFETY: the mapped buffer holds `BYTES` bytes, and the card is idle.
+    fill(
+        unsafe { slice::from_raw_parts_mut(map(&readback), BYTES) },
+        C,
+    );
+    assert!(gpu.copy_polled(&upload, &readback, size, Duration::from_secs(10)));
+    // SAFETY: the mapped buffer holds `BYTES` bytes, and the card has finished writing them.
+    let bytes = unsafe { slice::from_raw_parts(map(&readback), BYTES) };
+    assert_eq!(first_wrong(bytes, B), None);
 }
 
 #[test]
