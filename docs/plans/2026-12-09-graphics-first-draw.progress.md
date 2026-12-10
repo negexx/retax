@@ -14,3 +14,6 @@ Ruling: run-child accepts --software-device anywhere, run only before the progra
 Ruling: "the program does not continue" means the process is ended; other program threads may run until it has. — The plan stops with ExitProcess so DLL end calls run. — If wrong: the stop must kill the process without end calls.
 Minor (open): the abort branch of stop_program has no test in the repo; the branch review reads it.
 Step 4: implementer sonnet — unsafe code
+Step 4: complete (commits 6d600ad..2442700, check: cargo test -p retax --test graphics, clippy, fmt, title clippy and fmt -> pass; review: no blockers or majors, minors fixed in 2442700)
+Step 4: the draw itself ran only against PC Direct3D 12 outside the repository (15634 on WARP and the RX 6650 XT); under retax it stops at the first method step 5 adds.
+Step 5: implementer sonnet — unsafe code
