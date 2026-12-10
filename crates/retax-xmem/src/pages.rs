@@ -37,7 +37,7 @@ pub(crate) trait Os {
 /// Why a page call failed.
 #[allow(dead_code, reason = "used from step 15")]
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Failed {
+pub enum Failed {
     /// The request is refused, or Windows failed before anything changed. Nothing has changed, and the call reports
     /// failure.
     Refused,

@@ -14,7 +14,7 @@ use crate::{HOOKS_EXPORT, HOOKS_LEN};
 
 /// `MEM_TOP_DOWN`. `windows-sys` gives it only under `Win32_System_SystemServices`, which this crate does not enable.
 #[allow(dead_code, reason = "used from step 15")]
-const MEM_TOP_DOWN: u32 = 0x0010_0000;
+pub(crate) const MEM_TOP_DOWN: u32 = 0x0010_0000;
 /// The console's `MEM_64K_PAGES`: `MEM_LARGE_PAGES` with `MEM_PHYSICAL` (`0x0040_0000`). A request has all of these
 /// bits or none of them.
 #[allow(dead_code, reason = "used from step 15")]
