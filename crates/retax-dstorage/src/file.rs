@@ -1,11 +1,19 @@
-//! The storage file object: a heap block that begins with a pointer to a method table of its own. It holds one file
-//! open until the program gives back the last reference.
+//! `OpenFile` and the storage file object it makes: a heap block that begins with a pointer to a method table of its
+//! own. The object holds one file open until the program gives back the last reference.
 
 use std::ffi::c_void;
-use std::os::windows::io::OwnedHandle;
+use std::io;
+use std::os::windows::io::{HandleOrInvalid, OwnedHandle};
+use std::ptr;
 use std::sync::atomic::{AtomicU32, Ordering, fence};
 
-use crate::{Interface, METHODS, Table, counted_up, stop_at};
+use retax_files::create_file_w;
+use windows_sys::Win32::Foundation::GENERIC_READ;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, OPEN_EXISTING,
+};
+
+use crate::{E_POINTER, Factory, Interface, METHODS, S_OK, Table, counted_up, stop_at};
 
 /// The object the program holds a pointer to.
 #[repr(C)]
@@ -27,11 +35,62 @@ static FILE_TABLE: Table = {
     Table(methods)
 };
 
+/// Position 4 of the factory's table, `OpenFile`: opens `path` for reading, shares it for reading only and writes a new
+/// file object to `file`. A `G:` path is a file of the program's folder, as in the program's own file calls. A failure
+/// writes a null pointer and gives the Windows error as an `HRESULT`. A null `path` or `file` gets `E_POINTER`. The
+/// interface id is not read.
+///
+/// # Safety
+///
+/// `path` must be null or end with a NUL, and `file` must be null or valid for writing a pointer. Any `this` may be
+/// given: it is not read.
+pub(crate) unsafe extern "system" fn open_file(
+    _this: *const Factory,
+    path: *const u16,
+    _riid: *const c_void,
+    file: *mut *mut c_void,
+) -> i32 {
+    if file.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `file` is not null, so the caller says that it can be written. The write does not assume alignment.
+    unsafe { file.write_unaligned(ptr::null_mut()) };
+    if path.is_null() {
+        return E_POINTER;
+    }
+    // SAFETY: `path` ends with a NUL, and the other arguments are constants or null, which `CreateFileW` accepts.
+    let raw = unsafe {
+        create_file_w(
+            path,
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            ptr::null_mut(),
+        )
+    };
+    // Read at once, before another call can change it.
+    let error = io::Error::last_os_error();
+    // SAFETY: `raw` is what `CreateFileW` gave: a new handle that nothing else owns, or `INVALID_HANDLE_VALUE`.
+    let opened = unsafe { HandleOrInvalid::from_raw_handle(raw) };
+    match OwnedHandle::try_from(opened) {
+        Ok(handle) => {
+            // SAFETY: `file` is not null, so the caller says that it can be written. The write does not assume
+            // alignment.
+            unsafe { file.write_unaligned(new_file_object(handle)) };
+            S_OK
+        }
+        Err(_) => hresult_from_win32(error.raw_os_error().unwrap_or_default().cast_unsigned()),
+    }
+}
+
+/// The `HRESULT` of the Windows error `code`, which is not 0.
+fn hresult_from_win32(code: u32) -> i32 {
+    (0x8007_0000 | (code & 0xFFFF)).cast_signed()
+}
+
 /// Makes a file object that owns `handle`, with one reference, and gives the pointer the program gets.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "only the tests make a file object so far")
-)]
 fn new_file_object(handle: OwnedHandle) -> *mut c_void {
     let object = Box::new(FileObject {
         table: &FILE_TABLE,
@@ -88,6 +147,7 @@ mod tests {
     use std::fs::{self, File, OpenOptions};
     use std::os::windows::fs::OpenOptionsExt;
     use std::path::{Path, PathBuf};
+    use std::ptr::{dangling_mut, null, null_mut};
     use std::{env, io, mem, process, thread};
 
     use super::*;
@@ -144,6 +204,46 @@ mod tests {
         fn object(self) -> *mut c_void {
             self.0
         }
+    }
+
+    /// Calls `OpenFile` with `path`, if any, and a result already set. Gives the `HRESULT` and the result. The tests of
+    /// this process never name a folder for the title drive, so every `G:` path is refused.
+    fn open(path: Option<&str>) -> (i32, *mut c_void) {
+        let wide: Option<Vec<u16>> = path.map(|path| path.encode_utf16().chain([0]).collect());
+        let path = wide.as_ref().map_or(null(), Vec::as_ptr);
+        let mut file = dangling_mut();
+        // SAFETY: `path` is null or ends with a NUL, and `file` is a local. `this` and the id are not read.
+        let result = unsafe { open_file(null(), path, null(), &raw mut file) };
+        (result, file)
+    }
+
+    #[test]
+    fn an_open_with_a_null_result_pointer_gets_e_pointer() {
+        let path: Vec<u16> = "G:\\retax-dstorage-test-absent.bin\0"
+            .encode_utf16()
+            .collect();
+        // SAFETY: `path` ends with a NUL, and a null result pointer is one the method accepts.
+        let result = unsafe { open_file(null(), path.as_ptr(), null(), null_mut()) };
+        assert_eq!(result, 0x8000_4003_u32.cast_signed());
+    }
+
+    #[test]
+    fn an_open_with_a_null_path_gets_e_pointer_and_a_null_result() {
+        let (result, file) = open(None);
+        assert_eq!(result, 0x8000_4003_u32.cast_signed());
+        assert!(file.is_null());
+    }
+
+    #[test]
+    fn a_refused_path_gets_access_denied_and_a_null_result() {
+        let (result, file) = open(Some(r"G:\retax-dstorage-test-absent.bin"));
+        assert_eq!(result, 0x8007_0005_u32.cast_signed());
+        assert!(file.is_null());
+    }
+
+    #[test]
+    fn a_windows_error_becomes_its_hresult() {
+        assert_eq!(hresult_from_win32(2), 0x8007_0002_u32.cast_signed());
     }
 
     #[test]

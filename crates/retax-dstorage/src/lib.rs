@@ -1,7 +1,9 @@
 //! The console `DirectStorage` library `XCRDAPI.dll`, for Windows x64. `DStorageGetFactory` gives the program one factory
-//! that retax makes: a pointer to a method table of the console's shape. The factory counts references, takes the
-//! staging buffer size, and stops the run at every other method, naming its position. A file object has a method table
-//! of its own: it counts references, closes its file with the last one, and stops the run at every other method.
+//! that retax makes: a pointer to a method table of the console's shape. The factory counts references, opens files,
+//! takes the staging buffer size, and stops the run at every other method, naming its position. `OpenFile` gives a file
+//! object, which holds its file open for reading. A path means what it means in the program's own file calls
+//! (`retax-files`). A file object has a method table of its own: it counts references, closes its file with the last
+//! one, and stops the run at every other method.
 
 #![warn(
     clippy::undocumented_unsafe_blocks,
@@ -63,6 +65,8 @@ static TABLE: Table = {
     // Source: assumed from PC `IUnknown`, positions 1 and 2.
     methods[1] = add_ref as *const ();
     methods[2] = release as *const ();
+    // Source: assumed from the PC `IDStorageFactory`, which has `OpenFile` here.
+    methods[4] = file::open_file as *const ();
     // Source: assumed from the PC `IDStorageFactory`, moved up by one for the console's `SetCPUAffinity`.
     methods[8] = set_staging_buffer_size as *const ();
     Table(methods)
@@ -298,12 +302,13 @@ mod tests {
     }
 
     #[test]
-    fn the_table_answers_positions_1_2_and_8_and_stops_at_every_other() {
+    fn the_table_answers_positions_1_2_4_and_8_and_stops_at_every_other() {
         assert_eq!(STOPS, by_number::<Factory>());
         for (position, (&method, &stop)) in TABLE.0.iter().zip(&STOPS).enumerate() {
             let expected = match position {
                 1 => add_ref as *const (),
                 2 => release as *const (),
+                4 => file::open_file as *const (),
                 8 => set_staging_buffer_size as *const (),
                 _ => stop,
             };
