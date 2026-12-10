@@ -19,7 +19,7 @@ Still assumed from the PC, and the test program shares each assumption, so it ca
 | 2 | The other description structures and the blob's methods are as on the PC | The same |
 | 3 | PC interface IDs for the other objects. The game's command list is made by a console-only method with a non-PC ID, so position 12 is the least certain | The run stops and prints the ID, or names the position |
 | 4 | A title touches a graphics object only through its method table | retax's own fields are overwritten |
-| 5 | A null result pointer gets `S_FALSE` and creates nothing, as on the PC | A title that probes this way sees a different code |
+| 5 | A null result pointer gets whatever the PC answers (`S_FALSE` or `E_UNEXPECTED`, by method) and creates nothing | A title that probes this way sees a different code |
 
 ## Approach
 

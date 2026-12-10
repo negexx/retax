@@ -17,3 +17,8 @@ Step 4: implementer sonnet — unsafe code
 Step 4: complete (commits 6d600ad..2442700, check: cargo test -p retax --test graphics, clippy, fmt, title clippy and fmt -> pass; review: no blockers or majors, minors fixed in 2442700)
 Step 4: the draw itself ran only against PC Direct3D 12 outside the repository (15634 on WARP and the RX 6650 XT); under retax it stops at the first method step 5 adds.
 Step 5: implementer sonnet — unsafe code
+Step 5: complete (commits 3166db3..fac5466, check: cargo test -p retax-gpu, clippy, fmt -> pass; review: 1 major and minors fixed in fac5466; implementer reports the clear and stop tests failed before the code)
+Ruling: a null result pointer passes the PC's answer through, which is S_FALSE or E_UNEXPECTED by method. — Step 5 measured it on the software device. — If wrong: a title that probes with null sees another code.
+Ruling: a barrier of an unknown type, a null array with a count, or a count above 65536 stops the run. — The PC would crash or retax could not swap the pointers. — If wrong: a title with a huge list stops.
+Minor (open): no positive swap test for aliasing barriers; the PC rejects them on committed resources and retax has no placed ones.
+Step 6: implementer sonnet — unsafe code
