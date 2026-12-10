@@ -38,3 +38,9 @@ Step 5: to fix with the next card test fix: after a successful kill, wait a boun
 Step 6: implementer sonnet at effort high — unsafe test code.
 Step 6: ctx7 (learn.microsoft.com Win32): OpenExistingHeapFromAddress makes a diagnostic heap in system memory over the whole VirtualAlloc region; nothing on whether the address must start the allocation; buffers are promoted from COMMON and decay after each submission. windows-rs: signatures read in the 0.101 source.
 Step 6: minor, to step 9: the 64 KB speeds measure submission latency, not bandwidth, and are not compared with the 256 MB ones.
+Step 6: complete (commits a68627a..6245c99, check: the four ordinary cases, workspace test, clippy, fmt -> pass; review: no blockers or majors).
+Step 6: to fix before the final run: a store fence after writes to write-combined memory; a device line after the memory is freed; a correct SAFETY text for the null read range; a recorded source for the null-event wait.
+Step 7: implementer sonnet at effort high — unsafe test code. ctx7 found nothing on OpenExistingHeapFromAddress1 beyond the method list; signature read in the windows 0.101 source.
+Step 8: implementer sonnet at effort high — unsafe test code. ctx7: GetCompletedValue and CommandQueue::Wait found; the value read after device removal is not stated there.
+Ruling: the readback buffer is filled with pattern C before each copy after an unmap, with an extra verdict "unwritten" — otherwise a copy that wrote nothing reads as "same" — cost if wrong: none to the product, test code only.
+Ruling: pages-row gets a control run of OpenExistingHeapFromAddress1 on one plain VirtualAlloc block of the same size — a failure with nothing showing the call can succeed cannot decide an ADR — cost if wrong: a few lines of test code.
