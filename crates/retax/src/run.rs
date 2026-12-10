@@ -582,18 +582,22 @@ fn read_status(reader: impl Read) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// Writes one line to the status file. A failed write stops the child with exit code 1.
-fn record(status: &mut File, line: impl Display) -> Result<(), Stop> {
-    writeln!(status, "{line}").map_err(|err| Stop {
-        code: 1,
-        text: format!("cannot write the status file: {err}"),
-    })
+/// Writes one line to the status file, with its newline, in one write call, so a write from another handle cannot
+/// land between the text and its newline. A failed write stops the child with exit code 1.
+fn record(status: &mut impl Write, line: impl Display) -> Result<(), Stop> {
+    let with_newline = format!("{line}\n");
+    status
+        .write_all(with_newline.as_bytes())
+        .map_err(|err| Stop {
+            code: 1,
+            text: format!("cannot write the status file: {err}"),
+        })
 }
 
 /// Writes the `stopped` line to `status`, which is a copy of the status file that shares its file offset, so the line
-/// comes after the lines already written.
-fn record_stop(mut status: &File) -> io::Result<()> {
-    writeln!(status, "stopped")
+/// comes after the lines already written. It is one write call, as `record` makes each line.
+fn record_stop(mut status: impl Write) -> io::Result<()> {
+    status.write_all(b"stopped\n")
 }
 
 /// The exit code that `stop_program` ends the child with. A stop whose `stopped` line was written ends with
@@ -888,6 +892,44 @@ mod tests {
             fs::read_to_string(folder.join(STATUS_FILE)).unwrap(),
             "loaded\nstopped\n"
         );
+    }
+
+    /// Stands for another thread that writes to the same status file. After every write call that it receives, a stop
+    /// line lands, as a stop from a clone of the handle could land between the writes of one line. `calls` keeps the
+    /// bytes of each write call, and `text` keeps everything written.
+    #[derive(Default)]
+    struct StopAfterEachWrite {
+        calls: Vec<Vec<u8>>,
+        text: Vec<u8>,
+    }
+
+    impl Write for StopAfterEachWrite {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.calls.push(buf.to_vec());
+            self.text.extend_from_slice(buf);
+            self.text.extend_from_slice(b"stopped\n");
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_stop_from_another_thread_cannot_split_the_returned_line() {
+        let mut status = StopAfterEachWrite::default();
+        assert!(record(&mut status, "returned 7").is_ok());
+        let text = String::from_utf8(status.text).unwrap();
+        assert_eq!(text.lines().collect::<Vec<_>>(), ["returned 7", "stopped"]);
+        assert_eq!(classify(&text, Some(4)), Outcome::Stopped);
+    }
+
+    #[test]
+    fn the_stop_line_is_one_write_call() {
+        let mut status = StopAfterEachWrite::default();
+        record_stop(&mut status).unwrap();
+        assert_eq!(status.calls, [b"stopped\n".to_vec()]);
     }
 
     #[test]
