@@ -10,11 +10,13 @@
 #![no_main]
 
 use core::ffi::c_void;
+use core::hint::spin_loop;
 use core::mem::size_of;
 use core::ptr::{
     null, null_mut, read_volatile, with_exposed_provenance_mut, without_provenance_mut,
     write_volatile,
 };
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[path = "../common.rs"]
 #[allow(dead_code, reason = "each program uses only part of the shared module")]
@@ -589,21 +591,50 @@ fn join(handle: *mut c_void) -> u32 {
     code
 }
 
-/// The routine of the first thread: `work` with one pattern.
-unsafe extern "system" fn work_with_one_pattern(_parameter: *mut c_void) -> u32 {
-    work(0xA5)
+/// The number of arrivals at the meeting point of check 13. Each thread arrives once in each round, after it has
+/// written its pattern. Both threads have arrived in round `r` once the count reaches `2 * r`.
+static ARRIVALS: AtomicUsize = AtomicUsize::new(0);
+/// Set when a thread of check 13 has ended, so that a thread that waits at the meeting point stops waiting.
+static ENDED: AtomicBool = AtomicBool::new(false);
+
+/// Arrives at the meeting point of round `round`, counted from 1, and waits until the other thread has arrived too.
+/// Gives false when the other thread has ended without arriving, so that this thread does not wait for ever.
+fn meet(round: usize) -> bool {
+    ARRIVALS.fetch_add(1, Ordering::SeqCst);
+    let both = round.wrapping_mul(2);
+    loop {
+        if ARRIVALS.load(Ordering::SeqCst) >= both {
+            return true;
+        }
+        if ENDED.load(Ordering::SeqCst) {
+            return false;
+        }
+        spin_loop();
+    }
 }
 
-/// The routine of the second thread: `work` with another pattern.
+/// The routine of the first thread: `work` with one pattern. When `work` returns, the thread has ended, so a thread
+/// that waits at the meeting point stops waiting.
+unsafe extern "system" fn work_with_one_pattern(_parameter: *mut c_void) -> u32 {
+    let code = work(0xA5);
+    ENDED.store(true, Ordering::SeqCst);
+    code
+}
+
+/// The routine of the second thread: `work` with another pattern, and then the same end as the first thread's.
 unsafe extern "system" fn work_with_another_pattern(_parameter: *mut c_void) -> u32 {
-    work(0x5A)
+    let code = work(0x5A);
+    ENDED.store(true, Ordering::SeqCst);
+    code
 }
 
 /// The work of a thread: `ROUNDS` rounds, each on a reservation and pages of its own. A round reserves two pages of
-/// address space, allocates two pages and maps them, writes `pattern` into each page and reads it back, then releases
-/// the reservation and frees the pages. Gives 0, or the number of the step that failed.
+/// address space, allocates two pages and maps them, and writes `pattern` into each page. Then it meets the other
+/// thread, so that both patterns are written when either one is read back, and reads its pattern back. Last, it
+/// releases the reservation and frees the pages. Gives 0, or the number of the step that failed. Step 6 is a meeting
+/// that the other thread ended before.
 fn work(pattern: u8) -> u32 {
-    for _ in 0..ROUNDS {
+    for round in 1..=ROUNDS {
         let base = reserve_mappable(TWO_PAGES);
         let Some(numbers) = allocate_pages::<2>() else {
             return 1;
@@ -614,6 +645,9 @@ fn work(pattern: u8) -> u32 {
         }
         poke(base, pattern);
         poke(next, pattern);
+        if !meet(round) {
+            return 6;
+        }
         if peek(base) != pattern || peek(next) != pattern {
             return 3;
         }
@@ -629,8 +663,9 @@ fn work(pattern: u8) -> u32 {
     0
 }
 
-/// Check 13: two threads run at once, each with reservations and pages of its own. Each returns 0 when all its rounds
-/// pass.
+/// Check 13: two threads run at once, each with reservations and pages of its own. They meet in every round, after
+/// each has written its pattern, so both patterns are written before either thread checks. Each returns 0 when all its
+/// rounds pass.
 fn check_threads() -> bool {
     let first = spawn(work_with_one_pattern);
     if first.is_null() {
@@ -638,7 +673,9 @@ fn check_threads() -> bool {
     }
     let second = spawn(work_with_another_pattern);
     if second.is_null() {
-        // The first thread is waited for, so that it does not run on after the check has failed.
+        // The second thread will never meet the first, so the first is told that it has ended, and it is waited
+        // for, so that it does not run on after the check has failed.
+        ENDED.store(true, Ordering::SeqCst);
         join(first);
         return false;
     }

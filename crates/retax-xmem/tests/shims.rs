@@ -531,8 +531,15 @@ fn a_top_down_reservation_is_placed_high_and_above_a_bottom_up_one() {
 }
 
 /// What one thread does: `rounds` times a reservation, four pages and a default block of its own, filled with bytes
-/// that no other thread writes.
-fn rounds(first_byte: u8, rounds: u8) {
+/// that no other thread writes. In each round the thread sends on `to_other` once its bytes are written, then waits for
+/// the other thread's message on `from_other`, so the bytes of both threads are written before either one is checked.
+/// Each channel fails once the other thread has ended, so a thread that ends first stops the other at its next wait.
+fn rounds(
+    first_byte: u8,
+    rounds: u8,
+    to_other: &mpsc::Sender<()>,
+    from_other: &mpsc::Receiver<()>,
+) {
     const PAGES: usize = 4;
     for round in 0..rounds {
         let byte = first_byte + (round % 100);
@@ -544,7 +551,14 @@ fn rounds(first_byte: u8, rounds: u8) {
         let block = x_mem_alloc_default(PAGE, 0);
         assert!(!block.is_null());
         fill(block.addr(), PAGE, byte);
-        thread::yield_now();
+        // Each thread receives the other's message after it has written its bytes, so both are written before either
+        // is checked.
+        to_other
+            .send(())
+            .expect("the other thread ended before this round");
+        from_other
+            .recv()
+            .expect("the other thread ended before this round");
         assert!(holds(base, PAGES * PAGE, byte), "round {round}");
         assert!(holds(block.addr(), PAGE, byte), "round {round}");
         // SAFETY: `block` is the block that this round allocated, and nothing uses it after this call.
@@ -557,9 +571,12 @@ fn rounds(first_byte: u8, rounds: u8) {
 #[test]
 fn two_threads_keep_their_memory_apart() {
     let _turn = turn();
+    // Each thread sends on the channel that the other receives on, so the two threads meet in every round.
+    let (to_second, from_first) = mpsc::channel();
+    let (to_first, from_second) = mpsc::channel();
     thread::scope(|scope| {
-        scope.spawn(|| rounds(1, 200));
-        scope.spawn(|| rounds(101, 200));
+        scope.spawn(move || rounds(1, 200, &to_second, &from_second));
+        scope.spawn(move || rounds(101, 200, &to_first, &from_first));
     });
 }
 
