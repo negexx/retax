@@ -70,7 +70,7 @@ fn fill(block: *mut c_void, len: usize) {
 fn blocks_are_on_page_boundaries_writable_and_released() {
     type Functions = (
         extern "system" fn(usize, u64) -> *mut c_void,
-        extern "system" fn(*mut c_void, u64),
+        unsafe extern "system" fn(*mut c_void, u64),
     );
     // Without hooks, XMemAlloc and XMemFree do what the default functions do.
     let pairs: [Functions; 2] = [
@@ -85,7 +85,9 @@ fn blocks_are_on_page_boundaries_writable_and_released() {
             assert!(!block.is_null(), "size {size}");
             assert_eq!(block.addr() % PAGE, 0, "size {size}");
             fill(block, usable);
-            free(block, 0);
+            // SAFETY: no hook is installed in this process, so only `x_mem_free_default` gets `block`. `block` is one
+            // that `allocate` returned, and no call has freed it.
+            unsafe { free(block, 0) };
             assert!(is_free(block.addr()), "size {size}");
         }
     }
@@ -110,7 +112,8 @@ fn a_size_that_windows_cannot_give_is_null() {
 #[test]
 fn freeing_null_does_nothing() {
     x_mem_free_default(null_mut(), 0);
-    x_mem_free(null_mut(), u64::MAX);
+    // SAFETY: no hook is installed in this process, so null goes only to `x_mem_free_default`, which ignores it.
+    unsafe { x_mem_free(null_mut(), u64::MAX) };
 }
 
 #[test]
@@ -184,7 +187,8 @@ fn child() {
         "unknown-before-install" => x_mem_free_default(unknown, 0),
         "unknown" => {
             install(None, stop).expect("nothing is installed yet");
-            x_mem_free(unknown, 0);
+            // SAFETY: `install` gave no hooks, so `unknown` goes only to `x_mem_free_default`, which stops at it.
+            unsafe { x_mem_free(unknown, 0) };
         }
         "released-twice" => {
             install(None, stop).expect("nothing is installed yet");

@@ -82,11 +82,11 @@ pub extern "system" fn x_mem_alloc(size: usize, attributes: u64) -> *mut c_void 
 }
 
 /// `XMemFree`: the program's free hook, or `XMemFreeDefault` if it has none.
-#[allow(
-    clippy::not_unsafe_ptr_arg_deref,
-    reason = "the program's own hook gets the program's own pointer, and retax does not read through it"
-)]
-pub extern "system" fn x_mem_free(address: *mut c_void, attributes: u64) {
+///
+/// # Safety
+///
+/// When the program has a free hook, `address` must be a value that the hook accepts, since the hook gets it unchanged.
+pub unsafe extern "system" fn x_mem_free(address: *mut c_void, attributes: u64) {
     let Some(hooks) = hooks() else {
         x_mem_free_default(address, attributes);
         return;
@@ -102,6 +102,7 @@ pub extern "system" fn x_mem_free(address: *mut c_void, attributes: u64) {
 
 /// `XMemAllocDefault`: a new block of Windows memory on a 64 KB boundary, or null. A size of 0 gives a block. The
 /// number that describes the block is ignored (an assumption of the spec: no public page says what it changes).
+#[must_use]
 pub extern "system" fn x_mem_alloc_default(size: usize, _attributes: u64) -> *mut c_void {
     let block = os::allocate_block(size.max(1));
     if !block.is_null() {

@@ -64,11 +64,14 @@ fn x_mem_alloc_and_x_mem_free_reach_the_hooks_with_the_same_arguments() {
     assert!(!block.is_null());
     assert_eq!(recorded(&ALLOCATED), [(0x1234, attributes)]);
 
-    x_mem_free(block, attributes);
+    // SAFETY: `block` is the block that the allocate hook returned, and the free hook passes it to
+    // `x_mem_free_default`, which accepts a block that it allocated.
+    unsafe { x_mem_free(block, attributes) };
     assert_eq!(recorded(&FREED), [(block.addr(), attributes)]);
 
     // A null address goes to the hook too, and the default functions go to no hook.
-    x_mem_free(std::ptr::null_mut(), 7);
+    // SAFETY: the free hook passes null to `x_mem_free_default`, which ignores it.
+    unsafe { x_mem_free(std::ptr::null_mut(), 7) };
     assert_eq!(recorded(&FREED), [(block.addr(), attributes), (0, 7)]);
     let direct = x_mem_alloc_default(1, 0);
     x_mem_free_default(direct, 0);

@@ -106,6 +106,8 @@ pub(crate) enum Request {
     Mappable {
         /// Whether the reservation is top-down.
         top_down: bool,
+        /// The protection of the pages mapped into the reservation.
+        protect: u32,
     },
     /// An ordinary Windows allocation, with the allocation type to give Windows.
     Plain {
@@ -154,6 +156,7 @@ pub(crate) fn virtual_alloc_request(
     if pages == MEM_64K_PAGES && (allocation_type & MEM_COMMIT) == 0 {
         Ok(Request::Mappable {
             top_down: (allocation_type & MEM_TOP_DOWN) != 0,
+            protect: map_protection(protect)?,
         })
     } else {
         Ok(Request::Plain {
@@ -162,15 +165,15 @@ pub(crate) fn virtual_alloc_request(
     }
 }
 
-/// The protection a mapped page gets from the protection a map call was given. `PAGE_NOCACHE` and
-/// `PAGE_WRITECOMBINE` are removed. The `Stop` names `XMemMapPhysicalPages`.
+/// The protection that the pages mapped into a reservation get, from the protection that `XMemVirtualAlloc` was given.
+/// `PAGE_NOCACHE` and `PAGE_WRITECOMBINE` are removed. The `Stop` names `XMemVirtualAlloc`.
 #[allow(dead_code, reason = "used from step 15")]
 pub(crate) fn map_protection(protect: u32) -> Result<u32, Stop> {
     let base = protect & !(PAGE_NOCACHE | PAGE_WRITECOMBINE);
     match base {
         PAGE_NOACCESS | PAGE_READONLY | PAGE_READWRITE => Ok(base),
         _ => Err(Stop {
-            function: "XMemMapPhysicalPages",
+            function: "XMemVirtualAlloc",
             argument: "protect",
             value: u64::from(protect),
         }),
@@ -250,11 +253,17 @@ mod tests {
             ),
             (
                 MEM_RESERVE | MEM_64K_PAGES,
-                Request::Mappable { top_down: false },
+                Request::Mappable {
+                    top_down: false,
+                    protect: PAGE_READWRITE,
+                },
             ),
             (
                 MEM_RESERVE | MEM_64K_PAGES | MEM_TOP_DOWN,
-                Request::Mappable { top_down: true },
+                Request::Mappable {
+                    top_down: true,
+                    protect: PAGE_READWRITE,
+                },
             ),
         ];
         for (allocation_type, expected) in cases {
@@ -369,6 +378,53 @@ mod tests {
     }
 
     #[test]
+    fn a_mappable_request_keeps_its_protection_without_the_cache_modifiers() {
+        let bases = [PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE];
+        let modifiers = [
+            0,
+            PAGE_NOCACHE,
+            PAGE_WRITECOMBINE,
+            PAGE_NOCACHE | PAGE_WRITECOMBINE,
+        ];
+        for base in bases {
+            for modifier in modifiers {
+                let protect = base | modifier;
+                assert_eq!(
+                    virtual_alloc_request(MEM_RESERVE | MEM_64K_PAGES, 0, protect),
+                    Ok(Request::Mappable {
+                        top_down: false,
+                        protect: base,
+                    }),
+                    "protect {protect:#x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_mappable_request_refuses_an_execute_protection_or_a_guard_page() {
+        let cases = [
+            PAGE_WRITECOPY,
+            PAGE_EXECUTE,
+            PAGE_EXECUTE_READ,
+            PAGE_EXECUTE_READWRITE,
+            PAGE_EXECUTE_WRITECOPY,
+            PAGE_READWRITE | PAGE_GUARD,
+        ];
+        for protect in cases {
+            assert_eq!(
+                virtual_alloc_request(MEM_RESERVE | MEM_64K_PAGES, 0, protect),
+                Err(Stop {
+                    function: "XMemVirtualAlloc",
+                    argument: "protect",
+                    value: u64::from(protect)
+                }),
+                "protect {protect:#x}"
+            );
+        }
+    }
+
+    #[test]
     fn mapped_pages_take_no_access_read_only_or_read_write() {
         assert_eq!(map_protection(PAGE_NOACCESS), Ok(PAGE_NOACCESS));
         assert_eq!(map_protection(PAGE_READONLY), Ok(PAGE_READONLY));
@@ -404,7 +460,7 @@ mod tests {
             assert_eq!(
                 map_protection(protect),
                 Err(Stop {
-                    function: "XMemMapPhysicalPages",
+                    function: "XMemVirtualAlloc",
                     argument: "protect",
                     value: u64::from(protect)
                 }),
