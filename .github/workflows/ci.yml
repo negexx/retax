@@ -50,3 +50,22 @@ jobs:
       # A release link can drop a thread routine that nothing refers to, so the end-to-end tests also run on a release build.
       - name: Test end to end, release build
         run: cargo test --locked --release -p retax --test run --test graphics --test xmem --test stop_on_missing
+
+  # Only a pull request has a base and a head to compare.
+  roadmap:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: github.event_name == 'pull_request'
+    steps:
+      # The default checkout fetches one commit, which has no base to diff against.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Test the roadmap check
+        run: bash .github/scripts/test-check-roadmap.sh
+      - name: Check that a new spec updates the roadmap
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: bash .github/scripts/check-roadmap.sh "$BASE_SHA" "$HEAD_SHA"
