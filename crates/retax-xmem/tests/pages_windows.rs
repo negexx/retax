@@ -10,13 +10,13 @@
 )]
 
 use std::mem::size_of;
-use std::ptr::{with_exposed_provenance, with_exposed_provenance_mut};
+use std::ptr::{null, with_exposed_provenance, with_exposed_provenance_mut};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use retax_xmem::{Failed, PAGE, PageTester};
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, PAGE_READONLY,
-    PAGE_READWRITE, VirtualQuery,
+    MEM_COMMIT, MEM_FREE, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS,
+    PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualQuery,
 };
 
 /// Held by each test. A test that unmaps or releases memory and then looks at its address holds it, so that no other
@@ -43,16 +43,35 @@ fn query(address: usize) -> MEMORY_BASIC_INFORMATION {
     info
 }
 
-/// Writes `byte` at `address`, which is in a page that the test has mapped for writing.
-fn write(address: usize, byte: u8) {
-    // SAFETY: each test passes only an address in a page that it has mapped read-write and not unmapped.
+/// Writes `byte` at `address`.
+///
+/// # Safety
+///
+/// `address` is in a page that the test has mapped read-write and not unmapped.
+unsafe fn write(address: usize, byte: u8) {
+    // SAFETY: the caller says that the page at `address` is mapped read-write, so the write stays in that memory.
     unsafe { with_exposed_provenance_mut::<u8>(address).write_volatile(byte) };
 }
 
-/// The byte at `address`, which is in a page that the test has mapped for reading.
-fn read(address: usize) -> u8 {
-    // SAFETY: each test passes only an address in a page that it has mapped and not unmapped.
+/// The byte at `address`.
+///
+/// # Safety
+///
+/// `address` is in a page that the test has mapped and not unmapped.
+unsafe fn read(address: usize) -> u8 {
+    // SAFETY: the caller says that the page at `address` is mapped, so the read stays in that memory.
     unsafe { with_exposed_provenance::<u8>(address).read_volatile() }
+}
+
+/// An address that nothing in this process uses: the address that Windows gives a reservation, which is released again.
+fn free_address() -> usize {
+    // SAFETY: a null address lets Windows choose a place that nothing uses, and the reservation takes no memory in use.
+    let probe = unsafe { VirtualAlloc(null(), PAGE, MEM_RESERVE, PAGE_NOACCESS) };
+    assert!(!probe.is_null(), "Windows reserves a page");
+    // SAFETY: `probe` is the reservation that was just made, which nothing else uses, and a size of 0 releases all of it.
+    let released = unsafe { VirtualFree(probe, 0, MEM_RELEASE) };
+    assert_ne!(released, 0, "Windows releases the reservation");
+    probe.addr()
 }
 
 /// A new reservation of `pages` read-write pages, which Windows places.
@@ -72,16 +91,25 @@ fn mapped_pages_hold_what_is_written_to_them() {
     // In the middle of the reservation, so that its placeholder is split on both sides.
     assert_eq!(tester.map_row(base + PAGE, 2, Some(&pages)), Ok(()));
     for address in [base + PAGE, base + 2 * PAGE] {
-        assert_eq!(read(address), 0, "a new page is zeroed");
+        // SAFETY: the two pages are mapped by the call above, and nothing has unmapped them.
+        assert_eq!(unsafe { read(address) }, 0, "a new page is zeroed");
     }
-    write(base + PAGE, 0x11);
-    write(base + 2 * PAGE - 1, 0x12);
-    write(base + 2 * PAGE, 0x21);
-    write(base + 3 * PAGE - 1, 0x22);
-    assert_eq!(read(base + PAGE), 0x11);
-    assert_eq!(read(base + 2 * PAGE - 1), 0x12);
-    assert_eq!(read(base + 2 * PAGE), 0x21);
-    assert_eq!(read(base + 3 * PAGE - 1), 0x22);
+    // SAFETY: the pages at these addresses are mapped read-write by the call above, and nothing has unmapped them.
+    unsafe { write(base + PAGE, 0x11) };
+    // SAFETY: as above.
+    unsafe { write(base + 2 * PAGE - 1, 0x12) };
+    // SAFETY: as above.
+    unsafe { write(base + 2 * PAGE, 0x21) };
+    // SAFETY: as above.
+    unsafe { write(base + 3 * PAGE - 1, 0x22) };
+    // SAFETY: as above.
+    assert_eq!(unsafe { read(base + PAGE) }, 0x11);
+    // SAFETY: as above.
+    assert_eq!(unsafe { read(base + 2 * PAGE - 1) }, 0x12);
+    // SAFETY: as above.
+    assert_eq!(unsafe { read(base + 2 * PAGE) }, 0x21);
+    // SAFETY: as above.
+    assert_eq!(unsafe { read(base + 3 * PAGE - 1) }, 0x22);
     assert_eq!(query(base).State, MEM_RESERVE);
     assert_eq!(query(base + 3 * PAGE).State, MEM_RESERVE);
 }
@@ -96,8 +124,10 @@ fn pages_of_a_later_allocation_are_committed_too() {
     assert_eq!(tester.map_row(base, 1, Some(&later)), Ok(()));
     // A page that was not committed shows as reserved, and a write to it would end the test process.
     assert_eq!(query(base).State, MEM_COMMIT);
-    write(base, 0x23);
-    assert_eq!(read(base), 0x23);
+    // SAFETY: the page at `base` is mapped read-write by the call above, and the commit gave it memory.
+    unsafe { write(base, 0x23) };
+    // SAFETY: as above.
+    assert_eq!(unsafe { read(base) }, 0x23);
 }
 
 #[test]
@@ -109,10 +139,14 @@ fn one_page_at_two_addresses_holds_the_same_bytes() {
     let pages = tester.allocate(1).expect("one page");
     assert_eq!(tester.map_row(first, 1, Some(&pages)), Ok(()));
     assert_eq!(tester.map_row(second + PAGE, 1, Some(&pages)), Ok(()));
-    write(first + 0x10, 0x33);
-    assert_eq!(read(second + PAGE + 0x10), 0x33);
-    write(second + PAGE + 0x20, 0x44);
-    assert_eq!(read(first + 0x20), 0x44);
+    // SAFETY: the page at `first` is mapped read-write above, and the same page is mapped at `second + PAGE`.
+    unsafe { write(first + 0x10, 0x33) };
+    // SAFETY: the page at `second + PAGE` is mapped above, and nothing has unmapped it.
+    assert_eq!(unsafe { read(second + PAGE + 0x10) }, 0x33);
+    // SAFETY: the page at `second + PAGE` is mapped read-write above.
+    unsafe { write(second + PAGE + 0x20, 0x44) };
+    // SAFETY: the page at `first` is mapped above, and it is the same page.
+    assert_eq!(unsafe { read(first + 0x20) }, 0x44);
 }
 
 #[test]
@@ -122,11 +156,13 @@ fn bytes_stay_across_unmap_and_map() {
     let base = reservation(&mut tester, 2);
     let pages = tester.allocate(1).expect("one page");
     assert_eq!(tester.map_row(base, 1, Some(&pages)), Ok(()));
-    write(base, 0x55);
+    // SAFETY: the page at `base` is mapped read-write above.
+    unsafe { write(base, 0x55) };
     assert_eq!(tester.map_row(base, 1, None), Ok(()));
     assert_eq!(query(base).State, MEM_RESERVE);
     assert_eq!(tester.map_row(base + PAGE, 1, Some(&pages)), Ok(()));
-    assert_eq!(read(base + PAGE), 0x55);
+    // SAFETY: the page at `base + PAGE` is mapped above, with the bytes that were written at `base`.
+    assert_eq!(unsafe { read(base + PAGE) }, 0x55);
 }
 
 #[test]
@@ -137,12 +173,16 @@ fn mapping_over_a_mapping_replaces_it() {
     let pages = tester.allocate(2).expect("two pages");
     let (old, new) = pages.split_at(1);
     assert_eq!(tester.map_row(base, 1, Some(old)), Ok(()));
-    write(base, 0x66);
+    // SAFETY: the page at `base` is mapped read-write above.
+    unsafe { write(base, 0x66) };
     assert_eq!(tester.map_row(base, 1, Some(new)), Ok(()));
-    assert_eq!(read(base), 0, "the new page is seen");
-    write(base, 0x77);
+    // SAFETY: the page at `base` is mapped above.
+    assert_eq!(unsafe { read(base) }, 0, "the new page is seen");
+    // SAFETY: the page at `base` is mapped read-write above.
+    unsafe { write(base, 0x77) };
     assert_eq!(tester.map_row(base, 1, Some(old)), Ok(()));
-    assert_eq!(read(base), 0x66, "the old page kept its bytes");
+    // SAFETY: the page at `base` is mapped above.
+    assert_eq!(unsafe { read(base) }, 0x66, "the old page kept its bytes");
 }
 
 #[test]
@@ -155,8 +195,10 @@ fn scatter_maps_and_unmaps() {
     assert_eq!(tester.map_scatter(&places, Some(&pages)), Ok(()));
     for address in places {
         assert_eq!(query(address).State, MEM_COMMIT);
-        write(address, 0x88);
-        assert_eq!(read(address), 0x88);
+        // SAFETY: the page at `address` is mapped read-write by the scatter above.
+        unsafe { write(address, 0x88) };
+        // SAFETY: as above.
+        assert_eq!(unsafe { read(address) }, 0x88);
     }
     assert_eq!(tester.map_scatter(&places, None), Ok(()));
     for address in places {
@@ -197,14 +239,18 @@ fn freed_pages_are_allocated_again_with_zeroes() {
     let base = reservation(&mut tester, 1);
     let pages = tester.allocate(1).expect("one page");
     assert_eq!(tester.map_row(base, 1, Some(&pages)), Ok(()));
-    write(base, 0x99);
-    write(base + PAGE - 1, 0x9A);
+    // SAFETY: the page at `base` is mapped read-write above.
+    unsafe { write(base, 0x99) };
+    // SAFETY: the page at `base + PAGE - 1` is in the same page, which is mapped read-write above.
+    unsafe { write(base + PAGE - 1, 0x9A) };
     assert_eq!(tester.map_row(base, 1, None), Ok(()));
     assert_eq!(tester.free(&pages), Ok(()));
     assert_eq!(tester.allocate(1), Ok(pages.clone()));
     assert_eq!(tester.map_row(base, 1, Some(&pages)), Ok(()));
-    assert_eq!(read(base), 0);
-    assert_eq!(read(base + PAGE - 1), 0);
+    // SAFETY: the page at `base` is mapped above.
+    assert_eq!(unsafe { read(base) }, 0);
+    // SAFETY: the page at `base + PAGE - 1` is the same page, which is mapped above.
+    assert_eq!(unsafe { read(base + PAGE - 1) }, 0);
 }
 
 #[test]
@@ -214,12 +260,14 @@ fn a_page_freed_while_mapped_keeps_its_bytes_until_it_is_unmapped() {
     let base = reservation(&mut tester, 2);
     let first = tester.allocate(1).expect("one page");
     assert_eq!(tester.map_row(base, 1, Some(&first)), Ok(()));
-    write(base, 0xAB);
+    // SAFETY: the page at `base` is mapped read-write above.
+    unsafe { write(base, 0xAB) };
     assert_eq!(tester.free(&first), Ok(()));
     // The freed page is not handed out, so nothing zeroes it.
     let second = tester.allocate(1).expect("another page");
     assert_ne!(second, first);
-    assert_eq!(read(base), 0xAB);
+    // SAFETY: the page at `base` is still mapped, since a freed page keeps its bytes until it is unmapped.
+    assert_eq!(unsafe { read(base) }, 0xAB);
     assert_eq!(tester.map_row(base, 1, None), Ok(()));
     assert_eq!(tester.allocate(1), Ok(first));
 }
@@ -253,8 +301,8 @@ fn a_top_down_reservation_is_placed_high_and_one_with_an_address_is_placed_there
         .expect("a top-down reservation");
     // Windows places other allocations far below this, and top-down ones near the top of the user address space.
     assert!(high > 0x7000_0000_0000, "{high:#x}");
-    // An address that nothing in a test process uses.
-    let place = 0x5_0000_0000;
+    // An address that Windows gave a reservation, and which is free again, so nothing in the process uses it.
+    let place = free_address();
     assert_eq!(tester.reserve(place, PAGE, true, PAGE_READWRITE), Ok(place));
 }
 

@@ -33,12 +33,14 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_DECOMMIT, MEM_FREE, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION,
-    MEMORY_MAPPED_VIEW_ADDRESS, PAGE_EXECUTE_READ, PAGE_NOCACHE, PAGE_READWRITE, UnmapViewOfFile,
-    VirtualAlloc, VirtualQuery,
+    MEMORY_MAPPED_VIEW_ADDRESS, PAGE_EXECUTE_READ, PAGE_NOCACHE, PAGE_READONLY, PAGE_READWRITE,
+    UnmapViewOfFile, VirtualAlloc, VirtualQuery,
 };
 
 /// The console's `MEM_64K_PAGES`.
 const MEM_64K_PAGES: u32 = 0x2040_0000;
+/// `MEM_TOP_DOWN`. `windows-sys` gives it only under `Win32_System_SystemServices`, which this crate does not enable.
+const MEM_TOP_DOWN: u32 = 0x0010_0000;
 /// The variable that names the case of the `child` test, and makes it do its work.
 const CASE_VAR: &str = "RETAX_XMEM_SHIMS_CASE";
 /// The code that the stop handler of the child ends it with.
@@ -482,6 +484,48 @@ fn a_default_block_that_virtual_free_keeps_can_still_be_freed() {
     // A block that was not known any more would stop, which aborts this process.
     x_mem_free_default(block, 0);
     assert_eq!(query(block.addr()).State, MEM_FREE);
+}
+
+#[test]
+fn a_mapped_page_has_the_protection_of_its_reservation_and_no_cache_flag() {
+    let _turn = turn();
+    let base = virtual_alloc(
+        0,
+        PAGE,
+        MEM_RESERVE | MEM_64K_PAGES,
+        PAGE_READONLY | PAGE_NOCACHE,
+    );
+    assert_ne!(base, 0, "a read-only mappable reservation");
+    let pages = allocate(1);
+    assert_eq!(map(base, 1, Some(&pages)), base);
+    let info = query(base);
+    assert_eq!((info.State, info.Protect), (MEM_COMMIT, PAGE_READONLY));
+    assert_eq!(map(base, 1, None), base);
+    assert_eq!(release(base, 0, MEM_RELEASE), 1);
+    assert_eq!(free(&pages), 1);
+}
+
+#[test]
+fn a_top_down_reservation_is_placed_high_and_above_a_bottom_up_one() {
+    let _turn = turn();
+    let low = reserve(1);
+    let high = virtual_alloc(
+        0,
+        PAGE,
+        MEM_RESERVE | MEM_64K_PAGES | MEM_TOP_DOWN,
+        PAGE_READWRITE,
+    );
+    assert_ne!(high, 0, "a top-down mappable reservation");
+    assert!(high > low, "{high:#x} is above {low:#x}");
+    // Windows places a top-down reservation near the top of the user address space, as `pages_windows` also checks.
+    assert!(high > 0x7000_0000_0000, "{high:#x}");
+    let pages = allocate(1);
+    assert_eq!(map(high, 1, Some(&pages)), high);
+    write(high, 0x42);
+    assert_eq!(read(high), 0x42);
+    assert_eq!(release(high, 0, MEM_RELEASE), 1);
+    assert_eq!(release(low, 0, MEM_RELEASE), 1);
+    assert_eq!(free(&pages), 1);
 }
 
 /// What one thread does: `rounds` times a reservation, four pages and a default block of its own, filled with bytes

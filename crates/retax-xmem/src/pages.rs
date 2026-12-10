@@ -11,12 +11,20 @@ use crate::{PAGE, SECTION_PAGES, Stop};
 
 /// The Windows calls that the records make. Each gives the Windows error code when it fails. The Windows
 /// implementation makes them on the section and its placeholders.
+///
+/// The records make each call only with the preconditions below. The Windows implementation's SAFETY comments rely on
+/// them: the addresses come from the records, the slots are slots of the one section, a committed slot is one that the
+/// records allocated, and the counts are bounded by the section.
 pub(crate) trait Os {
-    /// Commits `count` pages of the section from slot `first_slot`, through the section's one view.
+    /// Commits `count` pages of the section from slot `first_slot`, through the section's one view. The slots are
+    /// below the end of the section: `first_slot + count` is at most `SECTION_PAGES`.
     fn commit(&mut self, first_slot: u32, count: u32) -> Result<(), u32>;
-    /// Zeroes the page in slot `slot`.
+    /// Zeroes the page in slot `slot`. The slot is committed, because the records zero only the pages that they
+    /// committed.
     fn zero(&mut self, slot: u32) -> Result<(), u32>;
-    /// Reserves `len` bytes of placeholders at `address`, or anywhere if `address` is 0. Gives the base.
+    /// Reserves `len` bytes of placeholders at `address`, or anywhere if `address` is 0, and gives the base. `len` is a
+    /// whole number of pages. Windows takes only free address space, so when `address` is not 0 the range overlaps no
+    /// reservation that the records hold, which they check first.
     fn reserve_placeholder(
         &mut self,
         address: usize,
@@ -24,12 +32,16 @@ pub(crate) trait Os {
         top_down: bool,
     ) -> Result<usize, u32>;
     /// Splits the placeholder that starts at `address`, so that its first `len` bytes are a placeholder of their own.
+    /// The placeholder is one that the records reserved, and no view is mapped in the range.
     fn split(&mut self, address: usize, len: usize) -> Result<(), u32>;
-    /// Maps the page in slot `slot` at the placeholder `address`, with the protection `protect`.
+    /// Maps the page in slot `slot` at the placeholder `address`, with the protection `protect`. The placeholder is one
+    /// page that the records reserved and have not mapped, and the slot is a committed one of the section.
     fn map(&mut self, address: usize, slot: u32, protect: u32) -> Result<(), u32>;
-    /// Unmaps the page at `address`, which becomes a placeholder again.
+    /// Unmaps the view at `address`, which `map` mapped over a placeholder, and which becomes a placeholder again. The
+    /// records still hold the view, or `map` placed it elsewhere and unmaps it at once. Nothing uses its memory.
     fn unmap(&mut self, address: usize) -> Result<(), u32>;
-    /// Releases the reservation of `len` bytes at `base`. When `coalesce` is set, its placeholders are merged first.
+    /// Releases the reservation of `len` bytes at `base`. The records hold the reservation, with its whole length, and
+    /// they have unmapped its views. When `coalesce` is set, its placeholders are merged first.
     fn release_placeholders(&mut self, base: usize, len: usize, coalesce: bool) -> Result<(), u32>;
 }
 
@@ -104,8 +116,9 @@ impl<O: Os> Pages<O> {
     }
 
     /// Allocates `count` pages and gives their numbers. The last freed pages are handed out first, each zeroed;
-    /// the rest are new pages, which are committed. Either all `count` pages are given or none, and a refused call
-    /// changes nothing. A count of 0 gives no numbers and makes no call.
+    /// the rest are new pages, which are committed. Either all `count` pages are given or none. A refused call changes
+    /// no record: the pages, the free list and the reservations are as they were before it. A count of 0 gives no
+    /// numbers and makes no call.
     ///
     /// # Errors
     ///
@@ -1580,5 +1593,92 @@ mod tests {
         assert!(!pages.overlaps_mappable(base + 4 * PAGE, PAGE));
         assert!(!pages.overlaps_mappable(base, 0));
         assert!(pages.overlaps_mappable(base, usize::MAX));
+    }
+
+    #[test]
+    fn a_freed_page_is_reused_when_the_section_is_full() {
+        let mut pages = new_pages();
+        let numbers = pages
+            .allocate(SECTION_PAGES as usize)
+            .expect("the whole section");
+        assert_eq!(pages.free(&[numbers[5]]), Ok(()));
+        pages.os.calls.clear();
+        assert_eq!(pages.allocate(1), Ok(vec![numbers[5]]));
+        assert_eq!(pages.os.calls, [Call::Zero(5)], "no page is committed");
+        assert_eq!(pages.allocate(1), Err(Failed::Refused));
+    }
+
+    #[test]
+    fn freeing_no_pages_succeeds_and_changes_nothing() {
+        let mut pages = new_pages();
+        assert_eq!(pages.allocate(2), Ok(vec![1, 2]));
+        let before = records(&pages);
+        pages.os.calls.clear();
+        assert_eq!(pages.free(&[]), Ok(()));
+        assert_eq!(records(&pages), before);
+        assert_eq!(pages.os.calls, Vec::<Call>::new());
+    }
+
+    #[test]
+    fn a_released_page_with_two_views_is_listed_once_after_both_are_gone() {
+        let mut pages = new_pages();
+        let base = reserve_pages(&mut pages, 4);
+        assert_eq!(pages.allocate(1), Ok(vec![1]));
+        assert_eq!(pages.map_row(base, 1, Some(&[1])), Ok(()));
+        assert_eq!(pages.map_row(base + 2 * PAGE, 1, Some(&[1])), Ok(()));
+        assert_eq!(pages.free(&[1]), Ok(()));
+        assert_eq!(pages.pages, [Page::Released { views: 2 }]);
+        assert_eq!(pages.decommit(base, PAGE), Ok(()));
+        assert_eq!(pages.pages, [Page::Released { views: 1 }]);
+        assert_eq!(pages.free, Vec::<u32>::new(), "one view is still there");
+        assert_eq!(pages.decommit(base + 2 * PAGE, PAGE), Ok(()));
+        assert_eq!(pages.pages, [Page::Free]);
+        assert_eq!(pages.free, [1], "listed once");
+    }
+
+    #[test]
+    fn a_scatter_with_one_address_twice_keeps_the_last_entry() {
+        let mut pages = new_pages();
+        let base = reserve_pages(&mut pages, 4);
+        assert_eq!(pages.allocate(2), Ok(vec![1, 2]));
+        pages.os.calls.clear();
+        assert_eq!(pages.map_scatter(&[base, base], Some(&[1, 2])), Ok(()));
+        assert_eq!(pages.reservations[&base].mapped, BTreeMap::from([(0, 2)]));
+        assert_eq!(
+            pages.pages,
+            [Page::Held { views: 0 }, Page::Held { views: 1 }]
+        );
+        assert_eq!(
+            pages.os.calls.last(),
+            Some(&Call::Map {
+                address: base,
+                slot: 1,
+                protect: PAGE_READWRITE
+            })
+        );
+    }
+
+    #[test]
+    fn a_reservation_at_a_given_address_that_windows_refuses_changes_nothing() {
+        let mut pages = new_pages();
+        pages.os.fail = Some((Op::Reserve, 0, NOT_ENOUGH_MEMORY));
+        assert_eq!(
+            pages.reserve(FIRST_BASE, 2 * PAGE, false, PAGE_READWRITE),
+            Err(Failed::Refused)
+        );
+        assert!(pages.reservations.is_empty());
+        assert_eq!(
+            pages.os.calls,
+            [Call::Reserve {
+                address: FIRST_BASE,
+                len: 2 * PAGE,
+                top_down: false
+            }]
+        );
+        pages.os.fail = None;
+        assert_eq!(
+            pages.reserve(FIRST_BASE, 2 * PAGE, false, PAGE_READWRITE),
+            Ok(FIRST_BASE)
+        );
     }
 }

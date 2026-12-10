@@ -18,6 +18,8 @@ type Calls = Mutex<Vec<(usize, u64)>>;
 
 static ALLOCATED: Calls = Mutex::new(Vec::new());
 static FREED: Calls = Mutex::new(Vec::new());
+/// The addresses of the blocks that the allocate hook returned.
+static HANDED_OUT: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 fn record(calls: &Calls, first: usize, attributes: u64) {
     calls
@@ -30,10 +32,22 @@ fn recorded(calls: &Calls) -> Vec<(usize, u64)> {
     calls.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
+fn handed_out() -> Vec<usize> {
+    HANDED_OUT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
 /// The program's allocate hook. It calls `XMemAllocDefault`, as a program's hook normally does.
 extern "system" fn allocate(size: usize, attributes: u64) -> *mut c_void {
     record(&ALLOCATED, size, attributes);
-    x_mem_alloc_default(size, attributes)
+    let block = x_mem_alloc_default(size, attributes);
+    HANDED_OUT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(block.addr());
+    block
 }
 
 /// The program's free hook.
@@ -64,6 +78,8 @@ fn x_mem_alloc_and_x_mem_free_reach_the_hooks_with_the_same_arguments() {
     let block = x_mem_alloc(0x1234, attributes);
     assert!(!block.is_null());
     assert_eq!(recorded(&ALLOCATED), [(0x1234, attributes)]);
+    // `XMemAlloc` gives the block that the hook returned, and no other.
+    assert_eq!(handed_out(), [block.addr()]);
 
     // SAFETY: `block` is the block that the allocate hook returned, and the free hook passes it to
     // `x_mem_free_default`, which accepts a block that it allocated.
