@@ -37,12 +37,15 @@ pub(crate) fn allocate_block(size: usize) -> *mut c_void {
     unsafe { VirtualAlloc(null(), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }
 }
 
-/// Gives a block of `allocate_block` back to Windows. The error is the Windows error code.
+/// Gives a block of `allocate_block` back to Windows, for `XMemFreeDefault`. A program's `VirtualFree` of a block does not
+/// come here: `virtual_free` calls Windows itself, and then forgets the record of a block that Windows released. The
+/// error is the Windows error code.
 ///
 /// # Safety
 ///
-/// `address` is one that `allocate_block` returned and that has not been given back here, and nothing in retax uses
-/// the block any more. Memory that other code allocated must not be at `address`.
+/// `address` is one that `allocate_block` returned, and the caller took its record out under the lock of the records,
+/// so that no call has given the block back since. Nothing in retax uses the block any more. Memory that other code
+/// allocated must not be at `address`.
 pub(crate) unsafe fn release_block(address: usize) -> Result<(), u32> {
     let block = std::ptr::with_exposed_provenance_mut(address);
     // SAFETY: the caller says that `address` is a block of `allocate_block`. MEM_RELEASE with a size of zero releases
@@ -105,6 +108,21 @@ pub(crate) fn set_last_error(code: u32) {
 fn last_error() -> u32 {
     // SAFETY: GetLastError takes no arguments and reads only this thread's last-error value.
     unsafe { GetLastError() }
+}
+
+/// Checks where `MapViewOfFile3` put the view that it mapped for `address`. A view anywhere else is unmapped with
+/// `unmap`, before the error `ERROR_INVALID_ADDRESS` is given, so that it does not stay mapped. A failed unmapping gives
+/// its own error.
+fn check_placed(
+    view: usize,
+    address: usize,
+    unmap: impl FnOnce(usize) -> Result<(), u32>,
+) -> Result<(), u32> {
+    if view == address {
+        return Ok(());
+    }
+    unmap(view)?;
+    Err(ERROR_INVALID_ADDRESS)
 }
 
 /// The distance of slot `slot` from the start of the section, in bytes, or `None` for a slot outside it.
@@ -194,6 +212,13 @@ impl WindowsOs {
 
 impl Os for WindowsOs {
     fn commit(&mut self, first_slot: u32, count: u32) -> Result<(), u32> {
+        // The pages must lie in the section, or the commit would reach past the view of it.
+        if first_slot
+            .checked_add(count)
+            .is_none_or(|end| end > SECTION_PAGES)
+        {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
         let view = self.view()?;
         let offset = slot_offset(first_slot).ok_or(ERROR_INVALID_PARAMETER)?;
         let len = usize::try_from(count)
@@ -276,11 +301,8 @@ impl Os for WindowsOs {
         if view.Value.is_null() {
             return Err(last_error());
         }
-        // The program uses the address that it asked for, so a view anywhere else is a failure.
-        if view.Value.addr() != address {
-            return Err(ERROR_INVALID_ADDRESS);
-        }
-        Ok(())
+        // The program uses the address that it asked for, so a view anywhere else is a failure, and it is unmapped first.
+        check_placed(view.Value.addr(), address, |at| self.unmap(at))
     }
 
     fn unmap(&mut self, address: usize) -> Result<(), u32> {
@@ -289,7 +311,8 @@ impl Os for WindowsOs {
         };
         // SAFETY: GetCurrentProcess takes no arguments and gives a handle that needs no closing.
         let process = unsafe { GetCurrentProcess() };
-        // SAFETY: `Pages` unmaps only a view that it mapped over a placeholder and still records. The view becomes a
+        // SAFETY: `address` is a view that `map` mapped over a placeholder, and nothing uses its memory: `Pages` unmaps
+        // only the views that it records, and `map` unmaps a view that Windows placed elsewhere. The view becomes a
         // placeholder again, and the section keeps its bytes.
         let unmapped = unsafe { UnmapViewOfFile2(process, view, MEM_PRESERVE_PLACEHOLDER) };
         if unmapped == 0 {
@@ -311,8 +334,82 @@ impl Os for WindowsOs {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::arithmetic_side_effects,
+    reason = "the tests add page offsets to the addresses that Windows gave"
+)]
 mod tests {
+    use std::mem::size_of;
+    use std::ptr::with_exposed_provenance;
+
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+
     use super::*;
+
+    /// What Windows says about the memory at `address`. The query reads none of the bytes there.
+    fn region_at(address: usize) -> MEMORY_BASIC_INFORMATION {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: `info` is the structure that `VirtualQuery` fills, and it lives until the call returns. The query reads
+        // none of the bytes at `address`, so the address may be uncommitted.
+        let written = unsafe {
+            VirtualQuery(
+                with_exposed_provenance(address),
+                &raw mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        assert_ne!(written, 0, "VirtualQuery describes the address");
+        info
+    }
+
+    #[test]
+    fn a_section_page_is_reserved_until_it_is_committed() {
+        // The section is made with SEC_RESERVE, so a page takes no memory until a commit gives it some.
+        let mut os = WindowsOs::default();
+        assert_eq!(os.commit(0, 1), Ok(()));
+        assert_eq!(region_at(os.view).State, MEM_COMMIT);
+        assert_eq!(
+            region_at(os.view + PAGE).State,
+            MEM_RESERVE,
+            "slot 1 was never committed"
+        );
+    }
+
+    #[test]
+    fn a_commit_that_reaches_past_the_section_is_refused_before_windows_is_asked() {
+        let mut os = WindowsOs::default();
+        assert_eq!(
+            os.commit(SECTION_PAGES - 1, 2),
+            Err(ERROR_INVALID_PARAMETER)
+        );
+        assert_eq!(os.commit(u32::MAX, 2), Err(ERROR_INVALID_PARAMETER));
+        // The last page of the section is the last one that a commit can give.
+        assert_eq!(os.commit(SECTION_PAGES - 1, 1), Ok(()));
+    }
+
+    #[test]
+    fn a_view_that_windows_placed_elsewhere_is_unmapped_and_refused() {
+        let mut unmapped = Vec::new();
+        assert_eq!(
+            check_placed(0x2000, 0x1000, |at| {
+                unmapped.push(at);
+                Ok(())
+            }),
+            Err(ERROR_INVALID_ADDRESS)
+        );
+        assert_eq!(unmapped, [0x2000], "the view that was placed elsewhere");
+
+        let mut unmapped = Vec::new();
+        assert_eq!(
+            check_placed(0x1000, 0x1000, |at| {
+                unmapped.push(at);
+                Ok(())
+            }),
+            Ok(())
+        );
+        assert!(unmapped.is_empty(), "a view where it was asked stays");
+        assert_eq!(check_placed(0x2000, 0x1000, |_| Err(5)), Err(5));
+    }
 
     #[test]
     fn committing_committed_pages_succeeds_and_keeps_their_bytes() {

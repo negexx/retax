@@ -133,26 +133,30 @@ pub extern "system" fn x_mem_alloc_default(size: usize, _attributes: u64) -> *mu
 
 /// `XMemFreeDefault`: releases a block of `XMemAllocDefault`. Null is ignored, and any other address stops the
 /// program.
+///
+/// Its signature is safe, though it takes a raw pointer, because the address is never read or written. It is only
+/// compared with the records, and Windows releases it only when the records hold it as a block that `XMemAllocDefault`
+/// returned. Any other address stops the program before anything is released.
 pub extern "system" fn x_mem_free_default(address: *mut c_void, _attributes: u64) {
     let address = address.addr();
-    // The lock is released at the end of this statement, before a stop or a release.
-    let taken = take_block(
-        &mut STATE.lock().unwrap_or_else(PoisonError::into_inner).blocks,
-        address,
-    );
-    match taken {
-        Ok(false) => {}
+    // The record is taken out and the block released in one hold of the lock, so that `virtual_free` cannot release
+    // the same block in between. The stop is made after the lock is released.
+    let failure = with_memory(|memory| match take_block(&mut memory.blocks, address) {
+        Ok(false) => None,
         Ok(true) => {
-            // SAFETY: `take_block` found `address` in the records, so `allocate_block` returned it, and has now taken
-            // it out, so no other call releases it. `virtual_free` takes out a block that the program releases through
-            // it. A program that released the block another way frees it twice, which is the program's error.
-            if let Err(code) = unsafe { os::release_block(address) } {
-                stop(&format!(
-                    "xmem.dll XMemFreeDefault: VirtualFree failed with error {code}"
-                ));
-            }
+            // SAFETY: `take_block` found `address` in the records, and took it out under this same lock, so no release
+            // has given the block back. Each release of a block takes its record out under the lock, here and in
+            // `virtual_free`, and `allocate_block` returned the block. A program that frees it through `VirtualFree`
+            // after this call frees it twice, which is the program's error.
+            let released = unsafe { os::release_block(address) };
+            released.err().map(|code| {
+                format!("xmem.dll XMemFreeDefault: VirtualFree failed with error {code}")
+            })
         }
-        Err(refused) => stop(&refused.to_string()),
+        Err(refused) => Some(refused.to_string()),
+    });
+    if let Some(message) = failure {
+        stop(&message);
     }
 }
 
