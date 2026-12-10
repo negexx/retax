@@ -4,10 +4,13 @@
 //! the same for a program with no DLLs. `Loaded::run` then starts the DLLs, runs the program's process-start routines,
 //! opens the thread events, calls the program's entry point and runs the stop routines of every module.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::{size_of, transmute};
 use std::path::Path;
-use std::ptr::{null_mut, with_exposed_provenance, with_exposed_provenance_mut};
+use std::ptr::{
+    copy_nonoverlapping, null_mut, with_exposed_provenance, with_exposed_provenance_mut,
+};
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use retax_pe::{PeFile, parse};
@@ -18,10 +21,11 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
 use windows_sys::Win32::System::Memory::{PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE};
 use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 
-use crate::checks::{check_supported, entry_rva, library_entry_rva};
+use crate::checks::{check_supported, entry_rva, is_forwarder, library_entry_rva};
 use crate::error::{LoadError, combine};
 use crate::image::{
-    Protection, check_table_readable, exception_table, layout, protection_plan, relocate,
+    Protection, check_table_readable, exception_table, is_readable, layout, protection_plan,
+    relocate,
 };
 use crate::imports::{
     PendingSlot, Slot, StandIn, Target, resolve_set, shares_a_slot, system_resolver, write_slots,
@@ -103,6 +107,10 @@ pub struct Loaded {
     /// The indices into `modules` of the DLLs, in the order they were found, which is the order in which Windows was seen
     /// to give a new thread's attach event.
     attach_order: Vec<usize>,
+    /// The program's named exports: each name's RVA, or `None` for a forwarder.
+    program_exports: HashMap<String, Option<u32>>,
+    /// The program's `SizeOfImage`.
+    program_size: u32,
 }
 
 /// One module that `load_with_libraries` mapped: the program, whose name is empty, or a DLL.
@@ -114,6 +122,8 @@ struct LoadedModule {
     /// The entry point's RVA. The program always has one. A DLL has one unless its header says 0.
     entry_rva: Option<u32>,
     routines: Vec<u32>,
+    /// The protections that the module's memory has.
+    plan: Vec<Protection>,
 }
 
 /// What `write_image` leaves for `load_with_libraries`: the exception table to register, the thread routines to forward,
@@ -289,9 +299,14 @@ pub fn load_with_options(
     if let Some(stop) = options.stop_on_missing {
         missing::set_table(names, stop);
     }
+    // The program is last in start order.
+    let (program_exports, program_size) =
+        set.modules.last().map_or((HashMap::new(), 0), |program| {
+            (named_exports(&program.pe), program.pe.size_of_image)
+        });
     // The modules can run from here on, so their helper DLLs stay loaded for the rest of the process.
     let mut modules = Vec::with_capacity(mapped.len());
-    for ((module, check), (base, done)) in set.modules.iter().zip(&checked).zip(mapped) {
+    for ((module, check), (base, done)) in set.modules.iter().zip(checked).zip(mapped) {
         if let Some(helper) = done.helper {
             helper.keep();
         }
@@ -300,12 +315,27 @@ pub fn load_with_options(
             base,
             entry_rva: check.entry,
             routines: done.routines,
+            plan: check.plan,
         });
     }
     Ok(Loaded {
         modules,
         attach_order: set.discovery,
+        program_exports,
+        program_size,
     })
+}
+
+/// The named exports of `pe`: each name's RVA, or `None` for a forwarder. If two exports share a name, the first counts.
+fn named_exports(pe: &PeFile) -> HashMap<String, Option<u32>> {
+    let mut named = HashMap::new();
+    for function in pe.exports.iter().flat_map(|table| &table.functions) {
+        let rva = (!is_forwarder(pe, function.rva)).then_some(function.rva);
+        for name in &function.names {
+            named.entry(name.clone()).or_insert(rva);
+        }
+    }
+    named
 }
 
 /// Protects every module, registers every exception table, then protects the stand-ins. Gives each module's base with what
@@ -579,6 +609,57 @@ impl Loaded {
             .iter()
             .map(|module| (module.name.clone(), module.base))
             .collect()
+    }
+
+    /// The first `len` bytes of the program's export `name`, as they are in memory, or `None` if the program has no export
+    /// of that name. The exports of the DLLs are not looked at.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Refused` if the export is a forwarder, or if a byte of the range is in memory that cannot be read. Returns
+    /// `OutOfBounds("export")` if the range does not end inside the program's image.
+    pub fn read_program_export(
+        &self,
+        name: &str,
+        len: usize,
+    ) -> Result<Option<Vec<u8>>, LoadError> {
+        let Some(&found) = self.program_exports.get(name) else {
+            return Ok(None);
+        };
+        let rva =
+            found.ok_or_else(|| LoadError::Refused(format!("the export {name} is a forwarder")))?;
+        let outside = || LoadError::OutOfBounds("export");
+        let start = u64::from(rva);
+        let end = u64::try_from(len)
+            .ok()
+            .and_then(|len| start.checked_add(len))
+            .filter(|&end| end <= u64::from(self.program_size))
+            .ok_or_else(outside)?;
+        let program = self.modules.last().ok_or_else(outside)?;
+        if !is_readable(&program.plan, start, end) {
+            return Err(LoadError::Refused(format!(
+                "the export {name} is in memory that cannot be read"
+            )));
+        }
+        let source = with_exposed_provenance::<u8>(program.code_address(rva)?);
+        let mut bytes = vec![0; len];
+        // SAFETY: the `len` bytes at `source` lie in ranges of the program's plan that allow a read (checked above), in an
+        // image that `protect` has given those protections and keeps for the rest of the process. Nothing writes them
+        // during the copy, because no code of a module runs before `run`, which takes `self`. `bytes` is a new buffer of
+        // `len` bytes, so the two do not overlap, and a `u8` needs no alignment.
+        unsafe { copy_nonoverlapping(source, bytes.as_mut_ptr(), len) };
+        Ok(Some(bytes))
+    }
+
+    /// Whether `address` is in executable memory of the program's own image. The code of a DLL is not the program's.
+    #[must_use]
+    pub fn is_program_code(&self, address: usize) -> bool {
+        self.modules.last().is_some_and(|program| {
+            address
+                .checked_sub(program.base)
+                .and_then(|offset| u32::try_from(offset).ok())
+                .is_some_and(|rva| check_executable(&program.plan, rva, "the address").is_ok())
+        })
     }
 }
 
