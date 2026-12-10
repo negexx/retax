@@ -13,3 +13,4 @@ Step 3: complete (commits 0f3a3f6..50f5a3c, check: cargo test -p retax, clippy, 
 Ruling: run-child accepts --software-device anywhere, run only before the program. — run-child is started only by run, which puts it last. — If wrong: two grammars to read in review.
 Ruling: "the program does not continue" means the process is ended; other program threads may run until it has. — The plan stops with ExitProcess so DLL end calls run. — If wrong: the stop must kill the process without end calls.
 Minor (open): the abort branch of stop_program has no test in the repo; the branch review reads it.
+Step 4: implementer sonnet — unsafe code
