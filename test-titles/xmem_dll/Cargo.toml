@@ -23,6 +23,9 @@ indexing_slicing = "warn"
 panic = "warn"
 arithmetic_side_effects = "warn"
 allow_attributes_without_reason = "warn"
+# The other test-title crates allow this lint for PE field names such as name_rva. This crate names no PE fields, so the
+# allow only keeps the lint settings the same.
+similar_names = "allow"
 
 [profile.dev]
 # Optimised even in dev: unoptimised code calls memcpy, memset and memcmp, which this no-CRT link does not provide.
