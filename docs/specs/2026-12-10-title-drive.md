@@ -1,6 +1,6 @@
 # The title drive `G:`
 
-Status: draft, not approved.
+Status: draft. The approach and the covered functions are approved.
 
 ## Goal
 
@@ -17,6 +17,7 @@ A console title finds the files of its package on drive `G:`. Microsoft document
 - Relative paths, the working folder, and what `GetModuleFileNameW` answers.
 - Loading a DLL from `G:` with `LoadLibraryW`.
 - Calls that a program finds with `GetProcAddress`, and calls that Windows' own DLLs make for it.
+- File functions that the covered list does not name.
 - A folder that takes the writes.
 
 ## Constraints
@@ -27,41 +28,56 @@ A console title finds the files of its package on drive `G:`. Microsoft document
 - `retax_child.dll` links the C runtime statically, so a stand-in for a C runtime function calls the one in `ucrtbase.dll`, which the program uses.
 - Nothing in the repository names a program, its paths or its files.
 
+## Approach
+
+retax answers the file functions that a program imports with its own stand-ins, as it answers other imports today. A stand-in whose path is not on `G:` passes its arguments to the Windows function unchanged.
+
+Rejected:
+
+- **Patched Windows functions.** It would cover every caller, but needs code that moves machine instructions, and fails if Windows changes the start of those functions.
+- **A `G:` drive letter made by Windows**, for the process or the session (a device map, `DefineDosDevice`, `subst`). A drive letter cannot be made read-only, so writes would reach the program's folder.
+- **Changing the path strings in the program.** retax does not patch the program's code or data ([ADR 0008](../decisions/0008-host-program-and-slot-zero.md)).
+
+## Covered functions
+
+The file functions with a path that a console title imports from the program itself:
+
+| Imported from | Functions |
+|---|---|
+| `api-ms-win-core-file-l1-1-0.dll` | `CreateFileW`, `CreateDirectoryW`, `DeleteFileW`, `FindFirstFileW`, `GetDiskFreeSpaceExW`, `GetFileAttributesA`, `GetFileAttributesW`, `GetFileAttributesExW`, `RemoveDirectoryW`, `SetFileAttributesW` |
+| `api-ms-win-core-file-l2-1-0.dll` | `MoveFileExW` |
+| `api-ms-win-crt-stdio-l1-1-0.dll` | `fopen`, `_wfopen` |
+| `api-ms-win-crt-filesystem-l1-1-0.dll` | `_wstat64`, `remove` |
+
+Each function of the first two rows is also answered when it is imported from `kernel32.dll`, as DLLs beside a program do.
+
+Rejected: only the call that a run makes today, because a function left out fails without a message. Rejected for now: the functions that only DLLs beside a program import.
+
 ## The path rule
 
 A path is on the title drive when it starts with `G:`, in either case, after an optional `\\?\`. Windows normalizes it first (`GetFullPathNameW`), so `.` and `..` cannot go above the root of the drive. What follows `G:\` is then appended to the program's folder. Every other path reaches Windows unchanged. On a PC that has its own `G:` drive, the program still gets its folder.
 
 ## Reading and writing
 
-A call that only reads is answered from the program's folder. A call that could write, create, delete, rename or change attributes is refused on `G:` and never reaches the folder:
+A call that only reads is answered from the program's folder. A call that could write, create, delete, rename or change attributes is refused on `G:` and never reaches a folder. A refusal gives `ERROR_ACCESS_DENIED`, or `EACCES` from a C runtime function.
 
-- `CreateFileW` and its relatives are answered only for a read access, an existing file and no delete on close.
-- The handle calls (`ReadFile`, `FindNextFileW` and so on) need no stand-in: a handle opened for reading cannot write.
-
-## Approach
-
-Not chosen yet.
-
-1. **Stand-ins at the import table.** retax answers the file functions that the program and its DLLs import, as it answers other imports today. It changes no Windows code and needs one stand-in for each function. It fails for a `G:` path that does not come through an import, such as one given to a function found with `GetProcAddress`.
-2. **Patched Windows functions.** retax rewrites the start of the file functions in the child process, so every caller is covered, Windows' own DLLs included. It needs code that moves machine instructions, either a new dependency or our own unsafe code. It fails if Windows changes the start of those functions, and for calls that go to `ntdll.dll` directly.
-
-Rejected: a `G:` drive letter made by Windows, for the process or the session (a device map, `DefineDosDevice`, `subst`). A drive letter cannot be made read-only, so writes would reach the program's folder.
-
-Rejected: changing the path strings in the program. retax does not patch the program's code or data ([ADR 0008](../decisions/0008-host-program-and-slot-zero.md)).
-
-## Covered functions
-
-Not chosen yet.
-
-1. Every function with a path that the program or a DLL beside it imports, about 25, with the C runtime's.
-2. Only those that the program itself imports, about 15.
-3. Only what a run needs today, and more when a later run needs it. A function left out fails without a message.
+- `CreateFileW` is answered only for read rights, taken from a list of the allowed ones, for an existing file, and without delete on close.
+- A file opened on `G:` does not share write or delete access, so `ReOpenFile` cannot turn its handle into one that writes.
+- No handle to a folder is given on `G:`: it could serve as the root for new files without any write right. `CreateFileW` drops `FILE_FLAG_BACKUP_SEMANTICS`, so opening a folder fails.
+- `fopen` and `_wfopen` are answered only for a mode on a list: `r`, then `b t c n N S R`, then an optional `,ccs=` part. The C runtime's `D` flag would delete the file.
+- `MoveFileExW` is refused when either path is on `G:`.
+- The handle calls (`ReadFile`, `FindNextFileW` and so on) need no stand-in: these handles have no write right.
+- A `G:` path that cannot be mapped, such as a device name, is refused like a write.
 
 ## Risks
 
 - A file call that retax does not cover reaches Windows with the `G:` path and fails there without a message. Accepted: a run shows it.
 - A mapped path longer than 260 characters fails unless Windows allows long paths. Accepted for now.
 - A program that expects to write on `G:` gets an error, as on a read-only drive.
+- A search of `G:\*` gives the `.` and `..` entries, which a drive's root does not have. Accepted.
+- Every covered file call of a program now passes through retax, so a wrong pass-through breaks paths that are not on `G:`. Mitigation: a test of each function with such a path.
+- A program that opens a folder on `G:` as a handle gets an error.
+- A DLL beside the program with the name of a library in the table answers its imports before retax does, so those calls are not covered. A `G:` path then fails at Windows.
 - This slice does not protect the folder against a write through another path. Nothing changes there.
 
 ## Test seams
@@ -72,13 +88,12 @@ Not chosen yet.
 
 ## Acceptance criteria
 
-- [ ] Under `retax run`, the test program reads a file of its own folder through `G:`, with both slash directions and either letter case, by each covered reading call.
-- [ ] Each covered writing call on `G:` returns an error, and the program's folder is the same byte for byte after the run.
+- [ ] Under `retax run`, the test program reads a file of its own folder through `G:`, with both slash directions and either letter case, by each covered reading function.
+- [ ] Each covered writing function returns an error on `G:`, and the program's folder is the same byte for byte after the run.
 - [ ] `G:\..\name` finds `name` in the program's folder, not in its parent.
-- [ ] A path on another drive and a relative path reach Windows unchanged.
+- [ ] A path that is not on `G:` behaves as the Windows function does.
 - [ ] `cargo check`, `cargo test`, `cargo clippy -D warnings` and `cargo fmt --check` pass.
 
 ## Open questions
 
-1. Where the redirect sits.
-2. Which functions are covered.
+None.
