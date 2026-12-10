@@ -19,3 +19,12 @@ Step 3 M2 deferred to step 5: no test process can pass the slot-0 comparison, be
 Step 4: complete (commits fc395fe..8c64e78, check: loader tests, system_dlls, clippy -> pass; review: no blockers or majors)
 Step 4 minors: `host_exe` should refuse a path with a NUL and its limit message should say UTF-16 units (into step 5); a DLL path over MAX_PATH may fail to load (note in ADR 0008); a relative path is reported as "per-thread data: ..." (accepted, the command never passes one); ctx7 /microsoft/windows-rs gave no load-flag values, which a test pins.
 Step 5: implementer sonnet — unsafe code (the slot_zero test program)
+Ruling: `test-titles/basic` may learn about the host: check 7 requires the preferred base there, and checks 14 and 22 look for `retax_child.dll` — the spec places the program at its preferred base, so the old check contradicts it — under `retax run` the program is no longer relocated; the loader's tests still cover relocation.
+Ruling: `slot_zero.rs` starts its index non-zero and checks that it reads 0 — without that no test sees the loader write it — a departure from the plan's wording.
+Step 5: noticed, not part of this slice: check 13 of `xmem_plain.exe` fails about 1 run in 25 under heavy parallel load, with or without the host.
+Step 5: committed as fbc4575; for ADR 0008: the process runs from the run folder, so Windows' application folder for DLL searches is that temp folder.
+Added at the user's request (2026-12-10): the fix for the race in check 13 of `xmem_plain` (commit 2ed820f, picked from `claude/xmem-two-thread-flake`). It was a race in the test program, not in the memory library: 0 failures in 1500 runs through the host, 32 at a time.
+Step 5: complete (commits 72a9929..fbc4575, check: cargo test --workspace, the release line and basic clippy -> pass; review: no blockers or majors)
+Step 5 red evidence: `slot_zero.exe` returned 1 on step 4's code; breaking the preferred base, the host's data, the index write and the no-helper rule each failed its test. `a_planted_dll_...` is a guard that also passes on the old path.
+Step 5: ctx7 /websites/learn_microsoft_en-us_windows_win32_api for TrySubmitThreadpoolCallback, CreateEventW and SetEvent.
+Step 5 minors, into the step 6 dispatch: report the parent's own read error; report why retax_child.dll cannot be used; use `run_title` assertions in the planted-DLL test; the unneeded `unsafe impl Sync` in slot_zero.rs; stale "helper DLL" comments in basic. The paths `cannot write the host program` and `cannot start the program` have no test (not required).
