@@ -106,10 +106,10 @@ Rejected:
 ### Stop protocol (extends ADR 0003)
 
 - A stop writes `stopped` as one line to the status file, prints `error: <message>`, and calls `process::exit(4)`. On Windows, `process::exit` calls `ExitProcess` directly.
-- The parent counts `stopped` only as a complete line, with exit code 4 and no `returned` line. Then the outcome is a stop: the report prints `error: program was stopped` and exits with 1. Exit code 4 without that line is not a stop; the program is reported as having ended itself.
+- The parent counts a complete `stopped` line as a stop, with any exit code and beside any other line. Then the report prints `error: program was stopped` and exits with 1. A cut-short `stopped` line does not count. Without a complete one, exit code 4 is not a stop; the program is reported as having ended itself. After a stop the exit code is not always 4: it can be 0 when the program's entry thread returns just before the stop exits, and a crash code in the case below.
 - `loaded` is written before any program or DLL code runs, so a stop from program code always comes after it.
 - If the `stopped` line cannot be written, the child prints the failure and the message, then calls `process::abort()`. On this toolchain (1.100.1), that fast-fails the process with 0xC0000409, which the parent reads as a crash. A probe built with the pinned toolchain exited with that code. No test in the repository covers this path.
-- A stop raised in a DLL's thread-detach routine ends as a crash. On build 26300, `ExitProcess` from such a routine ends the process with 0xC0000409 before any process-detach call (ADR 0004). The `stopped` line is written, but the exit code makes the parent report a crash, and no end call runs.
+- A stop raised in a DLL's thread-detach routine ends the process with 0xC0000409. On build 26300, `ExitProcess` from such a routine ends the process with that code before any process-detach call (ADR 0004). The `stopped` line is written, so the parent reports a stop, and no end call runs.
 - The hook never panics. Its stderr writes ignore errors (`let _ = writeln!`), because `eprintln!` panics when stderr cannot be written.
 - Without a hook, as in the crate tests, a stop prints and exits with 4.
 - A stop ends the process. Other program threads may run until it has ended. The ledger rules that "the program does not continue" means this.

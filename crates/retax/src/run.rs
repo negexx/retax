@@ -89,8 +89,14 @@ pub enum Outcome {
 
 /// Decides how a program ended, from the child's status file and its exit code.
 ///
-/// The first `returned N` line whose `N` is a u32 is the program's result, but only when the child exits with
-/// 0. With any other exit code, a crash code makes the outcome `Crashed`, and any other code means the program
+/// A complete `stopped` line makes the outcome `Stopped`, whatever the exit code and whatever other lines there are.
+/// The stop hook writes that line, and then the child exits, but the exit code is not always 4: the process can end
+/// with a crash code when the stop comes from a DLL's thread-detach routine, or with 0 when the program's entry thread
+/// returns before the stop exits. The program can write that line too, which only turns its own success into a
+/// failure. A `stopped` line that the cap cut short does not count.
+///
+/// Otherwise, the first `returned N` line whose `N` is a u32 is the program's result, but only when the child exits
+/// with 0. With any other exit code, a crash code makes the outcome `Crashed`, and any other code means the program
 /// ended itself. A crash code is `0xC000_0000` or more (an NTSTATUS exception), or one of `0x8000_0001` to
 /// `0x8000_0004` (a guard page, a misalignment, a breakpoint or a single step). A missing exit code is a crash
 /// too. Only a line that a newline ends counts, since a status read that the cap cut short can end in the middle
@@ -101,23 +107,19 @@ pub enum Outcome {
 /// A `not started` line, which the child writes after `loaded` when running the program fails before its entry point,
 /// such as a DLL's start routine that reports failure, makes the outcome `NotLoaded` too. The program can write to the
 /// status file, so that line counts only with the child's exit code 3 and no `returned` line.
-///
-/// A `stopped` line, which the stop hook writes when the program calls a method that retax does not implement, makes
-/// the outcome `Stopped` when the child exits with 4 and there is no `returned` line. As with `not started`, the
-/// program can write that line too, so it counts only with that exit code and as a complete line.
 pub fn classify(status: &str, exit_code: Option<i32>) -> Outcome {
     let code = exit_code.map_or(u32::MAX, i32::cast_unsigned);
     // The text up to the last newline. A line that the cap cut short has no newline after it, so it is left out.
     let complete = status.rsplit_once('\n').map_or("", |(lines, _)| lines);
+    // Checked before the exit code, which a stop does not always leave as 4.
+    if complete.lines().any(|line| line == "stopped") {
+        return Outcome::Stopped;
+    }
     let returned = complete
         .lines()
         .find_map(|line| line.strip_prefix("returned ")?.parse::<u32>().ok());
     if let (Some(0), Some(value)) = (exit_code, returned) {
         return Outcome::Returned(value);
-    }
-    if returned.is_none() && exit_code == Some(4) && complete.lines().any(|line| line == "stopped")
-    {
-        return Outcome::Stopped;
     }
     if returned.is_none()
         && exit_code == Some(3)
@@ -353,11 +355,12 @@ fn returned_or_not_started(status: &mut File, result: Result<u32, LoadError>) ->
 
 /// The stop hook of `retax-gpu`, called when the program calls a method that retax does not implement. The status
 /// file gets `stopped` as one line, the message is printed, and the child exits with 4, so the DLLs' end routines run.
-/// Two cases differ. A stop raised from a thread-detach routine ends as a crash, with no end routine: on build 26300,
-/// `ExitProcess` from such a routine ends the process before any process detach (docs/decisions/0004). And if the
-/// `stopped` line cannot be written, the failure and the message are printed and the child aborts. The parent reports
-/// that as a crash, and no end routine runs, so a stop never reads as a program that ended itself. It runs on the
-/// program's threads, so it does not panic.
+/// Two cases differ. A stop raised from a thread-detach routine ends the process with a crash code, before any process
+/// detach runs: on build 26300, `ExitProcess` from such a routine ends the process that way (docs/decisions/0004). The
+/// parent still reports it as a stop, because the `stopped` line was written. And if the `stopped` line cannot be
+/// written, the failure and the message are printed and the child aborts. The parent reports that as a crash, and no
+/// end routine runs, so a stop never reads as a program that ended itself. It runs on the program's threads, so it does
+/// not panic.
 fn stop_program(message: &str) -> ! {
     // `STATUS` is set before this hook is set, so every stop finds it. `stop_program` only reads it, and a `OnceLock`
     // cannot be emptied, so it stays set. The `None` arm is only there because `get` returns an `Option`; it counts as
@@ -783,25 +786,44 @@ mod tests {
     }
 
     #[test]
-    fn a_stopped_line_with_another_exit_code_keeps_the_old_outcome() {
-        for code in [0, 1, 3] {
+    fn a_stopped_line_is_a_stop_with_any_exit_code() {
+        for code in [0, 1, 3, 4] {
             assert_eq!(
                 classify("loaded\nstopped\n", Some(code)),
-                Outcome::EndedItself(code.cast_unsigned()),
+                Outcome::Stopped,
                 "exit code {code}"
             );
         }
+        assert_eq!(classify("loaded\nstopped\n", None), Outcome::Stopped);
+    }
+
+    #[test]
+    fn a_stopped_line_with_a_crash_code_is_a_stop() {
+        // A stop raised in a DLL's thread-detach routine ends the process with this code, after the line is written.
+        assert_eq!(
+            classify("loaded\nstopped\n", Some(0xC000_0409_u32.cast_signed())),
+            Outcome::Stopped
+        );
         assert_eq!(
             classify("loaded\nstopped\n", Some(0xC000_0005_u32.cast_signed())),
-            Outcome::Crashed(0xC000_0005)
+            Outcome::Stopped
         );
     }
 
     #[test]
-    fn a_stopped_line_after_a_returned_line_keeps_the_old_outcome() {
+    fn a_stopped_line_beside_a_returned_line_is_a_stop() {
+        // A stop that races the entry thread returning leaves both lines. The exit code is 4, or 0 when the process
+        // ends before the stop exits.
+        for code in [0, 4] {
+            assert_eq!(
+                classify("loaded\nreturned 7\nstopped\n", Some(code)),
+                Outcome::Stopped,
+                "exit code {code}"
+            );
+        }
         assert_eq!(
-            classify("loaded\nreturned 7\nstopped\n", Some(4)),
-            Outcome::EndedItself(4)
+            classify("loaded\nstopped\nreturned 7\n", Some(0)),
+            Outcome::Stopped
         );
     }
 
