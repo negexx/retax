@@ -487,19 +487,34 @@ unsafe extern "system" fn create_fence(
 #[cfg(test)]
 mod tests {
     use std::ffi::c_void;
+    use std::mem::ManuallyDrop;
     use std::ptr::null_mut;
 
     use windows::Win32::Foundation::LUID;
-    use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Device11};
+    use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+    use windows::Win32::Graphics::Direct3D::ID3DBlob;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D_ROOT_SIGNATURE_VERSION_1_0, D3D12_BLEND_DESC, D3D12_BLEND_ONE, D3D12_BLEND_OP_ADD,
+        D3D12_BLEND_ZERO, D3D12_COMPARISON_FUNC_ALWAYS, D3D12_COMPARISON_FUNC_LESS,
+        D3D12_CULL_MODE_NONE, D3D12_DEPTH_STENCIL_DESC, D3D12_DEPTH_STENCILOP_DESC,
+        D3D12_FILL_MODE_SOLID, D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_LOGIC_OP_NOOP,
+        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, D3D12_RASTERIZER_DESC,
+        D3D12_RENDER_TARGET_BLEND_DESC, D3D12_ROOT_SIGNATURE_DESC, D3D12_SHADER_BYTECODE,
+        D3D12_STENCIL_OP_KEEP, D3D12_VERSIONED_ROOT_SIGNATURE_DESC,
+        D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0, ID3D12Device, ID3D12Device11, ID3D12PipelineState,
+        ID3D12RootSignature,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS,
         DXGI_ERROR_NOT_FOUND, IDXGIAdapter1, IDXGIFactory4,
     };
-    use windows::core::{GUID, HRESULT, Interface};
+    use windows::core::{GUID, HRESULT, Interface, PCSTR, s};
 
     use super::{amd_adapter_present, create_device, factory, functions, set_device_choice};
     use crate::DeviceChoice;
     use crate::object::Wrapped;
+    use crate::pipeline::d3d12_serialize_versioned_root_signature;
 
     type CreateDevice = unsafe extern "system" fn(
         *mut c_void,
@@ -692,5 +707,246 @@ mod tests {
         // SAFETY: the last reference; `device` is not used again.
         assert_eq!(unsafe { method(device, 2)(device) }, 0);
         assert_eq!(pc_count(&pc), before - 1);
+    }
+
+    type CreateRootSignature = unsafe extern "system" fn(
+        *mut c_void,
+        u32,
+        *const c_void,
+        usize,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT;
+
+    type CreatePipelineState = unsafe extern "system" fn(
+        *mut c_void,
+        *const D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT;
+
+    /// The method at `position` of the table that `object` points to, with the signature `F`.
+    ///
+    /// # Safety
+    ///
+    /// `object` must be a live object that retax made, and `F` the signature of its method at `position`.
+    unsafe fn method_as<F: Copy>(object: *mut c_void, position: usize) -> F {
+        // SAFETY: the object begins with the pointer to its table of 512 methods.
+        let table = unsafe { object.cast::<*const [usize; 512]>().read() };
+        // SAFETY: that table is a static array.
+        let table = unsafe { &*table };
+        // SAFETY: the caller gives the signature of that method, which is the size of an address.
+        unsafe { std::mem::transmute_copy(&table[position]) }
+    }
+
+    /// Two entry points that compile as the shaders of a triangle. Only that they compile matters here.
+    const SHADERS: &str = "
+        float4 vs(uint vertex : SV_VertexID) : SV_Position { return float4(0.0, 0.0, 0.0, 1.0); }
+        float4 ps() : SV_Target { return float4(1.0, 0.0, 0.0, 1.0); }
+    ";
+
+    /// The bytecode of the entry point `entry` in `SHADERS`, compiled for `target` by `D3DCompile`.
+    fn compile(entry: PCSTR, target: PCSTR) -> Vec<u8> {
+        let mut code = None;
+        // SAFETY: the source is a static string whose length is passed, the names end with a zero byte, and `code` is a local.
+        let result = unsafe {
+            D3DCompile(
+                SHADERS.as_ptr().cast(),
+                SHADERS.len(),
+                s!("pipeline.hlsl"),
+                None,
+                None,
+                entry,
+                target,
+                0,
+                0,
+                &raw mut code,
+                None,
+            )
+        };
+        result.expect("the test shaders compile");
+        let blob: ID3DBlob = code.expect("a compiled shader");
+        // SAFETY: `blob` is live, and the pointer is to its buffer, which lasts as long as `blob`.
+        let start = unsafe { blob.GetBufferPointer() };
+        // SAFETY: `blob` is live.
+        let size = unsafe { blob.GetBufferSize() };
+        // SAFETY: the buffer holds `size` bytes, and `blob` is still alive while they are copied.
+        unsafe { std::slice::from_raw_parts(start.cast::<u8>(), size) }.to_vec()
+    }
+
+    /// An empty root signature: retax serializes it, and the device's `CreateRootSignature` makes it, as the program does.
+    fn root_signature(device: *mut c_void) -> *mut c_void {
+        let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_0,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_0: D3D12_ROOT_SIGNATURE_DESC::default(),
+            },
+        };
+        let mut serialized = null_mut();
+        // SAFETY: `desc` lives across the call, and no error blob is asked for.
+        let result = unsafe {
+            d3d12_serialize_versioned_root_signature(
+                &raw const desc,
+                &raw mut serialized,
+                null_mut(),
+            )
+        };
+        assert_eq!(result.0, 0);
+        // SAFETY: the call gave a new reference to the blob, which this function owns from here on.
+        let blob = unsafe { ID3DBlob::from_raw(serialized) };
+        // SAFETY: `blob` is live, and the pointer is to its buffer, which lasts as long as `blob`.
+        let bytes = unsafe { blob.GetBufferPointer() };
+        // SAFETY: `blob` is live.
+        let length = unsafe { blob.GetBufferSize() };
+
+        // SAFETY: position 16 of a device is `CreateRootSignature`.
+        let create: CreateRootSignature = unsafe { method_as(device, 16) };
+        let mut root = null_mut();
+        // SAFETY: the device is live, and the bytes and the place for the signature live across the call.
+        let result = unsafe {
+            create(
+                device,
+                0,
+                bytes.cast_const(),
+                length,
+                &ID3D12RootSignature::IID,
+                &raw mut root,
+            )
+        };
+        assert_eq!(result.0, 0);
+        root
+    }
+
+    /// A retax object in the place where a PC structure holds a root signature, as the program fills it in.
+    fn as_root_signature(object: *mut c_void) -> ManuallyDrop<Option<ID3D12RootSignature>> {
+        // SAFETY: both are one pointer wide, and the value is never used as an interface nor dropped.
+        unsafe { std::mem::transmute(object) }
+    }
+
+    /// The pointer in the place where a PC structure holds a root signature.
+    fn address_of(root: &ManuallyDrop<Option<ID3D12RootSignature>>) -> *mut c_void {
+        root.as_ref().map_or(null_mut(), Interface::as_raw)
+    }
+
+    /// A shader's bytes, which the description points to without copying them.
+    fn shader(bytes: &[u8]) -> D3D12_SHADER_BYTECODE {
+        D3D12_SHADER_BYTECODE {
+            pShaderBytecode: bytes.as_ptr().cast(),
+            BytecodeLength: bytes.len(),
+        }
+    }
+
+    /// A description of a triangle with `root` as its root signature. Every field the PC checks has a valid value, as the
+    /// graphics program sets them.
+    fn triangle(
+        root: *mut c_void,
+        vertex: &[u8],
+        pixel: &[u8],
+    ) -> D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        let target = D3D12_RENDER_TARGET_BLEND_DESC {
+            SrcBlend: D3D12_BLEND_ONE,
+            DestBlend: D3D12_BLEND_ZERO,
+            BlendOp: D3D12_BLEND_OP_ADD,
+            SrcBlendAlpha: D3D12_BLEND_ONE,
+            DestBlendAlpha: D3D12_BLEND_ZERO,
+            BlendOpAlpha: D3D12_BLEND_OP_ADD,
+            LogicOp: D3D12_LOGIC_OP_NOOP,
+            // Every colour channel is written.
+            RenderTargetWriteMask: 0b1111,
+            ..Default::default()
+        };
+        let face = D3D12_DEPTH_STENCILOP_DESC {
+            StencilFailOp: D3D12_STENCIL_OP_KEEP,
+            StencilDepthFailOp: D3D12_STENCIL_OP_KEEP,
+            StencilPassOp: D3D12_STENCIL_OP_KEEP,
+            StencilFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+        };
+        let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: as_root_signature(root),
+            VS: shader(vertex),
+            PS: shader(pixel),
+            BlendState: D3D12_BLEND_DESC {
+                RenderTarget: [target; 8],
+                ..Default::default()
+            },
+            SampleMask: u32::MAX,
+            RasterizerState: D3D12_RASTERIZER_DESC {
+                FillMode: D3D12_FILL_MODE_SOLID,
+                CullMode: D3D12_CULL_MODE_NONE,
+                DepthClipEnable: true.into(),
+                ..Default::default()
+            },
+            DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
+                DepthFunc: D3D12_COMPARISON_FUNC_LESS,
+                FrontFace: face,
+                BackFace: face,
+                ..Default::default()
+            },
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            NumRenderTargets: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            ..Default::default()
+        };
+        desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc
+    }
+
+    /// Calls `CreateGraphicsPipelineState` twice with one description that names retax's root signature. The call must
+    /// leave the description naming it, or the second call would pass the PC's own root signature where retax's is expected.
+    #[test]
+    fn the_pipeline_description_still_names_the_root_signature_after_the_call() {
+        let mut device = null_mut();
+        // SAFETY: both pointers are to locals of the right types.
+        let result =
+            unsafe { create_device(DeviceChoice::Software, &ID3D12Device::IID, &raw mut device) };
+        assert_eq!(result.0, 0);
+
+        let root = root_signature(device);
+        let vertex = compile(s!("vs"), s!("vs_5_0"));
+        let pixel = compile(s!("ps"), s!("ps_5_0"));
+        let desc = triangle(root, &vertex, &pixel);
+        // SAFETY: position 10 of a device is `CreateGraphicsPipelineState`.
+        let create: CreatePipelineState = unsafe { method_as(device, 10) };
+
+        let mut first = null_mut();
+        // SAFETY: the device is live, and the description and the place for the pipeline live across the call.
+        let result = unsafe {
+            create(
+                device,
+                &raw const desc,
+                &ID3D12PipelineState::IID,
+                &raw mut first,
+            )
+        };
+        assert_eq!(result.0, 0);
+        assert_eq!(
+            address_of(&desc.pRootSignature),
+            root,
+            "the call changed the program's description"
+        );
+
+        let mut second = null_mut();
+        // SAFETY: the device is live, and the description is the one the first call read, still naming retax's root signature.
+        let result = unsafe {
+            create(
+                device,
+                &raw const desc,
+                &ID3D12PipelineState::IID,
+                &raw mut second,
+            )
+        };
+        assert_eq!(result.0, 0);
+
+        for pipeline in [first, second] {
+            // SAFETY: the test holds the only reference to each pipeline state, and does not use it again.
+            assert_eq!(unsafe { method(pipeline, 2)(pipeline) }, 0);
+        }
+        // SAFETY: the test holds the only reference to the root signature.
+        assert_eq!(unsafe { method(root, 2)(root) }, 0);
+        // SAFETY: the last reference; `device` is not used again.
+        assert_eq!(unsafe { method(device, 2)(device) }, 0);
     }
 }

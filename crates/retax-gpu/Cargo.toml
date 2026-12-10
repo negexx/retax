@@ -9,3 +9,7 @@ workspace = true
 
 [dependencies]
 windows = { workspace = true }
+
+[dev-dependencies]
+# The tests compile two shaders with D3DCompile, from Windows' d3dcompiler_47.dll, as the graphics test program does.
+windows = { workspace = true, features = ["Win32_Graphics_Direct3D_Fxc"] }
