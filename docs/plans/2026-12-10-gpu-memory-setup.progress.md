@@ -47,3 +47,7 @@ Ruling: pages-row gets a control run of OpenExistingHeapFromAddress1 on one plai
 Step 8: review found 2 blockers and 3 majors; the risky case is not run until they are fixed.
 Ruling: in page-unmap-open, when the copy has not finished, the heap, buffers, queue and device are kept (not released) and "released" is not printed — releasing what the card may still use is wrong; this changes item 5 of plan step 8 — cost if wrong: memory held until the child exits.
 Ruling: page-unmap-open does not write back through the card — the approved plan asks only for copies out, and a card write into an unmapped page risks more than the result is worth; ADR 0007 states this exception to the spec's "bytes out and back for each case" and the pull request asks the owner to confirm it — cost if wrong: one more case run later.
+Step 8: re-review of the fixes: both blockers fixed; two majors left (a map call after the unmap can panic; the keep-or-release decisions have no test). Second fix round before the risky case runs.
+Ruling: the pages-row output names the call in each line, one more control opens a single page of the row, and copy_polled returns a Result — these differ from the wording of plan steps 7 and 8; the reviews asked for them — cost if wrong: labels only.
+Step 8: recorded beyond the plan: an "unmap" line and a skipped second pass in page-remap, store fences after every CPU write the card then reads, a device line in pages-row.
+Step 8: minor, to step 9: ADR 0007 notes that releasing after "device removed" assumes the card has stopped using the objects.
