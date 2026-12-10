@@ -112,7 +112,8 @@ static STARTED_RESULT: AtomicU32 = AtomicU32::new(0);
 static POOL_RESULT: AtomicU32 = AtomicU32::new(0);
 
 // A failing check returns its own code: 1 to 4 on the main thread, 11 to 14 on the started thread and 21 to 24 on the
-// pool thread. 5 means that the index is not 0, 10 and 20 that the thread could not be started, and 15 and 25 that it did
+// pool thread. 5 means that the index is not 0, and 6 that the thread's slot array or its block in slot 0 is null, which
+// are 16 and 26 on the other two threads. 10 and 20 mean that the thread could not be started, and 15 and 25 that it did
 // not finish in time.
 #[unsafe(no_mangle)]
 pub extern "system" fn start() -> u32 {
@@ -167,7 +168,8 @@ pub extern "system" fn start() -> u32 {
     PASS
 }
 
-/// This thread's block in slot 0: the first entry of the TLS array that the TEB names.
+/// This thread's block in slot 0: the first entry of the TLS array that the TEB names. It is null if the TEB's array is
+/// null, or if the entry is.
 fn slot_zero() -> *mut u8 {
     let array: *const *mut u8;
     // SAFETY: the mov reads this thread's TLS array pointer from the TEB, at gs:[0x58]. It writes no memory and leaves
@@ -179,7 +181,10 @@ fn slot_zero() -> *mut u8 {
             options(nostack, readonly, preserves_flags),
         );
     }
-    // SAFETY: this program has per-thread data, so every thread has an array with at least one entry.
+    if array.is_null() {
+        return null_mut();
+    }
+    // SAFETY: the array is not null, and this program has per-thread data, so the array has an entry for slot 0.
     unsafe { read_volatile(array) }
 }
 
@@ -191,9 +196,13 @@ fn in_block<T>(block: *mut u8, template: *const T) -> *mut T {
 }
 
 /// Checks that `block` holds the first value of the per-thread data. Returns 0, or the number of the first check that
-/// fails: 1 the value, 2 the zero, 3 the pointer into the program, 4 the zero fill.
+/// fails: 1 the value, 2 the zero, 3 the pointer into the program, 4 the zero fill, and 6 that `block` is null.
 fn check(block: *mut u8) -> u32 {
-    // SAFETY: `block` is the calling thread's block in slot 0, and each read is of an aligned field inside it.
+    if block.is_null() {
+        return 6;
+    }
+    // SAFETY: `block` is not null, and it is the calling thread's block in slot 0. Each read is of an aligned field inside
+    // it.
     if unsafe { read_volatile(in_block(block, &raw const TLS_VALUE)) } != 0x0123_4567_89AB_CDEF {
         return 1;
     }

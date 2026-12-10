@@ -1067,9 +1067,33 @@ mod tests {
         usize::try_from(data).expect("the data fits in memory")
     }
 
+    /// The TLS index that Windows wrote for the test binary, read from its image in memory. The index's address comes
+    /// from the file, as `own_template_len` reads it, as an RVA below the preferred base.
+    fn own_index() -> u32 {
+        let path = std::env::current_exe().expect("the test binary has a path");
+        let file = fs::read(path).expect("the test binary can be read");
+        let pe = retax_pe::parse(&file).expect("the test binary is a PE image");
+        let tls = pe.tls.expect("the test binary has per-thread data");
+        let rva = tls
+            .address_of_index_va
+            .checked_sub(pe.image_base)
+            .and_then(|rva| usize::try_from(rva).ok())
+            .expect("the index lies in the image");
+        // SAFETY: a null name gives the handle of this process's executable, and the call reads no memory through the name.
+        let base = unsafe { GetModuleHandleW(null()) }
+            .cast::<u8>()
+            .cast_const();
+        // SAFETY: the test binary's index is four bytes inside its image, which stays mapped, and Windows wrote it when it
+        // started the process. An array of bytes needs no alignment.
+        let index = unsafe { read_volatile(base.wrapping_add(rva).cast::<[u8; 4]>()) };
+        u32::from_le_bytes(index)
+    }
+
     #[test]
     fn slot_zero_passes_the_check_for_what_it_holds_and_not_with_one_byte_changed() {
-        // The test binary is the executable of this process, so slot 0 is its own.
+        // Slot 0 is the test binary's own only if its index is 0. That is checked before slot 0 is read, since another
+        // index would name another module's block.
+        assert_eq!(own_index(), 0, "the test binary's TLS index");
         let len = own_template_len();
         // SAFETY: the test harness started this thread the normal way. Slot 0 is the test binary's, and `len` is the
         // length of its per-thread data.

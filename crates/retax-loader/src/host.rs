@@ -92,7 +92,7 @@ const MAX_PATH_UNITS: usize = 32_767;
 ///
 /// Returns what `parse`, `check_supported`, `layout`, `relocate` and `tls_plan` return: `Parse` for bytes that are not a
 /// PE image, `Refused` for a program the loader does not support, and `OutOfBounds` or `Refused` for per-thread data that
-/// does not fit its image or is over `MAX_TLS_TEMPLATE`, and `Refused` if the memory for the image cannot be allocated.
+/// does not fit its image or is over `MAX_TLS_TEMPLATE`, and `NoMemory` if the memory for the image cannot be allocated.
 pub fn program_tls(program: &[u8]) -> Result<Option<TlsPlan>, LoadError> {
     let pe = parse(program).map_err(LoadError::Parse)?;
     check_supported(&pe)?;
@@ -106,17 +106,17 @@ pub fn program_tls(program: &[u8]) -> Result<Option<TlsPlan>, LoadError> {
     tls_plan(&pe, &image)
 }
 
-/// `size` zero bytes for an image. The memory is reserved first, and a failure gives `Refused`, so an image too large for
+/// `size` zero bytes for an image. The memory is reserved first, and a failure gives `NoMemory`, so an image too large for
 /// the memory is refused and does not abort the process. The zeroing then needs no allocation.
 ///
 /// # Errors
 ///
-/// Returns `Refused` if the allocator cannot give `size` bytes.
+/// Returns `NoMemory` if the allocator cannot give `size` bytes.
 fn zeroed_image(size: usize) -> Result<Vec<u8>, LoadError> {
     let mut image = Vec::new();
-    image.try_reserve_exact(size).map_err(|_| {
-        LoadError::Refused("the memory for the program's image could not be allocated".to_string())
-    })?;
+    image
+        .try_reserve_exact(size)
+        .map_err(|_| LoadError::NoMemory)?;
     image.resize(size, 0);
     Ok(image)
 }
@@ -126,13 +126,13 @@ fn zeroed_image(size: usize) -> Result<Vec<u8>, LoadError> {
 ///
 /// # Errors
 ///
-/// Returns `Helper` if `dll` is not an absolute path. Returns `Refused` if the path holds a NUL or is over 32,767 UTF-16
-/// units, or if the plan's data is over `MAX_TLS_TEMPLATE` bytes. Returns `Helper` if the layout does not fit its file,
-/// which a fixed layout rules out.
+/// Returns `Refused` if `dll` is not an absolute path, if the path holds a NUL or is over 32,767 UTF-16 units, or if the
+/// plan's data is over `MAX_TLS_TEMPLATE` bytes. Returns `Helper` if the layout does not fit its file, which a fixed
+/// layout rules out.
 pub fn host_exe(tls: Option<&TlsPlan>, dll: &Path) -> Result<Vec<u8>, LoadError> {
     // A bare file name would make Windows search for the DLL, so the path must be absolute.
     if !dll.is_absolute() {
-        return Err(LoadError::Helper(
+        return Err(LoadError::Refused(
             "the DLL path is not absolute".to_string(),
         ));
     }
@@ -940,14 +940,9 @@ mod tests {
     }
 
     #[test]
-    fn an_image_that_the_memory_cannot_hold_is_refused_with_its_own_message() {
+    fn an_image_that_the_memory_cannot_hold_is_reported_as_no_memory() {
         // A size that no allocation can have is the impossible case: it must give an error, not a panic or an abort.
-        assert_eq!(
-            zeroed_image(usize::MAX).err(),
-            Some(LoadError::Refused(
-                "the memory for the program's image could not be allocated".to_string()
-            ))
-        );
+        assert_eq!(zeroed_image(usize::MAX).err(), Some(LoadError::NoMemory));
     }
 
     #[test]
@@ -956,7 +951,7 @@ mod tests {
             host_exe(None, Path::new("retax_child.dll")).expect_err("a relative path is refused");
         assert_eq!(
             error,
-            LoadError::Helper("the DLL path is not absolute".to_string())
+            LoadError::Refused("the DLL path is not absolute".to_string())
         );
     }
 
