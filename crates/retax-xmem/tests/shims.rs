@@ -92,10 +92,28 @@ fn read(address: usize) -> u8 {
     unsafe { with_exposed_provenance::<u8>(address).read_volatile() }
 }
 
-/// Writes `byte` over `len` bytes from `address`.
+/// The pieces of the `len` bytes from `address`, in order, as (address, length) pairs. A piece ends at the next 64 KB
+/// page boundary, or at the end of the bytes, so each piece lies in one page. Each page is a view of its own.
+fn pieces(address: usize, len: usize) -> Vec<(usize, usize)> {
+    let end = address + len;
+    let mut start = address;
+    let mut found = Vec::new();
+    while start < end {
+        let next_boundary = (start / PAGE + 1) * PAGE;
+        let stop = next_boundary.min(end);
+        found.push((start, stop - start));
+        start = stop;
+    }
+    found
+}
+
+/// Writes `byte` over `len` bytes from `address`, one piece at a time, so that no write crosses a page.
 fn fill(address: usize, len: usize, byte: u8) {
-    // SAFETY: each test passes only a range that it has mapped read-write, or allocated, and still has.
-    unsafe { with_exposed_provenance_mut::<u8>(address).write_bytes(byte, len) };
+    for (start, piece) in pieces(address, len) {
+        // SAFETY: each test passes only a range that it has mapped read-write, or allocated, and still has. Each piece
+        // lies inside that range, in one page.
+        unsafe { with_exposed_provenance_mut::<u8>(start).write_bytes(byte, piece) };
+    }
 }
 
 /// Whether all `len` bytes from `address` are `byte`.
@@ -174,6 +192,30 @@ fn scatter(addresses: &[usize], numbers: Option<&[usize]>) -> i32 {
 fn release(address: usize, size: usize, free_type: u32) -> i32 {
     // SAFETY: each test passes memory that it has itself and no longer uses, or an address that Windows refuses.
     unsafe { virtual_free(with_exposed_provenance_mut(address), size, free_type) }
+}
+
+#[test]
+fn a_write_is_split_at_each_page_boundary() {
+    // Ranges that start inside a page, on a page boundary, and across several pages, as `fill` writes them.
+    let ranges = [
+        (PAGE - 3, 10),
+        (PAGE, PAGE),
+        (PAGE + 5, 3 * PAGE - 7),
+        (2 * PAGE - 1, 2),
+    ];
+    for (address, len) in ranges {
+        let mut next = address;
+        for (start, piece) in pieces(address, len) {
+            assert_eq!(start, next, "the pieces follow one another");
+            assert_eq!(
+                start / PAGE,
+                (start + piece - 1) / PAGE,
+                "a piece of {piece} bytes at {start:#x} crosses a page"
+            );
+            next = start + piece;
+        }
+        assert_eq!(next, address + len, "the pieces cover the bytes");
+    }
 }
 
 #[test]
