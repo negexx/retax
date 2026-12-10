@@ -13,11 +13,13 @@ use windows_sys::Win32::Globalization::{
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
-    AreFileApisANSI, CreateFileW, FILE_CREATION_DISPOSITION, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAGS_AND_ATTRIBUTES, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
-    FILE_READ_EA, FILE_SHARE_MODE, FILE_SHARE_READ, FindFirstFileW, GET_FILEEX_INFO_LEVELS,
-    GetDiskFreeSpaceExW, GetFileAttributesA, GetFileAttributesExW, GetFileAttributesW,
-    INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE, WIN32_FIND_DATAW,
+    AreFileApisANSI, CreateDirectoryW, CreateFileW, DeleteFileW, FILE_CREATION_DISPOSITION,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAGS_AND_ATTRIBUTES,
+    FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_READ_EA, FILE_SHARE_MODE, FILE_SHARE_READ,
+    FindFirstFileW, GET_FILEEX_INFO_LEVELS, GetDiskFreeSpaceExW, GetFileAttributesA,
+    GetFileAttributesExW, GetFileAttributesW, INVALID_FILE_ATTRIBUTES, MOVE_FILE_FLAGS,
+    MoveFileExW, OPEN_EXISTING, READ_CONTROL, RemoveDirectoryW, SYNCHRONIZE, SetFileAttributesW,
+    WIN32_FIND_DATAW,
 };
 
 use crate::path::{Route, on_title_drive, on_title_drive_narrow, route};
@@ -190,6 +192,94 @@ pub unsafe extern "system" fn get_file_attributes_ex_w(
         // SAFETY: `mapped` ends with a NUL, and `information` is the caller's, for `level`.
         unsafe { GetFileAttributesExW(mapped, level, information) }
     })
+}
+
+/// `CreateDirectoryW`. No folder is made on the title drive.
+///
+/// # Safety
+///
+/// The arguments must be what `CreateDirectoryW` accepts.
+#[must_use]
+pub unsafe extern "system" fn create_directory_w(
+    name: *const u16,
+    security: *const SECURITY_ATTRIBUTES,
+) -> i32 {
+    // SAFETY: the caller gives a null name or one that ends with a NUL.
+    if !unsafe { on_title_drive(name) } {
+        // SAFETY: the caller's arguments are what the function accepts.
+        return unsafe { CreateDirectoryW(name, security) };
+    }
+    refuse(0)
+}
+
+/// `DeleteFileW`. No file on the title drive is deleted.
+///
+/// # Safety
+///
+/// `name` must be what `DeleteFileW` accepts.
+#[must_use]
+pub unsafe extern "system" fn delete_file_w(name: *const u16) -> i32 {
+    // SAFETY: the caller gives a null name or one that ends with a NUL.
+    if !unsafe { on_title_drive(name) } {
+        // SAFETY: the caller's argument is what the function accepts.
+        return unsafe { DeleteFileW(name) };
+    }
+    refuse(0)
+}
+
+/// `RemoveDirectoryW`. No folder on the title drive is removed.
+///
+/// # Safety
+///
+/// `name` must be what `RemoveDirectoryW` accepts.
+#[must_use]
+pub unsafe extern "system" fn remove_directory_w(name: *const u16) -> i32 {
+    // SAFETY: the caller gives a null name or one that ends with a NUL.
+    if !unsafe { on_title_drive(name) } {
+        // SAFETY: the caller's argument is what the function accepts.
+        return unsafe { RemoveDirectoryW(name) };
+    }
+    refuse(0)
+}
+
+/// `SetFileAttributesW`. No attribute on the title drive is changed.
+///
+/// # Safety
+///
+/// `name` must be what `SetFileAttributesW` accepts.
+#[must_use]
+pub unsafe extern "system" fn set_file_attributes_w(
+    name: *const u16,
+    attributes: FILE_FLAGS_AND_ATTRIBUTES,
+) -> i32 {
+    // SAFETY: the caller gives a null name or one that ends with a NUL.
+    if !unsafe { on_title_drive(name) } {
+        // SAFETY: the caller's arguments are what the function accepts.
+        return unsafe { SetFileAttributesW(name, attributes) };
+    }
+    refuse(0)
+}
+
+/// `MoveFileExW`. Nothing is moved from or to the title drive.
+///
+/// # Safety
+///
+/// The arguments must be what `MoveFileExW` accepts.
+#[must_use]
+pub unsafe extern "system" fn move_file_ex_w(
+    existing: *const u16,
+    new: *const u16,
+    flags: MOVE_FILE_FLAGS,
+) -> i32 {
+    // SAFETY: the caller gives a null name or one that ends with a NUL.
+    let from_drive = unsafe { on_title_drive(existing) };
+    // SAFETY: the caller gives a null name or one that ends with a NUL.
+    let to_drive = unsafe { on_title_drive(new) };
+    if !from_drive && !to_drive {
+        // SAFETY: the caller's arguments are what the function accepts.
+        return unsafe { MoveFileExW(existing, new, flags) };
+    }
+    refuse(0)
 }
 
 /// Fails a call as a read-only drive does: `failure`, with `ERROR_ACCESS_DENIED` as the last error.

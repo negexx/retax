@@ -18,8 +18,9 @@ use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
 
 pub use kernel::{
-    create_file_w, find_first_file_w, get_disk_free_space_ex_w, get_file_attributes_a,
-    get_file_attributes_ex_w, get_file_attributes_w,
+    create_directory_w, create_file_w, delete_file_w, find_first_file_w, get_disk_free_space_ex_w,
+    get_file_attributes_a, get_file_attributes_ex_w, get_file_attributes_w, move_file_ex_w,
+    remove_directory_w, set_file_attributes_w,
 };
 pub use path::{Route, route};
 
