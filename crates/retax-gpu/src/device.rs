@@ -4,6 +4,8 @@ use std::ffi::c_void;
 use std::io::{self, Write};
 use std::ptr::{self, null, null_mut};
 use std::sync::OnceLock;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use windows::Win32::Foundation::{S_FALSE, S_OK};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
@@ -123,8 +125,16 @@ fn amd_adapter(factory: &IDXGIFactory4) -> windows::core::Result<Option<IDXGIAda
     Ok(pick_amd(&infos).and_then(|index| adapters.into_iter().nth(index)))
 }
 
-/// The PC device on the adapter `choice` asks for; `None` when there is no such adapter.
-fn pc_device(choice: DeviceChoice) -> windows::core::Result<Option<ID3D12Device>> {
+/// How many times `pc_device` asked the PC for a device with an output pointer; only tests count it.
+#[cfg(test)]
+static PC_DEVICES_ASKED_FOR: AtomicUsize = AtomicUsize::new(0);
+
+/// Makes the PC device on the adapter `choice` asks for, and writes it to `out` when `out` is given.
+/// `Ok(false)` when there is no such adapter, so no device is made.
+fn pc_device(
+    choice: DeviceChoice,
+    out: Option<&mut Option<ID3D12Device>>,
+) -> windows::core::Result<bool> {
     let factory = factory()?;
     let adapter = match choice {
         DeviceChoice::Amd => amd_adapter(&factory)?,
@@ -132,12 +142,19 @@ fn pc_device(choice: DeviceChoice) -> windows::core::Result<Option<ID3D12Device>
         DeviceChoice::Software => Some(unsafe { factory.EnumWarpAdapter::<IDXGIAdapter1>() }?),
     };
     let Some(adapter) = adapter else {
-        return Ok(None);
+        return Ok(false);
     };
-    let mut device = None;
-    // SAFETY: `adapter` is a live adapter, and `device` is a local the binding writes the new device to.
-    unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &raw mut device) }?;
-    Ok(device)
+    let out = match out {
+        Some(device) => {
+            #[cfg(test)]
+            PC_DEVICES_ASKED_FOR.fetch_add(1, Ordering::SeqCst);
+            &raw mut *device
+        }
+        None => null_mut(),
+    };
+    // SAFETY: `adapter` is a live adapter, and `out` is null or points to a live `Option` the binding writes to.
+    unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, out) }?;
+    Ok(true)
 }
 
 /// Creates a Direct3D 12 device and writes retax's own object for it to `device`.
@@ -157,19 +174,24 @@ pub unsafe fn create_device(
     let accepted = [ID3D12Device::IID, ID3D12Device11::IID];
     // SAFETY: the caller gives a null `riid` or one that points to a `GUID`.
     unsafe { object::check_interface(riid, &accepted, "D3D12XboxCreateDevice") };
-    match pc_device(choice) {
+    let mut pc = None;
+    // A null `device` only asks whether a device can be made, so the PC is given no pointer to write one to.
+    match pc_device(choice, (!device.is_null()).then_some(&mut pc)) {
         // Only a missing AMD card gives no device: a successful `D3D12CreateDevice` always gives one.
-        Ok(None) => {
+        Ok(false) => {
             // Not `eprintln!`, which panics when stderr cannot be written.
             let _ = writeln!(io::stderr(), "error: {NO_AMD_CARD}");
             DXGI_ERROR_NOT_FOUND
         }
-        Ok(Some(_)) if device.is_null() => S_FALSE,
-        Ok(Some(pc)) => {
-            // SAFETY: `device` is not null, so the caller says it is valid for writing.
-            unsafe { device.write(object::wrap(Kind::Device, pc)) };
-            S_OK
-        }
+        Ok(true) => match pc {
+            Some(pc) => {
+                // SAFETY: `device` is not null, so the caller says it is valid for writing.
+                unsafe { device.write(object::wrap(Kind::Device, pc)) };
+                S_OK
+            }
+            // Nothing was written: the PC was only asked, and it would have made a device.
+            None => S_FALSE,
+        },
         Err(error) => {
             let result = error.code();
             // Not `eprintln!`, which panics when stderr cannot be written.
@@ -511,7 +533,12 @@ mod tests {
     };
     use windows::core::{GUID, HRESULT, Interface, PCSTR, s};
 
-    use super::{amd_adapter_present, create_device, factory, functions, set_device_choice};
+    use std::sync::atomic::Ordering;
+
+    use super::{
+        PC_DEVICES_ASKED_FOR, amd_adapter_present, create_device, factory, functions,
+        set_device_choice,
+    };
     use crate::DeviceChoice;
     use crate::child::in_child;
     use crate::object::Wrapped;
@@ -589,6 +616,18 @@ mod tests {
         let result =
             unsafe { create_device(DeviceChoice::Software, &ID3D12Device::IID, null_mut()) };
         assert_eq!(result.0, 1);
+    }
+
+    #[test]
+    fn a_null_result_pointer_makes_no_pc_device() {
+        if in_child("device::tests::a_null_result_pointer_makes_no_pc_device") {
+            return;
+        }
+        // SAFETY: a null result pointer is allowed.
+        let result =
+            unsafe { create_device(DeviceChoice::Software, &ID3D12Device::IID, null_mut()) };
+        assert_eq!(result.0, 1);
+        assert_eq!(PC_DEVICES_ASKED_FOR.load(Ordering::SeqCst), 0);
     }
 
     /// Whether the PC device behind `device` is Windows' software device.
