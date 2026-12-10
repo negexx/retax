@@ -107,13 +107,20 @@ fn pieces(address: usize, len: usize) -> Vec<(usize, usize)> {
     found
 }
 
-/// Writes `byte` over `len` bytes from `address`, one piece at a time, so that no write crosses a page.
-fn fill(address: usize, len: usize, byte: u8) {
+/// Writes `byte` over the `len` bytes from `address`, one piece at a time. For each piece, `write` makes the write,
+/// given the piece's start, its length and `byte`. A piece lies in one page, so no write crosses from one page into
+/// the next.
+fn fill(address: usize, len: usize, byte: u8, mut write: impl FnMut(usize, usize, u8)) {
     for (start, piece) in pieces(address, len) {
-        // SAFETY: each test passes only a range that it has mapped read-write, or allocated, and still has. Each piece
-        // lies inside that range, in one page.
-        unsafe { with_exposed_provenance_mut::<u8>(start).write_bytes(byte, piece) };
+        write(start, piece, byte);
     }
+}
+
+/// Writes `byte` over the `len` bytes from `address`, which `fill` gives as one piece of a page.
+fn write_piece(address: usize, len: usize, byte: u8) {
+    // SAFETY: each test passes only a range that it has mapped read-write, or allocated, and still has. Each piece that
+    // `fill` gives lies in that range and in one page.
+    unsafe { with_exposed_provenance_mut::<u8>(address).write_bytes(byte, len) };
 }
 
 /// Whether all `len` bytes from `address` are `byte`.
@@ -195,8 +202,8 @@ fn release(address: usize, size: usize, free_type: u32) -> i32 {
 }
 
 #[test]
-fn a_write_is_split_at_each_page_boundary() {
-    // Ranges that start inside a page, on a page boundary, and across several pages, as `fill` writes them.
+fn fill_makes_writes_that_stay_in_one_page() {
+    // Ranges that start inside a page, on a page boundary, and across several pages.
     let ranges = [
         (PAGE - 3, 10),
         (PAGE, PAGE),
@@ -204,17 +211,22 @@ fn a_write_is_split_at_each_page_boundary() {
         (2 * PAGE - 1, 2),
     ];
     for (address, len) in ranges {
+        // The closure records each write that `fill` makes, and makes none, so these addresses need no memory.
+        let mut writes = Vec::new();
+        fill(address, len, 0x5A, |start, piece, _| {
+            writes.push((start, piece));
+        });
         let mut next = address;
-        for (start, piece) in pieces(address, len) {
-            assert_eq!(start, next, "the pieces follow one another");
+        for (start, piece) in writes {
+            assert_eq!(start, next, "the writes follow one another");
             assert_eq!(
                 start / PAGE,
                 (start + piece - 1) / PAGE,
-                "a piece of {piece} bytes at {start:#x} crosses a page"
+                "a write of {piece} bytes at {start:#x} crosses a page"
             );
             next = start + piece;
         }
-        assert_eq!(next, address + len, "the pieces cover the bytes");
+        assert_eq!(next, address + len, "the writes cover the bytes");
     }
 }
 
@@ -716,10 +728,10 @@ fn rounds(
         let pages = allocate(PAGES);
         assert_eq!(map(base, PAGES, Some(&pages)), base);
         assert!(holds(base, PAGES * PAGE, 0), "new pages are zeroed");
-        fill(base, PAGES * PAGE, byte);
+        fill(base, PAGES * PAGE, byte, write_piece);
         let block = x_mem_alloc_default(PAGE, 0);
         assert!(!block.is_null());
-        fill(block.addr(), PAGE, byte);
+        fill(block.addr(), PAGE, byte, write_piece);
         // Each thread receives the other's message after it has written its bytes, so both are written before either
         // is checked.
         to_other
