@@ -6,8 +6,14 @@
     clippy::multiple_unsafe_ops_per_block
 )]
 
+mod alloc;
 mod checks;
+mod os;
 
+pub use alloc::{
+    install, x_mem_alloc, x_mem_alloc_default, x_mem_free, x_mem_free_default,
+    x_mem_is_tools_mem_available, x_mem_transfer_memory,
+};
 pub use checks::{AllocationHooks, Stop};
 
 /// The size of a page: 64 KB. Default blocks and mappable reservations start on this boundary.
