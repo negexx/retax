@@ -1,5 +1,7 @@
 //! The `retax` command. Its code is in the `retax_child` library, which also builds `retax_child.dll` from it.
 
+#![deny(unsafe_code)]
+
 use std::ffi::OsString;
 use std::process::ExitCode;
 

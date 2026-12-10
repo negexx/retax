@@ -65,8 +65,9 @@ pub fn command(args: &[OsString]) -> ExitCode {
             }
         },
         Ok(Command::Run(program, options)) => run::run_parent(&program, options),
+        // `retax.exe` has its own per-thread data in slot 0, so the program gets a helper DLL.
         Ok(Command::RunChild(folder, program, options)) => {
-            ExitCode::from(run::run_child(&folder, &program, options))
+            ExitCode::from(run::run_child(&folder, &program, options, false))
         }
         Err(message) => {
             eprintln!("error: {message}\n{USAGE}");
@@ -86,20 +87,24 @@ pub fn child_exit(run: impl FnOnce() -> u8 + UnwindSafe) -> u32 {
 #[allow(unsafe_code, reason = "the host program calls this export by name")]
 #[unsafe(no_mangle)]
 pub extern "system" fn retax_child_main() -> u32 {
-    let args: Vec<OsString> = env::args_os().skip(1).collect();
-    match parse_command(&args) {
-        Ok(Command::RunChild(folder, program, options)) => {
-            child_exit(|| run::run_child(&folder, &program, options))
+    // Everything runs inside `child_exit`, `eprintln!` too, which panics when stderr cannot be written.
+    child_exit(|| {
+        let args: Vec<OsString> = env::args_os().skip(1).collect();
+        match parse_command(&args) {
+            // The host holds the program's per-thread data in slot 0.
+            Ok(Command::RunChild(folder, program, options)) => {
+                run::run_child(&folder, &program, options, true)
+            }
+            Ok(_) => {
+                eprintln!("error: the DLL runs only run-child");
+                2
+            }
+            Err(message) => {
+                eprintln!("error: {message}");
+                2
+            }
         }
-        Ok(_) => {
-            eprintln!("error: the DLL runs only run-child");
-            2
-        }
-        Err(message) => {
-            eprintln!("error: {message}");
-            2
-        }
-    }
+    })
 }
 
 /// Reads the command line. `run` and `run-child` are read here, and anything else goes to

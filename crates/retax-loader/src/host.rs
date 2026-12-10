@@ -111,9 +111,9 @@ pub fn program_tls(program: &[u8]) -> Result<Option<TlsPlan>, LoadError> {
 ///
 /// # Errors
 ///
-/// Returns `Helper` if `dll` is not an absolute path. Returns `Refused` if the path is over 32,767 characters, or if the
-/// plan's data is over `MAX_TLS_TEMPLATE` bytes. Returns `Helper` if the layout does not fit its file, which a fixed layout
-/// rules out.
+/// Returns `Helper` if `dll` is not an absolute path. Returns `Refused` if the path holds a NUL or is over 32,767 UTF-16
+/// units, or if the plan's data is over `MAX_TLS_TEMPLATE` bytes. Returns `Helper` if the layout does not fit its file,
+/// which a fixed layout rules out.
 pub fn host_exe(tls: Option<&TlsPlan>, dll: &Path) -> Result<Vec<u8>, LoadError> {
     // A bare file name would make Windows search for the DLL, so the path must be absolute.
     if !dll.is_absolute() {
@@ -122,9 +122,13 @@ pub fn host_exe(tls: Option<&TlsPlan>, dll: &Path) -> Result<Vec<u8>, LoadError>
         ));
     }
     let units: Vec<u16> = dll.as_os_str().encode_wide().collect();
+    // The host reads the path up to the first NUL, so a path that holds one would name another file.
+    if units.contains(&0) {
+        return Err(LoadError::Refused("the DLL path holds a NUL".to_string()));
+    }
     if units.len() > MAX_PATH_UNITS {
         return Err(LoadError::Refused(
-            "the DLL path is over 32,767 characters".to_string(),
+            "the DLL path is over 32,767 UTF-16 units".to_string(),
         ));
     }
     if let Some(plan) = tls {
@@ -929,6 +933,17 @@ mod tests {
     }
 
     #[test]
+    fn a_path_with_a_nul_is_refused() {
+        // Windows would read the path only up to the NUL, and load another file.
+        let error = host_exe(None, Path::new("C:\\retax\\retax_child.dll\0.txt"))
+            .expect_err("a path with a NUL is refused");
+        assert_eq!(
+            error,
+            LoadError::Refused("the DLL path holds a NUL".to_string())
+        );
+    }
+
+    #[test]
     fn a_template_over_the_limit_is_refused() {
         let over = usize::try_from(MAX_TLS_TEMPLATE).expect("the limit fits") + 1;
         let error = host_exe(Some(&plan_of(vec![0; over])), &dll_path())
@@ -952,7 +967,7 @@ mod tests {
         let error = host_exe(None, Path::new(&too_long)).expect_err("32,768 units is refused");
         assert_eq!(
             error,
-            LoadError::Refused("the DLL path is over 32,767 characters".to_string())
+            LoadError::Refused("the DLL path is over 32,767 UTF-16 units".to_string())
         );
     }
 

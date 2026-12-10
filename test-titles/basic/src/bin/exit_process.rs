@@ -90,12 +90,14 @@ unsafe extern "system" fn on_thread_event(
         return;
     }
     let text = b"end call\n";
+    // The length of the text is far below `u32::MAX`, and a `no_std` program has no use for a panic here.
+    let len = u32::try_from(text.len()).unwrap_or(0);
     let mut written: u32 = 0;
     // SAFETY: GetStdHandle takes a constant and reads no memory.
     let handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
-    // SAFETY: `text` is readable for its 9 bytes, and `written` is a `u32` that the call writes. A null overlapped
+    // SAFETY: `text` is readable for its `len` bytes, and `written` is a `u32` that the call writes. A null overlapped
     // pointer is allowed for a handle that was not opened for overlapped I/O, and a bad handle makes the call fail.
-    unsafe { WriteFile(handle, text.as_ptr(), 9, &raw mut written, null_mut()) };
+    unsafe { WriteFile(handle, text.as_ptr(), len, &raw mut written, null_mut()) };
 }
 
 #[unsafe(no_mangle)]
