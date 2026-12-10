@@ -18,18 +18,20 @@
     reason = "the helpers fail loudly, as test functions do, and multiply sizes that Windows reports"
 )]
 
+use std::arch::x86_64::_mm_sfence;
+use std::cell::Cell;
 use std::env;
 use std::ffi::c_void;
 use std::fmt::{self, Display, Formatter};
 use std::io::{self, Write};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::ptr;
 use std::slice;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use retax_xmem::{Failed, PAGE, PageTester};
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{E_FAIL, HANDLE};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_FEATURE_DATA_EXISTING_HEAPS,
@@ -53,7 +55,7 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-use windows::core::Interface;
+use windows::core::{HRESULT, Interface};
 
 /// Names the case a child runs. Unset, the test is the parent that runs every case.
 const CASE: &str = "RETAX_HEAP_CASE";
@@ -78,9 +80,11 @@ const CASES: [&str; 10] = [
 /// How long the parent waits for one case before it kills it.
 const CASE_LIMIT: Duration = Duration::from_secs(300);
 
-/// How long the risky case waits for one copy. Its text in the printed lines is `COPY_TIMED_OUT`.
+/// How long the parent waits, after a kill, for the child to be gone before it starts the next case.
+const REAP_WAIT: Duration = Duration::from_secs(10);
+
+/// How long the risky case waits for one copy before it gives up on it.
 const COPY_LIMIT: Duration = Duration::from_secs(10);
-const COPY_TIMED_OUT: &str = "timed out after 10 s";
 
 /// What the program's memory holds when a case starts.
 const A: u8 = 0x11;
@@ -97,6 +101,11 @@ fn print_line(text: impl Display) {
 /// Prints one result of `case`.
 fn report(case: &str, key: &str, value: impl Display) {
     print_line(format_args!("{case}: {key} {value}"));
+}
+
+/// The text of a copy that the card did not finish within `limit`.
+fn timed_out(limit: Duration) -> String {
+    format!("timed out after {} s", limit.as_secs())
 }
 
 /// The physical memory that is free, and the memory that every process together has committed.
@@ -224,10 +233,32 @@ fn buffer_desc(bytes: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
 /// The address of the bytes of `buffer`, an upload or readback buffer. It stays mapped until the buffer is released.
 fn map(buffer: &ID3D12Resource) -> *mut u8 {
     let mut data = ptr::null_mut();
-    // SAFETY: the buffer is one the CPU can reach, and `data` is a local that receives the address. No range says the
-    // CPU may read all of it.
+    // SAFETY: the buffer is an upload or readback buffer, which the CPU may map, and `data` is a local that receives the
+    // address. A null read range (`None`) says that the CPU may read all of the subresource.
     unsafe { buffer.Map(0, None, Some(&raw mut data)) }.expect("the buffer is mapped");
     data.cast()
+}
+
+/// Orders the CPU's writes before the card's reads. Write-combined memory and upload buffers need it, because their writes
+/// may still sit in CPU buffers that the card's copy does not wait for.
+fn store_fence() {
+    // SAFETY: `_mm_sfence` takes no arguments, and it needs only SSE, which every x86_64 processor has.
+    unsafe { _mm_sfence() };
+}
+
+/// Whether `fence` reaches `value` within `limit`. It looks every 10 ms, and gives up once `limit` has passed.
+fn reaches(fence: &ID3D12Fence, value: u64, limit: Duration) -> bool {
+    let start = Instant::now();
+    loop {
+        // SAFETY: the fence is live.
+        if unsafe { fence.GetCompletedValue() } >= value {
+            return true;
+        }
+        if start.elapsed() >= limit {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// What the card's copies need: a direct queue, one list that is recorded again for each copy, and a fence.
@@ -330,18 +361,31 @@ impl Gpu {
     }
 
     /// Records a copy of the first `bytes` bytes of `from` to `to` and hands it to the queue, which signals `next` when
-    /// the card has done it. Gives the time of the handing over. Buffers need no barriers here: one in `COMMON` is promoted
-    /// by its first use in a list, and decays when the list has run.
-    fn submit(&mut self, from: &ID3D12Resource, to: &ID3D12Resource, bytes: u64) -> Instant {
-        // SAFETY: every copy before this one is done: `copy` waits for it, and after a `copy_polled` that gave up no
-        // further copy is made.
-        unsafe { self.allocator.Reset() }.expect("the allocator is reset");
+    /// the card has done it. Gives the time of the handing over, or the error that stopped it. No list is recorded while
+    /// the copy before has not finished, because the allocator and the list are still in use then. Buffers need no
+    /// barriers here: one in `COMMON` is promoted by its first use in a list, and decays when the list has run.
+    fn submit(
+        &mut self,
+        from: &ID3D12Resource,
+        to: &ID3D12Resource,
+        bytes: u64,
+    ) -> windows::core::Result<Instant> {
+        // SAFETY: the fence is live.
+        let finished = unsafe { self.fence.GetCompletedValue() };
+        if finished < self.next {
+            return Err(windows::core::Error::new(
+                E_FAIL,
+                "an earlier copy has not finished",
+            ));
+        }
+        // SAFETY: the fence has reached the copy before, so the card is done with the allocator.
+        unsafe { self.allocator.Reset() }?;
         // SAFETY: the list is closed, and the allocator is the live one it was made with.
-        unsafe { self.list.Reset(&self.allocator, None) }.expect("the list is opened");
+        unsafe { self.list.Reset(&self.allocator, None) }?;
         // SAFETY: the list is open, and both buffers are live and hold at least `bytes` bytes.
         unsafe { self.list.CopyBufferRegion(to, 0, from, 0, bytes) };
         // SAFETY: the list is open.
-        unsafe { self.list.Close() }.expect("the list closes");
+        unsafe { self.list.Close() }?;
         let lists = [Some(
             self.list
                 .cast::<ID3D12CommandList>()
@@ -352,15 +396,20 @@ impl Gpu {
         // SAFETY: the one list is closed, and the caller keeps the buffers it copies until the card is done with them.
         unsafe { self.queue.ExecuteCommandLists(&lists) };
         // SAFETY: the fence is live.
-        unsafe { self.queue.Signal(&self.fence, self.next) }.expect("the fence is signalled");
-        start
+        unsafe { self.queue.Signal(&self.fence, self.next) }?;
+        Ok(start)
     }
 
     /// Copies as `submit` does and waits for the card. The time is from handing the list to the queue until the card has
     /// done it.
     fn copy(&mut self, from: &ID3D12Resource, to: &ID3D12Resource, bytes: u64) -> Duration {
-        let start = self.submit(from, to, bytes);
-        // SAFETY: the fence is live; with no event the call returns once the value is reached.
+        let start = self
+            .submit(from, to, bytes)
+            .expect("the copy is handed to the queue");
+        // The wait is for `self.next`, with a null event. The Fences section of the Direct3D 12 documentation
+        // (learn.microsoft.com, user-mode heap synchronization) describes a wait as blocking until the fence reaches
+        // the value. It does not describe a null event, so the reads after this wait rely on it blocking.
+        // SAFETY: the fence is live.
         unsafe {
             self.fence
                 .SetEventOnCompletion(self.next, HANDLE::default())
@@ -369,27 +418,19 @@ impl Gpu {
         start.elapsed()
     }
 
-    /// Copies as `submit` does and looks every 10 ms, for up to `limit`, whether the card has done it. It never blocks
-    /// for longer. After `false` the list is still in use, so no further copy may be made. A removed device counts as
-    /// done, because its fence reads `u64::MAX`.
+    /// Copies as `submit` does and looks, for up to `limit`, whether the card has done it. It never waits for longer.
+    /// `false` means the list is still in use, so no further copy may be made. An error means the hand-over failed, so the
+    /// caller treats the copy as unfinished. A removed device may read as finished, so a caller asks the device before it
+    /// believes the fence.
     fn copy_polled(
         &mut self,
         from: &ID3D12Resource,
         to: &ID3D12Resource,
         bytes: u64,
         limit: Duration,
-    ) -> bool {
-        let start = self.submit(from, to, bytes);
-        loop {
-            // SAFETY: the fence is live.
-            if unsafe { self.fence.GetCompletedValue() } >= self.next {
-                return true;
-            }
-            if start.elapsed() >= limit {
-                return false;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
+    ) -> windows::core::Result<bool> {
+        self.submit(from, to, bytes)?;
+        Ok(reaches(&self.fence, self.next, limit))
     }
 
     /// GB/s from the fastest of 5 copies.
@@ -402,41 +443,80 @@ impl Gpu {
     }
 }
 
+/// The code that `GetDeviceRemovedReason` gives once the device is gone, or `None` while it is there.
+fn removal(device: &ID3D12Device3) -> Option<HRESULT> {
+    // SAFETY: the call has no pointer arguments.
+    unsafe { device.GetDeviceRemovedReason() }
+        .err()
+        .map(|error| error.code())
+}
+
 /// Prints whether the card's device is still there.
 fn device_line(case: &str, device: &ID3D12Device3) {
-    // SAFETY: the call has no pointer arguments.
-    match unsafe { device.GetDeviceRemovedReason() } {
-        Ok(()) => report(case, "device", "ok"),
-        Err(error) => report(
-            case,
-            "device",
-            format_args!("removed {:#010x}", error.code().0),
-        ),
+    match removal(device) {
+        None => report(case, "device", "ok"),
+        Some(code) => report(case, "device", format_args!("removed {:#010x}", code.0)),
     }
 }
 
-/// Prints that no heap could be opened.
-fn open_failed(case: &str, error: &windows::core::Error) {
+/// Prints that the call `call` gave no heap, with its error.
+fn open_failed(case: &str, call: &str, error: &windows::core::Error) {
     report(
         case,
-        "open",
-        format_args!("failed {:#010x}", error.code().0),
+        &format!("{call} failed"),
+        format_args!("{:#010x}", error.code().0),
     );
 }
 
-/// Opens a heap over the program's memory and checks that the program and the card see each other's bytes.
+/// Opens a heap with `open`, and prints the memory before and after the open, and either the open time and the heap's
+/// size, or the error. `call` names the call in the lines. Gives the heap, when the call gave one.
+fn open_reported(
+    case: &str,
+    gpu: &Gpu,
+    call: &str,
+    open: impl Fn(&Gpu) -> windows::core::Result<ID3D12Heap>,
+) -> Option<ID3D12Heap> {
+    report(case, "memory before", memory_line());
+    let start = Instant::now();
+    let opened = open(gpu);
+    let time = start.elapsed();
+    let heap = match opened {
+        Ok(heap) => heap,
+        Err(error) => {
+            open_failed(case, call, &error);
+            return None;
+        }
+    };
+    // SAFETY: the heap is live.
+    let desc = unsafe { heap.GetDesc() };
+    report(
+        case,
+        call,
+        format_args!(
+            "ok in {} us, heap {} bytes",
+            time.as_micros(),
+            desc.SizeInBytes
+        ),
+    );
+    report(case, "memory open", memory_line());
+    Some(heap)
+}
+
+/// Opens a heap over the program's memory and checks that the program and the card see each other's bytes. Gives whether
+/// the checks ran, which they do not when the heap does not open.
 ///
 /// # Safety
 ///
 /// `memory` must be the start of an allocation of `bytes` bytes that the CPU can read and write, that holds pattern `A`
 /// and that nothing else uses until this returns.
-unsafe fn check_heap(case: &str, gpu: &mut Gpu, memory: *mut u8, bytes: usize) {
+unsafe fn check_heap(case: &str, gpu: &mut Gpu, memory: *mut u8, bytes: usize) -> bool {
     let open = |gpu: &Gpu| gpu.open(memory.cast_const().cast());
     // SAFETY: the caller says what `check_heap_with` asks for, and the heap of an allocation's address is over it.
-    unsafe { check_heap_with(case, gpu, memory, bytes, A, open) };
+    unsafe { check_heap_with(case, gpu, memory, bytes, A, "open", open) }
 }
 
-/// The checks of `check_heap`, over the heap that `open` makes.
+/// The checks of `check_heap`, over the heap that `open` makes, with `first_seed` as the pattern that the memory holds.
+/// `call` names the open call in its lines. Gives whether the checks ran.
 ///
 /// # Safety
 ///
@@ -448,32 +528,13 @@ unsafe fn check_heap_with(
     memory: *mut u8,
     bytes: usize,
     first_seed: u8,
+    call: &str,
     open: impl Fn(&Gpu) -> windows::core::Result<ID3D12Heap>,
-) {
+) -> bool {
     let size = u64::try_from(bytes).expect("the size fits");
-    report(case, "memory before", memory_line());
-    let start = Instant::now();
-    let opened = open(gpu);
-    let time = start.elapsed();
-    let heap = match opened {
-        Ok(heap) => heap,
-        Err(error) => {
-            open_failed(case, &error);
-            return;
-        }
+    let Some(heap) = open_reported(case, gpu, call, open) else {
+        return false;
     };
-    // SAFETY: the heap is live.
-    let desc = unsafe { heap.GetDesc() };
-    report(
-        case,
-        "open",
-        format_args!(
-            "ok in {} us, heap {} bytes",
-            time.as_micros(),
-            desc.SizeInBytes
-        ),
-    );
-    report(case, "memory open", memory_line());
 
     // The buffers are dropped at the end of this block, so the memory line after it does not count them.
     {
@@ -488,6 +549,7 @@ unsafe fn check_heap_with(
         let upload = gpu.buffer(D3D12_HEAP_TYPE_UPLOAD, size);
         // SAFETY: the mapped buffer holds `bytes` bytes, and the card does not use it yet.
         fill(unsafe { slice::from_raw_parts_mut(map(&upload), bytes) }, B);
+        store_fence();
         gpu.copy(&upload, &placed, size);
         // SAFETY: the caller's memory holds `bytes` bytes, and the card has finished writing them.
         let back = verdict(unsafe { slice::from_raw_parts(memory, bytes) }, B);
@@ -495,6 +557,7 @@ unsafe fn check_heap_with(
 
         // SAFETY: the caller's memory holds `bytes` bytes, and the card is idle.
         fill(unsafe { slice::from_raw_parts_mut(memory, bytes) }, C);
+        store_fence();
         gpu.copy(&placed, &readback, size);
         // SAFETY: the mapped buffer holds `bytes` bytes, and the card has finished writing them.
         let after = verdict(unsafe { slice::from_raw_parts(read, bytes) }, C);
@@ -511,6 +574,7 @@ unsafe fn check_heap_with(
     drop(heap);
     report(case, "memory released", memory_line());
     device_line(case, &gpu.device);
+    true
 }
 
 /// The speeds of the other way, with the card's own memory: how fast it reads there, and how fast the program's bytes get
@@ -533,6 +597,7 @@ unsafe fn video_memory(case: &str, gpu: &mut Gpu, memory: *const u8, bytes: usiz
             let start = Instant::now();
             // SAFETY: both hold `bytes` bytes and do not overlap, and the card is idle.
             unsafe { ptr::copy_nonoverlapping(memory, mapped, bytes) };
+            store_fence();
             gpu.copy(&upload, &video, size);
             start.elapsed()
         })
@@ -559,6 +624,7 @@ fn ordinary(case: &str, gpu: &mut Gpu, bytes: usize, protect: PAGE_PROTECTION_FL
     );
     // SAFETY: the allocation holds `bytes` bytes that can be written, and only this function knows it.
     fill(unsafe { slice::from_raw_parts_mut(memory, bytes) }, A);
+    store_fence();
     // SAFETY: as above, and it now holds pattern A.
     unsafe { check_heap(case, gpu, memory, bytes) };
     if case == "plain-256m" {
@@ -567,6 +633,7 @@ fn ordinary(case: &str, gpu: &mut Gpu, bytes: usize, protect: PAGE_PROTECTION_FL
     }
     // SAFETY: `memory` starts the allocation, and the heap over it is released.
     unsafe { VirtualFree(memory.cast(), 0, MEM_RELEASE) }.expect("the memory is freed");
+    device_line(case, &gpu.device);
 }
 
 /// 64 KB pages of `retax-xmem` mapped in a row, which is how a program's memory looks under retax. What is reserved and
@@ -641,8 +708,27 @@ fn page_one(case: &str, gpu: &mut Gpu) {
     row.unmap();
 }
 
-/// Measures whether one heap can cover 4 pages mapped in a row: first how much `OpenExistingHeapFromAddress` covers, then
-/// `OpenExistingHeapFromAddress1`, which takes a size, where the runtime has it.
+/// Opens a heap over `bytes` bytes at `address` with `OpenExistingHeapFromAddress1`, and prints the result under `name`.
+/// The heap is dropped at once.
+fn open_control(case: &str, device: &ID3D12Device13, name: &str, address: *const u8, bytes: usize) {
+    // SAFETY: the call only looks the range up; what is not memory it can open gives an error.
+    match unsafe { device.OpenExistingHeapFromAddress1::<ID3D12Heap>(address.cast(), bytes) } {
+        Ok(heap) => {
+            // SAFETY: the heap is live.
+            let desc = unsafe { heap.GetDesc() };
+            report(
+                case,
+                name,
+                format_args!("ok, heap {} bytes", desc.SizeInBytes),
+            );
+        }
+        Err(error) => report(case, name, format_args!("failed {:#010x}", error.code().0)),
+    }
+}
+
+/// Measures whether one heap can cover 4 pages mapped in a row. `OpenExistingHeapFromAddress` gives the size it covers, and
+/// `OpenExistingHeapFromAddress1`, which takes a size, is run over the row. Two controls run it over one page at the same
+/// address, and over a plain block of 4 pages that is not mapped from pages.
 fn pages_row(case: &str, gpu: &mut Gpu) {
     let row = Row::new(4);
     let memory = row.memory();
@@ -655,11 +741,11 @@ fn pages_row(case: &str, gpu: &mut Gpu) {
             let desc = unsafe { heap.GetDesc() };
             report(
                 case,
-                "one call",
+                "OpenExistingHeapFromAddress",
                 format_args!("covers {} bytes", desc.SizeInBytes),
             );
         }
-        Err(error) => open_failed(case, &error),
+        Err(error) => open_failed(case, "OpenExistingHeapFromAddress", &error),
     }
     match gpu.device.cast::<ID3D12Device13>() {
         Ok(device) => {
@@ -668,10 +754,50 @@ fn pages_row(case: &str, gpu: &mut Gpu) {
                 unsafe { device.OpenExistingHeapFromAddress1(memory.cast_const().cast(), bytes) }
             };
             // SAFETY: the pages hold pattern A, only this function knows them, and the heap is over the same range.
-            unsafe { check_heap_with(case, gpu, memory, bytes, A, open) };
+            unsafe {
+                check_heap_with(
+                    case,
+                    gpu,
+                    memory,
+                    bytes,
+                    A,
+                    "OpenExistingHeapFromAddress1",
+                    open,
+                )
+            };
+            open_control(
+                case,
+                &device,
+                "OpenExistingHeapFromAddress1 one page",
+                memory.cast_const(),
+                PAGE,
+            );
+            // SAFETY: new memory at a place that Windows chooses.
+            let plain =
+                unsafe { VirtualAlloc(None, 4 * PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) }
+                    .cast::<u8>();
+            assert!(
+                !plain.is_null(),
+                "VirtualAlloc failed: {}",
+                windows::core::Error::from_thread()
+            );
+            open_control(
+                case,
+                &device,
+                "OpenExistingHeapFromAddress1 plain block of 4 pages",
+                plain.cast_const(),
+                4 * PAGE,
+            );
+            // SAFETY: `plain` starts the allocation, and no heap over it is left.
+            unsafe { VirtualFree(plain.cast(), 0, MEM_RELEASE) }.expect("the memory is freed");
         }
-        Err(_) => report(case, "OpenExistingHeapFromAddress1", "not in this runtime"),
+        Err(error) => report(
+            case,
+            "OpenExistingHeapFromAddress1",
+            format_args!("not in this runtime, cast failed {:#010x}", error.code().0),
+        ),
     }
+    device_line(case, &gpu.device);
     row.unmap();
 }
 
@@ -715,7 +841,8 @@ fn pages_many(case: &str, gpu: &Gpu) {
     row.unmap();
 }
 
-/// Measures a page that is unmapped and mapped again between two heaps over it.
+/// Measures a page that is unmapped and mapped again between two heaps over it. The second pass runs only when the first
+/// one ran its checks, because only then does the page hold the pattern that the second pass starts with.
 fn page_remap(case: &str, gpu: &mut Gpu) {
     let mut row = Row::new(1);
     let memory = row.memory();
@@ -723,17 +850,31 @@ fn page_remap(case: &str, gpu: &mut Gpu) {
     // SAFETY: the page is mapped read-write, and only this function knows it.
     fill(unsafe { slice::from_raw_parts_mut(memory, bytes) }, A);
     // SAFETY: as above, and it now holds pattern A.
-    unsafe { check_heap(case, gpu, memory, bytes) };
-    // The heap is released by now. The page ends the checks holding pattern C.
-    let again = row.try_unmap().and_then(|()| row.map_again());
+    let first = unsafe { check_heap(case, gpu, memory, bytes) };
+    // The heap is released by now. When the checks ran, the page ends them holding pattern C.
+    let unmapped = row.try_unmap();
+    let unmap_ok = unmapped.is_ok();
+    report(case, "unmap", map_verdict(unmapped));
+    if !unmap_ok {
+        print_line(format_args!("{case}: map again skipped, the unmap failed"));
+        return;
+    }
+    let again = row.map_again();
     let mapped = again.is_ok();
     report(case, "map again", map_verdict(again));
     if !mapped {
         return;
     }
+    if !first {
+        print_line(format_args!(
+            "{case}: second pass skipped, the first did not open"
+        ));
+        row.unmap();
+        return;
+    }
     let open = |gpu: &Gpu| gpu.open(memory.cast_const().cast());
     // SAFETY: the page is mapped read-write at the same address, holds pattern C and only this function knows it.
-    unsafe { check_heap_with(case, gpu, memory, bytes, C, open) };
+    unsafe { check_heap_with(case, gpu, memory, bytes, C, "open", open) };
     row.unmap();
 }
 
@@ -752,45 +893,62 @@ fn readback_verdict(bytes: &[u8]) -> String {
     }
 }
 
-/// Copies the page's buffer to `readback` with a limit, and prints whether the card finished, the device, and what
-/// arrived. `when` names the copy in the lines. Gives whether the card finished.
+/// How a polled copy ended. `Unfinished` is a copy that timed out, or whose hand-over failed while the device was there: the
+/// card may still use the buffers after it. `Removed` is a device that is gone, which does no more work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ended {
+    Finished,
+    Unfinished,
+    Removed,
+}
+
+/// Copies the page's buffer to `readback` with a limit, and prints what the copy came to, the device, and what arrived
+/// when the card finished. `when` names the copy in the lines.
 fn copy_and_report(
     case: &str,
     gpu: &mut Gpu,
     placed: &ID3D12Resource,
     readback: &ID3D12Resource,
     when: &str,
-) -> bool {
+) -> Ended {
     let read = map(readback);
     // SAFETY: the mapped buffer holds `PAGE` bytes, and the card does not use it now.
     fill(unsafe { slice::from_raw_parts_mut(read, PAGE) }, C);
     let size = u64::try_from(PAGE).expect("the size fits");
-    let done = gpu.copy_polled(placed, readback, size, COPY_LIMIT);
-    let outcome = if done { "done" } else { COPY_TIMED_OUT };
+    let attempt = gpu.copy_polled(placed, readback, size, COPY_LIMIT);
+    // The device is asked first, because a removed device may read as a finished fence.
+    let (outcome, ended) = if let Some(code) = removal(&gpu.device) {
+        (format!("device removed {:#010x}", code.0), Ended::Removed)
+    } else {
+        match attempt {
+            Ok(true) => ("done".to_owned(), Ended::Finished),
+            Ok(false) => (timed_out(COPY_LIMIT), Ended::Unfinished),
+            Err(error) => (format!("failed: {error}"), Ended::Unfinished),
+        }
+    };
     report(case, &format!("copy {when}"), outcome);
     device_line(case, &gpu.device);
-    if done {
+    if ended == Ended::Finished {
         // SAFETY: the mapped buffer holds `PAGE` bytes, and the card has finished with it.
         let arrived = readback_verdict(unsafe { slice::from_raw_parts(read, PAGE) });
         report(case, &format!("bytes {when}"), arrived);
     }
-    done
+    ended
 }
 
 /// Measures what happens when a page is unmapped while a heap is open over it. This may remove the device or reset the
-/// display driver, so it runs last, and every line is printed as soon as it is known.
-fn page_unmap_open(case: &str, gpu: &mut Gpu) {
+/// display driver, so it runs last, and every line is printed as soon as it is known. A heap, buffer or page that the card
+/// may still use when the case ends is kept, not released.
+fn page_unmap_open(case: &str, mut gpu: Gpu) {
     let mut row = Row::new(1);
     let bytes = row.len();
     let size = u64::try_from(bytes).expect("the size fits");
     // SAFETY: the page is mapped read-write, and only this function knows it.
     fill(unsafe { slice::from_raw_parts_mut(row.memory(), bytes) }, A);
-    let heap = match gpu.open(row.memory().cast_const().cast()) {
-        Ok(heap) => heap,
-        Err(error) => {
-            open_failed(case, &error);
-            return;
-        }
+    let Some(heap) = open_reported(case, &gpu, "open", |gpu: &Gpu| {
+        gpu.open(row.memory().cast_const().cast())
+    }) else {
+        return;
     };
     let placed = gpu.placed(&heap, size);
     let readback = gpu.buffer(D3D12_HEAP_TYPE_READBACK, size);
@@ -800,20 +958,65 @@ fn page_unmap_open(case: &str, gpu: &mut Gpu) {
     report(case, "bytes out", out);
 
     // From here on the CPU does not touch the page while it is unmapped.
-    report(case, "unmap while open", map_verdict(row.try_unmap()));
-    let done = copy_and_report(case, gpu, &placed, &readback, "after unmap");
-
-    report(case, "map again", map_verdict(row.map_again()));
-    // A list that is still in use cannot be recorded again, and a removed device takes no more work.
-    // SAFETY: the call has no pointer arguments.
-    if done && unsafe { gpu.device.GetDeviceRemovedReason() }.is_ok() {
-        copy_and_report(case, gpu, &placed, &readback, "after map again");
+    let unmapped = row.try_unmap();
+    let unmap_ok = unmapped.is_ok();
+    report(case, "unmap while open", map_verdict(unmapped));
+    let after_unmap = if unmap_ok {
+        Some(copy_and_report(
+            case,
+            &mut gpu,
+            &placed,
+            &readback,
+            "after unmap",
+        ))
     } else {
-        print_line(format_args!("{case}: copy after map again skipped"));
+        print_line(format_args!(
+            "{case}: copy after unmap skipped, the unmap failed"
+        ));
+        None
+    };
+
+    let again = row.map_again();
+    let mapped = again.is_ok();
+    report(case, "map again", map_verdict(again));
+    // A copy is made only when the copy before it finished and the page is mapped again.
+    let after_map_again = if mapped && after_unmap == Some(Ended::Finished) {
+        Some(copy_and_report(
+            case,
+            &mut gpu,
+            &placed,
+            &readback,
+            "after map again",
+        ))
+    } else {
+        let reason = if mapped {
+            "no copy before it finished"
+        } else {
+            "mapping again failed"
+        };
+        print_line(format_args!(
+            "{case}: copy after map again skipped, {reason}"
+        ));
+        None
+    };
+
+    // The card may still read from or write to these while a copy has not finished, so nothing is released then.
+    let in_use =
+        after_unmap == Some(Ended::Unfinished) || after_map_again == Some(Ended::Unfinished);
+    if in_use {
+        print_line(format_args!(
+            "{case}: kept, the card has not finished its copy"
+        ));
+        // Leaked on purpose: the case ends with the process, and what the card may use is not released under it.
+        std::mem::forget((gpu, heap, placed, readback, row));
+    } else {
+        drop(placed);
+        drop(readback);
+        drop(heap);
+        drop(row);
+        drop(gpu);
+        print_line(format_args!("{case}: released"));
     }
-    drop(placed);
-    drop(heap);
-    print_line(format_args!("{case}: released"));
 }
 
 /// Runs one case in this process. A name that is not a case fails here, before the card is asked.
@@ -838,7 +1041,7 @@ fn run_case(case: &str) {
         "pages-row" => pages_row(case, &mut gpu()),
         "pages-many" => pages_many(case, &gpu()),
         "page-remap" => page_remap(case, &mut gpu()),
-        "page-unmap-open" => page_unmap_open(case, &mut gpu()),
+        "page-unmap-open" => page_unmap_open(case, gpu()),
         _ => panic!("no code runs the case {case}"),
     }
 }
@@ -904,25 +1107,48 @@ fn header() {
 enum Outcome {
     /// The child ended before its limit, with this code.
     Exited(i32),
-    /// The child was still running at its limit, and was killed.
-    TimedOut(Duration),
-    /// The child was still running at its limit, and could not be killed.
-    KillFailed(Duration, String),
-    /// The child's state could not be read.
-    WaitFailed(String),
+    /// The child was still running at its limit, so the parent tried to kill it. `kill` says what became of it.
+    TimedOut { limit: Duration, kill: Kill },
+    /// The child's state could not be read, so the parent tried to kill it. `kill` says what became of it.
+    StateUnreadable { error: String, kill: Kill },
+}
+
+/// What became of a child that the parent tried to kill.
+#[derive(Debug, PartialEq, Eq)]
+enum Kill {
+    /// The child was gone within `REAP_WAIT`.
+    Gone,
+    /// The child was still running `REAP_WAIT` after the kill. The next case starts while it may still run.
+    StillThere,
+    /// The child's state could not be read after the kill, so it is not known whether the child is gone.
+    Unread(String),
+    /// The kill failed.
+    Failed(String),
 }
 
 impl Display for Outcome {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::Exited(code) => write!(f, "exit {code}"),
-            Self::TimedOut(limit) => write!(f, "timed out after {} s", limit.as_secs()),
-            Self::KillFailed(limit, error) => write!(
-                f,
-                "timed out after {} s, and could not be killed: {error}",
-                limit.as_secs()
-            ),
-            Self::WaitFailed(error) => write!(f, "could not read the child's state: {error}"),
+            Self::TimedOut {
+                limit,
+                kill: Kill::Gone,
+            } => write!(f, "{}", timed_out(*limit)),
+            Self::TimedOut { limit, kill } => write!(f, "{}, and {kill}", timed_out(*limit)),
+            Self::StateUnreadable { error, kill } => {
+                write!(f, "could not read the child's state: {error}; {kill}")
+            }
+        }
+    }
+}
+
+impl Display for Kill {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Gone => write!(f, "killed"),
+            Self::StillThere => write!(f, "still running after the kill"),
+            Self::Unread(error) => write!(f, "its state could not be read after the kill: {error}"),
+            Self::Failed(error) => write!(f, "could not be killed: {error}"),
         }
     }
 }
@@ -942,28 +1168,71 @@ fn case_command(case: &str) -> Command {
     command
 }
 
-/// Runs the child that `command` describes, and waits up to `limit` for it to end. A child still running at the limit
-/// is killed, and the outcome says whether that worked. The caller prints the outcome.
-fn run_child(command: &mut Command, limit: Duration) -> Outcome {
-    let mut child = command.spawn().expect("the child runs");
+/// The parts of a child process that the parent uses. The tests give a fake child, so that the failure paths run too.
+trait Supervised {
+    /// The exit code once the child has ended, or `None` while it runs.
+    fn state(&mut self) -> io::Result<Option<i32>>;
+    /// Kills the child.
+    fn kill(&mut self) -> io::Result<()>;
+}
+
+impl Supervised for Child {
+    fn state(&mut self) -> io::Result<Option<i32>> {
+        self.try_wait()
+            .map(|status| status.map(|status| status.code().unwrap_or(-1)))
+    }
+
+    fn kill(&mut self) -> io::Result<()> {
+        Child::kill(self)
+    }
+}
+
+/// Waits up to `limit` for the child to end, and kills it when it is still running then. A child whose state cannot be
+/// read is killed too. A killed child is waited for up to `reap`, and the outcome says whether it was gone by then.
+fn supervise(child: &mut impl Supervised, limit: Duration, reap: Duration) -> Outcome {
     let start = Instant::now();
-    while start.elapsed() < limit {
-        match child.try_wait() {
-            Ok(Some(status)) => return Outcome::Exited(status.code().unwrap_or(-1)),
+    loop {
+        // The state is read before the limit is checked, so a child that ended in the last interval is not a time-out.
+        match child.state() {
+            Ok(Some(code)) => return Outcome::Exited(code),
+            Err(error) => {
+                return Outcome::StateUnreadable {
+                    error: error.to_string(),
+                    kill: kill_and_reap(child, reap),
+                };
+            }
+            Ok(None) if start.elapsed() >= limit => {
+                return Outcome::TimedOut {
+                    limit,
+                    kill: kill_and_reap(child, reap),
+                };
+            }
             Ok(None) => thread::sleep(Duration::from_millis(100)),
-            Err(error) => return Outcome::WaitFailed(error.to_string()),
         }
     }
-    // This look comes after the limit, so a child that ended in the last interval is not a time-out.
-    match child.try_wait() {
-        Ok(Some(status)) => Outcome::Exited(status.code().unwrap_or(-1)),
-        Ok(None) => match child.kill() {
-            Ok(()) => Outcome::TimedOut(limit),
-            // A child that could not be killed is not waited for: the wait would block for ever.
-            Err(error) => Outcome::KillFailed(limit, error.to_string()),
-        },
-        Err(error) => Outcome::WaitFailed(error.to_string()),
+}
+
+/// Kills the child, then looks at it every 100 ms for up to `reap`, until it is gone. Gives what became of it. When the kill
+/// fails there is no wait.
+fn kill_and_reap(child: &mut impl Supervised, reap: Duration) -> Kill {
+    if let Err(error) = child.kill() {
+        return Kill::Failed(error.to_string());
     }
+    let start = Instant::now();
+    loop {
+        match child.state() {
+            Ok(Some(_)) => return Kill::Gone,
+            Err(error) => return Kill::Unread(error.to_string()),
+            Ok(None) if start.elapsed() >= reap => return Kill::StillThere,
+            Ok(None) => thread::sleep(Duration::from_millis(100)),
+        }
+    }
+}
+
+/// Runs the child that `command` describes, and supervises it up to `limit`. The caller prints the outcome.
+fn run_child(command: &mut Command, limit: Duration) -> Outcome {
+    let mut child = command.spawn().expect("the child runs");
+    supervise(&mut child, limit, REAP_WAIT)
 }
 
 #[test]
@@ -1017,7 +1286,125 @@ fn a_child_that_ends_is_reported_with_its_code() {
 fn a_child_that_outlives_the_limit_is_killed() {
     let limit = Duration::from_millis(200);
     let outcome = run_child(&mut stand_in_command("sleep"), limit);
-    assert_eq!(outcome, Outcome::TimedOut(limit));
+    assert_eq!(
+        outcome,
+        Outcome::TimedOut {
+            limit,
+            kill: Kill::Gone
+        }
+    );
+}
+
+/// A child for the tests of `supervise`: `state` is what the parent reads from it, and `kill` is what a kill does.
+struct Fake<S, K> {
+    state: S,
+    kill: K,
+}
+
+impl<S, K> Supervised for Fake<S, K>
+where
+    S: FnMut() -> io::Result<Option<i32>>,
+    K: FnMut() -> io::Result<()>,
+{
+    fn state(&mut self) -> io::Result<Option<i32>> {
+        (self.state)()
+    }
+
+    fn kill(&mut self) -> io::Result<()> {
+        (self.kill)()
+    }
+}
+
+#[test]
+fn a_child_whose_state_cannot_be_read_is_still_killed() {
+    let kills = Cell::new(0);
+    let mut reads = 0;
+    let mut child = Fake {
+        state: || {
+            reads += 1;
+            if reads == 1 {
+                Err(io::Error::other("the state is gone"))
+            } else {
+                Ok(Some(0))
+            }
+        },
+        kill: || {
+            kills.set(kills.get() + 1);
+            Ok(())
+        },
+    };
+    let outcome = supervise(&mut child, Duration::from_secs(60), Duration::from_secs(1));
+    assert_eq!(
+        outcome,
+        Outcome::StateUnreadable {
+            error: "the state is gone".to_owned(),
+            kill: Kill::Gone,
+        }
+    );
+    assert_eq!(kills.get(), 1);
+}
+
+#[test]
+fn a_child_that_cannot_be_killed_is_reported() {
+    let mut child = Fake {
+        state: || Ok(None),
+        kill: || Err(io::Error::other("access is denied")),
+    };
+    let limit = Duration::from_millis(50);
+    let outcome = supervise(&mut child, limit, Duration::from_millis(50));
+    assert_eq!(
+        outcome,
+        Outcome::TimedOut {
+            limit,
+            kill: Kill::Failed("access is denied".to_owned()),
+        }
+    );
+}
+
+#[test]
+fn a_killed_child_that_stays_is_said_to_be_still_running() {
+    let mut child = Fake {
+        state: || Ok(None),
+        kill: || Ok(()),
+    };
+    let limit = Duration::from_millis(50);
+    let outcome = supervise(&mut child, limit, Duration::from_millis(200));
+    assert_eq!(
+        outcome,
+        Outcome::TimedOut {
+            limit,
+            kill: Kill::StillThere,
+        }
+    );
+}
+
+#[test]
+fn a_state_that_stays_unreadable_after_the_kill_is_said_so() {
+    let mut child = Fake {
+        state: || Err(io::Error::other("no state")),
+        kill: || Ok(()),
+    };
+    let outcome = supervise(&mut child, Duration::from_secs(60), Duration::from_secs(1));
+    assert_eq!(
+        outcome,
+        Outcome::StateUnreadable {
+            error: "no state".to_owned(),
+            kill: Kill::Unread("no state".to_owned()),
+        }
+    );
+}
+
+#[test]
+fn a_child_still_there_after_the_kill_is_said_so_in_its_line() {
+    let line = Outcome::TimedOut {
+        limit: Duration::from_secs(300),
+        kill: Kill::StillThere,
+    }
+    .to_string();
+    assert_eq!(
+        line,
+        "timed out after 300 s, and still running after the kill"
+    );
 }
 
 #[test]
@@ -1090,44 +1477,134 @@ fn what_a_copy_left_in_the_readback_buffer_is_named() {
     assert_eq!(readback_verdict(&bytes), "unwritten");
 }
 
-/// On the software device, with ordinary buffers. The queue first waits on a gate, so the copy cannot finish.
-#[test]
-fn a_polled_copy_gives_up_at_its_limit() {
-    const BYTES: usize = 256;
+/// The number of bytes that the gated copy moves.
+const GATED_BYTES: usize = 256;
+
+/// A `Gpu` on the software device, for the tests that need no card.
+fn warp_gpu() -> Gpu {
     // SAFETY: the call has no pointer arguments; the binding owns the factory it returns.
     let factory: IDXGIFactory4 =
         unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }.expect("a factory");
     // SAFETY: the call has no pointer arguments.
     let warp = unsafe { factory.EnumWarpAdapter::<IDXGIAdapter1>() }.expect("a software adapter");
-    let mut gpu = Gpu::new(device(&warp));
-    let size = u64::try_from(BYTES).expect("the size fits");
+    Gpu::new(device(&warp))
+}
+
+/// On the software device: a copy from an upload buffer to a readback buffer, whose queue waits on a gate that is still
+/// closed, so the copy cannot finish. Gives the gpu, the two buffers and the gate, which the test opens with `Signal(1)`.
+fn gated_copy() -> (Gpu, ID3D12Resource, ID3D12Resource, ID3D12Fence) {
+    let gpu = warp_gpu();
+    let size = u64::try_from(GATED_BYTES).expect("the size fits");
     let upload = gpu.buffer(D3D12_HEAP_TYPE_UPLOAD, size);
     let readback = gpu.buffer(D3D12_HEAP_TYPE_READBACK, size);
-    // SAFETY: the mapped buffer holds `BYTES` bytes, and the card does not use it yet.
-    fill(unsafe { slice::from_raw_parts_mut(map(&upload), BYTES) }, B);
+    // SAFETY: the mapped buffer holds `GATED_BYTES` bytes, and the card does not use it yet.
+    fill(
+        unsafe { slice::from_raw_parts_mut(map(&upload), GATED_BYTES) },
+        B,
+    );
+    store_fence();
     // SAFETY: the call has no pointer arguments.
     let gate: ID3D12Fence =
         unsafe { gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("a gate");
-    // SAFETY: the gate is live until the queue has passed it.
+    // SAFETY: the gate is live, and the test keeps it until the queue has passed it.
     unsafe { gpu.queue.Wait(&gate, 1) }.expect("the queue waits");
-    assert!(!gpu.copy_polled(&upload, &readback, size, Duration::from_millis(50)));
+    (gpu, upload, readback, gate)
+}
+
+/// A copy that the queue cannot start gives up at its limit, and the wait for it does not go on for ever.
+#[test]
+fn a_polled_copy_gives_up_at_its_limit() {
+    let (mut gpu, upload, readback, gate) = gated_copy();
+    let size = u64::try_from(GATED_BYTES).expect("the size fits");
+    assert_eq!(
+        gpu.copy_polled(&upload, &readback, size, Duration::from_millis(50))
+            .ok(),
+        Some(false)
+    );
 
     // SAFETY: the gate is live.
     unsafe { gate.Signal(1) }.expect("the gate opens");
-    // The first copy is waited for before the list is recorded again.
-    // SAFETY: the fence is live.
-    while unsafe { gpu.fence.GetCompletedValue() } < gpu.next {
-        thread::sleep(Duration::from_millis(10));
-    }
-    // SAFETY: the mapped buffer holds `BYTES` bytes, and the card is idle.
+    assert!(
+        reaches(&gpu.fence, gpu.next, Duration::from_secs(10)),
+        "the first copy did not finish"
+    );
+    // SAFETY: the mapped buffer holds `GATED_BYTES` bytes, and the card is idle.
     fill(
-        unsafe { slice::from_raw_parts_mut(map(&readback), BYTES) },
+        unsafe { slice::from_raw_parts_mut(map(&readback), GATED_BYTES) },
         C,
     );
-    assert!(gpu.copy_polled(&upload, &readback, size, Duration::from_secs(10)));
-    // SAFETY: the mapped buffer holds `BYTES` bytes, and the card has finished writing them.
-    let bytes = unsafe { slice::from_raw_parts(map(&readback), BYTES) };
+    assert_eq!(
+        gpu.copy_polled(&upload, &readback, size, Duration::from_secs(10))
+            .ok(),
+        Some(true)
+    );
+    // SAFETY: the mapped buffer holds `GATED_BYTES` bytes, and the card has finished writing them.
+    let bytes = unsafe { slice::from_raw_parts(map(&readback), GATED_BYTES) };
     assert_eq!(first_wrong(bytes, B), None);
+}
+
+/// No list is recorded over a copy that has not finished: the next copy is refused, and the one before still runs.
+#[test]
+fn a_copy_is_refused_while_an_earlier_copy_is_unfinished() {
+    let (mut gpu, upload, readback, gate) = gated_copy();
+    let size = u64::try_from(GATED_BYTES).expect("the size fits");
+    assert_eq!(
+        gpu.copy_polled(&upload, &readback, size, Duration::from_millis(50))
+            .ok(),
+        Some(false)
+    );
+    assert!(
+        gpu.copy_polled(&upload, &readback, size, Duration::from_millis(50))
+            .is_err(),
+        "a list was recorded over a copy that has not finished"
+    );
+
+    // SAFETY: the gate is live.
+    unsafe { gate.Signal(1) }.expect("the gate opens");
+    assert!(
+        reaches(&gpu.fence, gpu.next, Duration::from_secs(10)),
+        "the first copy did not finish"
+    );
+}
+
+/// A fence that is never signalled is not waited for longer than the limit.
+#[test]
+fn a_wait_for_a_fence_that_is_not_reached_gives_up_at_its_limit() {
+    let gpu = warp_gpu();
+    // SAFETY: the call has no pointer arguments.
+    let fence: ID3D12Fence =
+        unsafe { gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("a fence");
+    assert!(!reaches(&fence, 1, Duration::from_millis(50)));
+}
+
+/// The checks of a heap that does not open are not run, and the function says so.
+#[test]
+fn checks_of_a_heap_that_does_not_open_say_they_did_not_run() {
+    let mut gpu = warp_gpu();
+    let mut bytes = vec![0_u8; 1000];
+    fill(&mut bytes, A);
+    let refused = |_: &Gpu| -> windows::core::Result<ID3D12Heap> {
+        Err(windows::core::Error::from_hresult(E_FAIL))
+    };
+    // SAFETY: `bytes` holds 1000 bytes of pattern A that nothing else uses, and the heap is never made.
+    let ran = unsafe {
+        check_heap_with(
+            "test",
+            &mut gpu,
+            bytes.as_mut_ptr(),
+            bytes.len(),
+            A,
+            "open",
+            refused,
+        )
+    };
+    assert!(!ran);
+}
+
+#[test]
+fn the_time_out_text_follows_the_limit() {
+    assert_eq!(timed_out(Duration::from_secs(3)), "timed out after 3 s");
+    assert_eq!(timed_out(COPY_LIMIT), "timed out after 10 s");
 }
 
 #[test]
