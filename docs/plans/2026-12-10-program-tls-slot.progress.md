@@ -16,3 +16,6 @@ Ruling: the program's address is reserved before the stub block and the DLLs —
 Step 3: review found two majors (untested refusals; untested success path); the fix goes to a Haiku implementer.
 Step 3: complete (commits 22fa031..2508003, check: cargo test -p retax-loader and workspace clippy -> pass; review: no blockers, both majors answered)
 Step 3 M2 deferred to step 5: no test process can pass the slot-0 comparison, because a Rust program's own per-thread data changes as it runs. The host runs no code that uses slot 0. Step 5 proves the success branch end to end under `retax run`, and its implementer must break the branch once to see that test fail.
+Step 4: complete (commits fc395fe..8c64e78, check: loader tests, system_dlls, clippy -> pass; review: no blockers or majors)
+Step 4 minors: `host_exe` should refuse a path with a NUL and its limit message should say UTF-16 units (into step 5); a DLL path over MAX_PATH may fail to load (note in ADR 0008); a relative path is reported as "per-thread data: ..." (accepted, the command never passes one); ctx7 /microsoft/windows-rs gave no load-flag values, which a test pins.
+Step 5: implementer sonnet — unsafe code (the slot_zero test program)
