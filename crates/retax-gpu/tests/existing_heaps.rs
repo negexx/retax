@@ -19,20 +19,36 @@
 )]
 
 use std::env;
+use std::ffi::c_void;
 use std::fmt::{self, Display, Formatter};
 use std::io::{self, Write};
 use std::process::{Command, Stdio};
+use std::ptr;
+use std::slice;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_FEATURE_DATA_EXISTING_HEAPS, D3D12_FEATURE_EXISTING_HEAPS, D3D12CreateDevice,
-    ID3D12Device3,
+    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_FEATURE_DATA_EXISTING_HEAPS,
+    D3D12_FEATURE_EXISTING_HEAPS, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE,
+    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK,
+    D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_FLAGS,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ,
+    D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12CreateDevice, ID3D12CommandAllocator, ID3D12CommandList,
+    ID3D12CommandQueue, ID3D12Device3, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Heap,
+    ID3D12Resource,
 };
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS,
     DXGI_ERROR_NOT_FOUND, IDXGIAdapter1, IDXGIDevice, IDXGIFactory4,
+};
+use windows::Win32::System::Memory::{
+    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_PROTECTION_FLAGS, PAGE_READWRITE, PAGE_WRITECOMBINE,
+    VirtualAlloc, VirtualFree,
 };
 use windows::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -60,6 +76,13 @@ const CASES: [&str; 10] = [
 
 /// How long the parent waits for one case before it kills it.
 const CASE_LIMIT: Duration = Duration::from_secs(300);
+
+/// What the program's memory holds when a case starts.
+const A: u8 = 0x11;
+/// What the card writes into it.
+const B: u8 = 0x5A;
+/// What the program writes into it after the heap is open.
+const C: u8 = 0xC3;
 
 fn print_line(text: impl Display) {
     println!("{text}");
@@ -144,6 +167,347 @@ fn feature(case: &str, device: &ID3D12Device3) {
     report(case, "supported", answer);
 }
 
+/// The byte at `offset` of a block filled with `seed`. It repeats every 251 bytes, a prime, so a copy that is shifted by
+/// a page or another power of two does not match.
+fn pattern(seed: u8, offset: usize) -> u8 {
+    u8::try_from(offset % 251).unwrap_or(0) ^ seed
+}
+
+fn fill(bytes: &mut [u8], seed: u8) {
+    for (offset, byte) in bytes.iter_mut().enumerate() {
+        *byte = pattern(seed, offset);
+    }
+}
+
+/// The offset of the first byte that is not the one `fill` puts there for `seed`.
+fn first_wrong(bytes: &[u8], seed: u8) -> Option<usize> {
+    bytes
+        .iter()
+        .enumerate()
+        .position(|(offset, &byte)| byte != pattern(seed, offset))
+}
+
+/// `ok`, or where the bytes first differ from the pattern of `seed`.
+fn verdict(bytes: &[u8], seed: u8) -> String {
+    first_wrong(bytes, seed).map_or_else(|| "ok".to_owned(), |at| format!("wrong at {at}"))
+}
+
+/// The speed of `bytes` bytes in `time`, where a gigabyte is 1,000,000,000 bytes.
+fn gigabytes_a_second(bytes: u64, time: Duration) -> f64 {
+    let bytes = u32::try_from(bytes).expect("a size under 4 GiB");
+    f64::from(bytes) / time.as_secs_f64() / 1e9
+}
+
+fn buffer_desc(bytes: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: 0,
+        Width: bytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: flags,
+    }
+}
+
+/// The address of the bytes of `buffer`, an upload or readback buffer. It stays mapped until the buffer is released.
+fn map(buffer: &ID3D12Resource) -> *mut u8 {
+    let mut data = ptr::null_mut();
+    // SAFETY: the buffer is one the CPU can reach, and `data` is a local that receives the address. No range says the
+    // CPU may read all of it.
+    unsafe { buffer.Map(0, None, Some(&raw mut data)) }.expect("the buffer is mapped");
+    data.cast()
+}
+
+/// What the card's copies need: a direct queue, one list that is recorded again for each copy, and a fence.
+struct Gpu {
+    device: ID3D12Device3,
+    queue: ID3D12CommandQueue,
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    fence: ID3D12Fence,
+    /// The fence value of the copy before.
+    next: u64,
+}
+
+impl Gpu {
+    fn new(device: ID3D12Device3) -> Self {
+        let desc = D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        };
+        // SAFETY: `desc` is a local that lives across the call.
+        let queue: ID3D12CommandQueue =
+            unsafe { device.CreateCommandQueue(&raw const desc) }.expect("a queue");
+        // SAFETY: the call has no pointer arguments.
+        let allocator: ID3D12CommandAllocator =
+            unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }
+                .expect("an allocator");
+        // SAFETY: the allocator is a live one of the list's type, and there is no first pipeline state.
+        let list: ID3D12GraphicsCommandList = unsafe {
+            device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+        }
+        .expect("a command list");
+        // A new list is open, and each copy starts by opening it again.
+        // SAFETY: the list is open.
+        unsafe { list.Close() }.expect("the list closes");
+        // SAFETY: the call has no pointer arguments.
+        let fence: ID3D12Fence =
+            unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("a fence");
+        Self {
+            device,
+            queue,
+            allocator,
+            list,
+            fence,
+            next: 0,
+        }
+    }
+
+    /// A committed buffer, in the state that its heap type starts in.
+    fn buffer(&self, heap: D3D12_HEAP_TYPE, bytes: u64) -> ID3D12Resource {
+        let properties = D3D12_HEAP_PROPERTIES {
+            Type: heap,
+            ..Default::default()
+        };
+        let desc = buffer_desc(bytes, D3D12_RESOURCE_FLAG_NONE);
+        let state = match heap {
+            D3D12_HEAP_TYPE_UPLOAD => D3D12_RESOURCE_STATE_GENERIC_READ,
+            D3D12_HEAP_TYPE_READBACK => D3D12_RESOURCE_STATE_COPY_DEST,
+            _ => D3D12_RESOURCE_STATE_COMMON,
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: the structures are locals that live across the call, and `buffer` receives the new resource.
+        unsafe {
+            self.device.CreateCommittedResource(
+                &raw const properties,
+                D3D12_HEAP_FLAG_NONE,
+                &raw const desc,
+                state,
+                None,
+                &raw mut buffer,
+            )
+        }
+        .expect("a committed buffer");
+        buffer.expect("a buffer was returned")
+    }
+
+    /// A buffer that is the first `bytes` bytes of `heap`. A heap of existing memory is a cross-adapter heap, which takes
+    /// only resources with that flag.
+    fn placed(&self, heap: &ID3D12Heap, bytes: u64) -> ID3D12Resource {
+        let desc = buffer_desc(bytes, D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER);
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: the heap is live, `desc` lives across the call, and `buffer` receives the new resource.
+        unsafe {
+            self.device.CreatePlacedResource(
+                heap,
+                0,
+                &raw const desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &raw mut buffer,
+            )
+        }
+        .expect("a buffer in the heap");
+        buffer.expect("a buffer was returned")
+    }
+
+    /// A heap over the allocation that `address` is in, and how long the call took.
+    fn open(&self, address: *const c_void) -> windows::core::Result<(ID3D12Heap, Duration)> {
+        let start = Instant::now();
+        // SAFETY: the call only looks the address up; what is not memory it can open gives an error.
+        let heap: ID3D12Heap = unsafe { self.device.OpenExistingHeapFromAddress(address) }?;
+        Ok((heap, start.elapsed()))
+    }
+
+    /// Copies the first `bytes` bytes of `from` to `to` and waits for the card. The time is from handing the list to the
+    /// queue until the card has done it. Buffers need no barriers here: one in `COMMON` is promoted by its first use in a
+    /// list, and decays when the list has run.
+    fn copy(&mut self, from: &ID3D12Resource, to: &ID3D12Resource, bytes: u64) -> Duration {
+        // SAFETY: every copy before this one was waited for, so the card no longer reads the allocator.
+        unsafe { self.allocator.Reset() }.expect("the allocator is reset");
+        // SAFETY: the list is closed, and the allocator is the live one it was made with.
+        unsafe { self.list.Reset(&self.allocator, None) }.expect("the list is opened");
+        // SAFETY: the list is open, and both buffers are live and hold at least `bytes` bytes.
+        unsafe { self.list.CopyBufferRegion(to, 0, from, 0, bytes) };
+        // SAFETY: the list is open.
+        unsafe { self.list.Close() }.expect("the list closes");
+        let lists = [Some(
+            self.list
+                .cast::<ID3D12CommandList>()
+                .expect("a list is a command list"),
+        )];
+        self.next += 1;
+        let start = Instant::now();
+        // SAFETY: the one list is closed, and the buffers it copies live until the wait below is over.
+        unsafe { self.queue.ExecuteCommandLists(&lists) };
+        // SAFETY: the fence is live.
+        unsafe { self.queue.Signal(&self.fence, self.next) }.expect("the fence is signalled");
+        // SAFETY: the fence is live; with no event the call returns once the value is reached.
+        unsafe {
+            self.fence
+                .SetEventOnCompletion(self.next, HANDLE::default())
+        }
+        .expect("the copy is waited for");
+        start.elapsed()
+    }
+
+    /// GB/s from the fastest of 5 copies.
+    fn best_of_5(&mut self, from: &ID3D12Resource, to: &ID3D12Resource, bytes: u64) -> f64 {
+        let fastest = (0..5)
+            .map(|_| self.copy(from, to, bytes))
+            .min()
+            .expect("5 copies were made");
+        gigabytes_a_second(bytes, fastest)
+    }
+}
+
+/// Prints whether the card's device is still there.
+fn device_line(case: &str, device: &ID3D12Device3) {
+    // SAFETY: the call has no pointer arguments.
+    match unsafe { device.GetDeviceRemovedReason() } {
+        Ok(()) => report(case, "device", "ok"),
+        Err(error) => report(
+            case,
+            "device",
+            format_args!("removed {:#010x}", error.code().0),
+        ),
+    }
+}
+
+/// Opens a heap over the program's memory and checks that the program and the card see each other's bytes.
+///
+/// # Safety
+///
+/// `memory` must be the start of an allocation of `bytes` bytes that the CPU can read and write, that holds pattern `A`
+/// and that nothing else uses until this returns.
+unsafe fn check_heap(case: &str, gpu: &mut Gpu, memory: *mut u8, bytes: usize) {
+    let size = u64::try_from(bytes).expect("the size fits");
+    report(case, "memory before", memory_line());
+    let (heap, time) = match gpu.open(memory.cast_const().cast()) {
+        Ok(opened) => opened,
+        Err(error) => {
+            report(
+                case,
+                "open",
+                format_args!("failed {:#010x}", error.code().0),
+            );
+            return;
+        }
+    };
+    // SAFETY: the heap is live.
+    let desc = unsafe { heap.GetDesc() };
+    report(
+        case,
+        "open",
+        format_args!(
+            "ok in {} us, heap {} bytes",
+            time.as_micros(),
+            desc.SizeInBytes
+        ),
+    );
+    report(case, "memory open", memory_line());
+
+    // The buffers are dropped at the end of this block, so the memory line after it does not count them.
+    {
+        let placed = gpu.placed(&heap, size);
+        let readback = gpu.buffer(D3D12_HEAP_TYPE_READBACK, size);
+        let read = map(&readback).cast_const();
+        gpu.copy(&placed, &readback, size);
+        // SAFETY: the mapped buffer holds `bytes` bytes, and the card has finished writing them.
+        let out = verdict(unsafe { slice::from_raw_parts(read, bytes) }, A);
+        report(case, "bytes out", out);
+
+        let upload = gpu.buffer(D3D12_HEAP_TYPE_UPLOAD, size);
+        // SAFETY: the mapped buffer holds `bytes` bytes, and the card does not use it yet.
+        fill(unsafe { slice::from_raw_parts_mut(map(&upload), bytes) }, B);
+        gpu.copy(&upload, &placed, size);
+        // SAFETY: the caller's memory holds `bytes` bytes, and the card has finished writing them.
+        let back = verdict(unsafe { slice::from_raw_parts(memory, bytes) }, B);
+        report(case, "bytes back", back);
+
+        // SAFETY: the caller's memory holds `bytes` bytes, and the card is idle.
+        fill(unsafe { slice::from_raw_parts_mut(memory, bytes) }, C);
+        gpu.copy(&placed, &readback, size);
+        // SAFETY: the mapped buffer holds `bytes` bytes, and the card has finished writing them.
+        let after = verdict(unsafe { slice::from_raw_parts(read, bytes) }, C);
+        report(case, "writes after open", after);
+
+        let video = gpu.buffer(D3D12_HEAP_TYPE_DEFAULT, size);
+        let rate = gpu.best_of_5(&placed, &video, size);
+        report(
+            case,
+            "in place read",
+            format_args!("{rate:.2} GB/s ({bytes} bytes, best of 5)"),
+        );
+    }
+    drop(heap);
+    report(case, "memory released", memory_line());
+    device_line(case, &gpu.device);
+}
+
+/// The speeds of the other way, with the card's own memory: how fast it reads there, and how fast the program's bytes get
+/// there through an upload buffer.
+///
+/// # Safety
+///
+/// `memory` must be the start of `bytes` bytes that the CPU can read and that nothing writes until this returns.
+unsafe fn video_memory(case: &str, gpu: &mut Gpu, memory: *const u8, bytes: usize) {
+    let size = u64::try_from(bytes).expect("the size fits");
+    let video = gpu.buffer(D3D12_HEAP_TYPE_DEFAULT, size);
+    let other = gpu.buffer(D3D12_HEAP_TYPE_DEFAULT, size);
+    let rate = gpu.best_of_5(&video, &other, size);
+    report(case, "video memory read", format_args!("{rate:.2} GB/s"));
+
+    let upload = gpu.buffer(D3D12_HEAP_TYPE_UPLOAD, size);
+    let mapped = map(&upload);
+    let fastest = (0..5)
+        .map(|_| {
+            let start = Instant::now();
+            // SAFETY: both hold `bytes` bytes and do not overlap, and the card is idle.
+            unsafe { ptr::copy_nonoverlapping(memory, mapped, bytes) };
+            gpu.copy(&upload, &video, size);
+            start.elapsed()
+        })
+        .min()
+        .expect("5 copies were made");
+    let rate = gigabytes_a_second(size, fastest);
+    report(
+        case,
+        "copy into video memory",
+        format_args!("{rate:.2} GB/s"),
+    );
+}
+
+/// Measures `bytes` bytes from `VirtualAlloc` with `protect`. The 256 MB ordinary case also measures the card's own
+/// memory.
+fn ordinary(case: &str, gpu: &mut Gpu, bytes: usize, protect: PAGE_PROTECTION_FLAGS) {
+    // SAFETY: new memory at a place that Windows chooses.
+    let memory =
+        unsafe { VirtualAlloc(None, bytes, MEM_COMMIT | MEM_RESERVE, protect) }.cast::<u8>();
+    assert!(
+        !memory.is_null(),
+        "VirtualAlloc failed: {}",
+        windows::core::Error::from_thread()
+    );
+    // SAFETY: the allocation holds `bytes` bytes that can be written, and only this function knows it.
+    fill(unsafe { slice::from_raw_parts_mut(memory, bytes) }, A);
+    // SAFETY: as above, and it now holds pattern A.
+    unsafe { check_heap(case, gpu, memory, bytes) };
+    if case == "plain-256m" {
+        // SAFETY: the allocation holds `bytes` bytes, and nothing writes them now.
+        unsafe { video_memory(case, gpu, memory, bytes) };
+    }
+    // SAFETY: `memory` starts the allocation, and the heap over it is released.
+    unsafe { VirtualFree(memory.cast(), 0, MEM_RELEASE) }.expect("the memory is freed");
+}
+
 /// Runs one case in this process. A name that is not a case fails here, before the card is asked.
 fn run_case(case: &str) {
     assert!(
@@ -154,8 +518,14 @@ fn run_case(case: &str) {
         print_line(format_args!("{case}: no AMD card"));
         return;
     };
+    let write_combined = PAGE_READWRITE | PAGE_WRITECOMBINE;
+    let gpu = || Gpu::new(device(&adapter));
     match case {
         "feature" => feature(case, &device(&adapter)),
+        "plain-64k" => ordinary(case, &mut gpu(), 0x1_0000, PAGE_READWRITE),
+        "plain-256m" => ordinary(case, &mut gpu(), 0x1000_0000, PAGE_READWRITE),
+        "write-combined-64k" => ordinary(case, &mut gpu(), 0x1_0000, write_combined),
+        "write-combined-256m" => ordinary(case, &mut gpu(), 0x1000_0000, write_combined),
         _ => print_line(format_args!("{case}: not built yet")),
     }
 }
@@ -346,4 +716,30 @@ fn an_unknown_case_is_refused_before_the_card_is_asked() {
 #[test]
 fn the_memory_line_reads_the_commit_total() {
     assert!(memory_line().contains(", commit "));
+}
+
+#[test]
+fn the_pattern_repeats_every_251_bytes_and_differs_by_seed() {
+    assert_eq!(pattern(A, 0), A);
+    assert_eq!(pattern(A, 1), A ^ 1);
+    assert_eq!(pattern(A, 251), A);
+    assert_ne!(pattern(A, 7), pattern(B, 7));
+    assert_ne!(pattern(B, 7), pattern(C, 7));
+}
+
+#[test]
+fn the_first_wrong_byte_is_found() {
+    let mut bytes = vec![0; 1000];
+    fill(&mut bytes, B);
+    assert_eq!(first_wrong(&bytes, B), None);
+    assert_eq!(first_wrong(&bytes, C), Some(0));
+    bytes[600] ^= 1;
+    bytes[900] ^= 1;
+    assert_eq!(first_wrong(&bytes, B), Some(600));
+}
+
+#[test]
+fn a_rate_is_in_gigabytes_a_second() {
+    let rate = gigabytes_a_second(500_000_000, Duration::from_millis(250));
+    assert!((rate - 2.0).abs() < 1e-9, "{rate}");
 }
