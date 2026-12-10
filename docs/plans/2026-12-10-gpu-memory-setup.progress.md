@@ -26,3 +26,7 @@ Step 3: implementer sonnet at effort high — unsafe code.
 Step 3: complete (commits bf272d1..b9c2115, check: cargo test -p retax-gpu, workspace test, clippy, fmt -> pass; review: no blockers or majors).
 Step 3: minor: no test shows that the call leaves the 32 bytes unchanged.
 Step 3: minor (kept): style only, `crate::stop::stop` spelled out and two expected messages with a literal line break.
+Step 4: implementer Haiku — the plan says unsafe: none in retax; the test program's FFI blocks carry SAFETY comments.
+Step 4: complete (commit bcaad4c, check: cargo test -p retax --test xmem in debug and release, workspace test, clippy, fmt, title fmt and clippy -> pass; review: no blockers or majors).
+Step 4: minor: the stand-in table test had no failing run, since step 3 already registered the name.
+Step 4: minor: nothing checks that the setup call leaves the structure unchanged; the program's poke/peek helpers are safe fns over raw addresses (as in xmem_plain.rs); the 32 for the case buffer is written twice; the CASE_VARIABLE doc names only xmem_plain.
