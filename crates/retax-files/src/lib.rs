@@ -1,12 +1,60 @@
 //! The title drive `G:` of a console, for Windows x64. A title finds the files of its package there, and under retax they
 //! are the files of the program's folder. `route` is the rule that says which paths are on the drive, and where in the
-//! folder each one is.
+//! folder each one is. `install` names the folder, and the stand-ins answer the program's calls to the file functions: a
+//! path on the drive leads into the folder, and any other path reaches Windows unchanged.
 
 #![warn(
     clippy::undocumented_unsafe_blocks,
     clippy::multiple_unsafe_ops_per_block
 )]
 
+mod kernel;
 mod path;
 
+use std::os::windows::ffi::OsStrExt as _;
+use std::path::Path;
+use std::sync::OnceLock;
+
+use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+
+pub use kernel::{
+    create_file_w, find_first_file_w, get_disk_free_space_ex_w, get_file_attributes_a,
+    get_file_attributes_ex_w, get_file_attributes_w,
+};
 pub use path::{Route, route};
+
+/// The program's folder, as `route` wants it.
+static FOLDER: OnceLock<Vec<u16>> = OnceLock::new();
+
+/// Makes `folder` the title drive of this process.
+///
+/// # Errors
+///
+/// If `folder` cannot be made absolute, or the drive already has a folder.
+pub fn install(folder: &Path) -> Result<(), String> {
+    let absolute = std::path::absolute(folder)
+        .map_err(|err| format!("cannot find the full path of the folder: {err}"))?;
+    let mut folder: Vec<u16> = absolute.as_os_str().encode_wide().collect();
+    // The root of a drive ends with a `\`, and `route` adds its own.
+    folder.pop_if(|unit| *unit == u16::from(b'\\'));
+    FOLDER
+        .set(folder)
+        .map_err(|_| "the title drive already has a folder".to_string())
+}
+
+/// The folder of the title drive, once `install` has named it.
+fn title_folder() -> Option<&'static [u16]> {
+    FOLDER.get().map(Vec::as_slice)
+}
+
+/// Calls `call` with the path `mapped`, and leaves the last error that `call` left.
+fn call_mapped<T>(mapped: Vec<u16>, call: impl FnOnce(*const u16) -> T) -> T {
+    let result = call(mapped.as_ptr());
+    // SAFETY: GetLastError reads the calling thread's error.
+    let error = unsafe { GetLastError() };
+    // Freeing the path may change the error.
+    drop(mapped);
+    // SAFETY: SetLastError writes the calling thread's error.
+    unsafe { SetLastError(error) };
+    result
+}

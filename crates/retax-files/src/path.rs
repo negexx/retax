@@ -41,10 +41,6 @@ pub fn route(path: &[u16], folder: &[u16]) -> Route {
 /// # Safety
 ///
 /// `path` must be null, or point to a string that ends with a NUL or has at least `START` units.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the stand-ins, not yet written, call it")
-)]
 pub(crate) unsafe fn on_title_drive(path: *const u16) -> bool {
     if path.is_null() {
         return false;
@@ -66,10 +62,6 @@ pub(crate) unsafe fn on_title_drive(path: *const u16) -> bool {
 /// # Safety
 ///
 /// `path` must be null, or point to a string that ends with a NUL or has at least `START` bytes.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the stand-ins, not yet written, call it")
-)]
 pub(crate) unsafe fn on_title_drive_narrow(path: *const u8) -> bool {
     if path.is_null() {
         return false;
