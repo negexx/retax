@@ -19,7 +19,16 @@ fn title(path: &str) -> Route {
 
 #[test]
 fn a_path_on_the_drive_is_in_the_folder() {
-    for path in [r"G:\a", "g:/a", r"\\?\G:\a", "G:a"] {
+    for path in [
+        r"G:\a",
+        "g:/a",
+        r"\\?\G:\a",
+        "//?/G:/a",
+        r"\\?/G:/a",
+        r"\\.\G:\a",
+        "//./G:/a",
+        r"\??\G:\a",
+    ] {
         assert_eq!(routed(path), title(r"C:\folder\a"), "{path:?}");
     }
 }
@@ -36,7 +45,17 @@ fn the_root_of_the_drive_is_the_folder() {
 
 #[test]
 fn any_other_path_is_left_to_windows() {
-    for path in [r"C:\a", r"GG:\a", r"\\.\G:\a", r"\??\G:\a", "", "G"] {
+    for path in [
+        r"C:\a",
+        r"GG:\a",
+        r"\\.\pipe\a",
+        r"\\.\NUL",
+        r"\\?\C:\a",
+        r"\\localhost\G$\a",
+        "/??/G:/a",
+        "",
+        "G",
+    ] {
         assert_eq!(routed(path), Route::Windows, "{path:?}");
     }
 }
