@@ -133,13 +133,18 @@ fn find(find: Find, name: *const u16) -> (Option<(u32, u32, u32, String)>, u32) 
     )
 }
 
-/// What the function returns, the size of the disk, and the last error. The free space is left out, since other
-/// programs change it between two calls.
+/// What the function returns, the size of the disk, and the last error. The free space is left out of the comparison,
+/// since other programs change it between two calls; it is checked only to have been written.
 fn disk_space(function: DiskSpace, name: *const u16) -> (i32, u64, u32) {
-    let mut total = 0;
-    let (result, error) =
-        // SAFETY: `name` is null or ends with a NUL, `total` is writable, and the other pointers may be null.
-        with_error(|| unsafe { function(name, null_mut(), &raw mut total, null_mut()) });
+    let (mut available, mut total, mut free) = (u64::MAX, 0, u64::MAX);
+    let (result, error) = with_error(|| {
+        // SAFETY: `name` is null or ends with a NUL, and the three sizes are writable.
+        unsafe { function(name, &raw mut available, &raw mut total, &raw mut free) }
+    });
+    if result != 0 {
+        // Each size was written, and the free space is no more than the total.
+        assert!(available <= total && free <= total);
+    }
     (result, total, error)
 }
 
@@ -368,27 +373,50 @@ fn a_write_open_on_the_drive_is_refused() {
 #[test]
 fn create_file_outside_the_drive_is_the_windows_function() {
     // A handle itself differs between two calls, so only whether there is one is compared.
-    let opened = |create: Create, name: *const u16| {
-        let (handle, error) = open(create, name, GENERIC_READ, SHARE_ALL, 0);
+    let opened = |create: Create, name: *const u16, security: *const SECURITY_ATTRIBUTES| {
+        let (handle, error) = with_error(|| {
+            // SAFETY: `name` is null or ends with a NUL, and `security` is null or points to a live SECURITY_ATTRIBUTES.
+            unsafe {
+                create(
+                    name,
+                    GENERIC_READ,
+                    SHARE_ALL,
+                    security,
+                    OPEN_EXISTING,
+                    0,
+                    null_mut(),
+                )
+            }
+        });
         let valid = handle != INVALID_HANDLE_VALUE;
         if valid {
             close(handle);
         }
         (valid, error)
     };
+    // A real security attributes, with no descriptor, which the stand-in passes to Windows unread.
+    let security_attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>().try_into().unwrap(),
+        lpSecurityDescriptor: null_mut(),
+        bInheritHandle: 0,
+    };
     for path in outside() {
         let name = wide(&path);
+        for security in [null(), &raw const security_attributes] {
+            assert_eq!(
+                opened(create_file_w, name.as_ptr(), security),
+                opened(CreateFileW, name.as_ptr(), security),
+                "{path}"
+            );
+        }
+    }
+    for security in [null(), &raw const security_attributes] {
         assert_eq!(
-            opened(create_file_w, name.as_ptr()),
-            opened(CreateFileW, name.as_ptr()),
-            "{path}"
+            opened(create_file_w, null(), security),
+            opened(CreateFileW, null(), security),
+            "null"
         );
     }
-    assert_eq!(
-        opened(create_file_w, null()),
-        opened(CreateFileW, null()),
-        "null"
-    );
 }
 
 /// Backup semantics, which the drive drops, reach Windows from any other path.
