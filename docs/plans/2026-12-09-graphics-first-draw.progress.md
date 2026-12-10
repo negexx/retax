@@ -25,3 +25,6 @@ Step 6: implementer sonnet — unsafe code
 Step 6: complete (commits 927920f..20ddac2, check: cargo test -p retax-gpu and -p retax, clippy, fmt -> pass; retax run on the graphics program prints "program returned 15634" with and without --software-device on the RX 6650 XT; review: 1 major, test added in 20ddac2 with a breakage proof)
 Ruling: the null-array and count-limit stops apply to arrays retax copies, not to arrays it passes straight to the PC. — retax never reads the passed ones. — If wrong: a bad title crashes in Direct3D instead of stopping with a message.
 Step 6: the pull request cites the adapter LUID tests for "never a non-AMD device", not check (d), which cannot tell WARP from the card.
+Step 7: complete (commits f676cd5..09e6afd, check: cargo test --workspace (580 passed), clippy, fmt -> pass)
+Step 7: review skipped — documentation only
+Verify: on 09e6afd, cargo test --workspace (580 passed, 0 failed), clippy, fmt, the four test titles' fmt and clippy, and the release run of the run and graphics tests -> pass. CI has not run: nothing is pushed.
