@@ -44,8 +44,6 @@ unsafe extern "system" {
 // A pointer in a static. It holds an address, so the linker emits a base relocation for it.
 #[repr(transparent)]
 struct Pointer(*const u32);
-// SAFETY: the pointer is written before the program runs, and the program only reads it.
-unsafe impl Sync for Pointer {}
 static TARGET: u32 = 0x5EED_5EED;
 
 /// The bytes of zero fill that the directory asks for after the data.

@@ -203,11 +203,19 @@ fn in_temp_folder(program: &Path) -> bool {
 /// `\\?\` prefix.
 fn child_dll() -> Result<PathBuf, String> {
     let exe = env::current_exe().map_err(|err| format!("cannot start the program: {err}"))?;
+    child_dll_beside(&exe)
+}
+
+/// The DLL beside `exe`, which is `retax.exe`. A DLL that is not there, or is not a file, is reported as missing. Any
+/// other error of the check is reported with its cause.
+fn child_dll_beside(exe: &Path) -> Result<PathBuf, String> {
     let dll = exe.with_file_name(CHILD_DLL);
-    if dll.is_file() {
-        Ok(dll)
-    } else {
-        Err(format!("{CHILD_DLL} is missing beside retax.exe"))
+    match fs::metadata(&dll) {
+        Ok(metadata) if metadata.is_file() => Ok(dll),
+        Err(err) if err.kind() != io::ErrorKind::NotFound => {
+            Err(format!("cannot read {CHILD_DLL}: {err}"))
+        }
+        _ => Err(format!("{CHILD_DLL} is missing beside retax.exe")),
     }
 }
 
@@ -1592,5 +1600,26 @@ mod tests {
             "{bad:?}"
         );
         assert_eq!(good, Ok(Some(b"a".to_vec())));
+    }
+
+    #[test]
+    fn a_missing_child_dll_keeps_its_message() {
+        let folder = scratch_dir("child_dll_missing");
+
+        assert_eq!(
+            child_dll_beside(&folder.join("retax.exe")),
+            Err("retax_child.dll is missing beside retax.exe".to_string())
+        );
+    }
+
+    #[test]
+    fn a_child_dll_that_cannot_be_checked_is_reported_with_its_cause() {
+        // A NUL in the path makes the check fail with a reason other than "not found".
+        let bad = child_dll_beside(Path::new("bad\0folder/retax.exe"));
+
+        assert!(
+            matches!(&bad, Err(reason) if reason.starts_with("cannot read retax_child.dll: ")),
+            "{bad:?}"
+        );
     }
 }

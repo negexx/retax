@@ -121,7 +121,8 @@ static mut TLS_ATTACHED: u32 = 0;
 #[unsafe(link_section = ".tls$ZZZ")]
 #[used]
 static mut TLS_END: u8 = 0;
-// The slot that Windows gives the helper DLL. The loader writes it here before the program runs.
+// The slot of the per-thread data. Under `retax run` the loader writes 0 here before the program runs, since the data is
+// in slot 0 and the program has no helper DLL.
 #[used]
 static mut TLS_INDEX: u32 = 0;
 
@@ -235,8 +236,8 @@ pub extern "system" fn start() -> u32 {
     // Check 9: the main thread has its own copies of the data, at their initial values, and it was never attached. Its
     // TLS_VALUE is then changed, so that check 11 can see whether the second thread shares it.
     let main_value = tls(&raw const TLS_VALUE);
-    // SAFETY: the copies belong to this thread, which Windows set up when the helper DLL was loaded. Each read is of an
-    // aligned field inside those copies, and the write is to this thread's TLS_VALUE.
+    // SAFETY: the copies belong to this thread. Windows set them up from the host's TLS directory when the thread
+    // started. Each read is of an aligned field inside those copies, and the write is to this thread's TLS_VALUE.
     unsafe {
         if read_volatile(main_value) != 0x0123_4567_89AB_CDEF
             || read_volatile(tls(&raw const TLS_ZERO)) != 0
@@ -389,8 +390,8 @@ fn tls<T>(template: *const T) -> *mut T {
             options(nostack, readonly, preserves_flags),
         );
     }
-    // SAFETY: the loader wrote the helper DLL's slot into TLS_INDEX, and Windows gave this thread a block for that slot,
-    // so the array has an entry for it.
+    // SAFETY: the loader wrote 0 into TLS_INDEX, since the program's data is in slot 0. Windows gave this thread a block
+    // for slot 0, so the array has an entry for it.
     let block = unsafe { *array.add(index) };
     block
         .wrapping_add((template as usize).wrapping_sub(&raw const TLS_START as usize))

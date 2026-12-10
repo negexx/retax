@@ -12,7 +12,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use common::{entries, fresh_dir, retax, run_title, stderr, temp_folder, title_folder, titles};
+use common::{
+    entries, file_bytes, fresh_dir, retax, run_title, stderr, temp_folder, title_folder, titles,
+};
 
 /// What `retax run` prints for `basic.exe`: the lines of its DLLs, and its result when every check passes.
 const BASIC_OUTPUT: &str = "retax_test_lower: tls start\n\
@@ -86,6 +88,7 @@ fn a_planted_dll_in_the_current_or_program_folder_is_not_loaded() {
     )
     .expect("copy retax_child.dll");
     let (current, title) = plant(&root);
+    let before = file_bytes(&title);
 
     let output = run_copy(&copy, &current, &title.join("basic.exe"), &tmp);
 
@@ -93,6 +96,7 @@ fn a_planted_dll_in_the_current_or_program_folder_is_not_loaded() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), BASIC_OUTPUT);
     assert_eq!(stderr(&output), "");
     assert_eq!(entries(&tmp), 0, "a run folder was left behind");
+    assert_eq!(file_bytes(&title), before, "the program's folder changed");
 }
 
 #[test]
