@@ -9,3 +9,7 @@ Step 2: complete (commits 08d7048..a4c3df6, check: cargo test -p retax-gpu, clip
 Ruling: a null result pointer returns S_FALSE and creates nothing. — The PC does so and the plan was silent. — If wrong: a title that probes with null sees another code.
 Ruling: the review's ADR finding is fixed in step 7 (ADR 0005 names the windows crate, ADR 0003's windows-sys bullet is narrowed). — Step 7 writes the decision records. — If wrong: the branch review sees the gap.
 Minor (open): five device creation tests still call create_device in-process, so a broken interface check would end their test binary instead of failing one test.
+Step 3: complete (commits 0f3a3f6..50f5a3c, check: cargo test -p retax, clippy, fmt -> pass; review: 1 major and minors fixed in 50f5a3c)
+Ruling: run-child accepts --software-device anywhere, run only before the program. — run-child is started only by run, which puts it last. — If wrong: two grammars to read in review.
+Ruling: "the program does not continue" means the process is ended; other program threads may run until it has. — The plan stops with ExitProcess so DLL end calls run. — If wrong: the stop must kill the process without end calls.
+Minor (open): the abort branch of stop_program has no test in the repo; the branch review reads it.
