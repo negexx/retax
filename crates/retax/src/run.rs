@@ -323,7 +323,8 @@ fn child_steps(folder: &Path, program: &Path) -> Result<(), Stop> {
         code: 1,
         text: format!("cannot create the status file: {err}"),
     })?;
-    // Set before the stop hook, so that a stop always finds the file.
+    // Nothing else sets STATUS, and this function runs once in each child process, so the cell is empty here and `set`
+    // gives Ok. It is set before the stop hook, so that a stop always finds the file.
     let _ = STATUS.set(copy);
     retax_gpu::set_stop_hook(stop_program);
     let loaded = load_program(program, folder).map_err(|text| Stop { code: 3, text })?;
@@ -351,11 +352,26 @@ fn returned_or_not_started(status: &mut File, result: Result<u32, LoadError>) ->
 }
 
 /// The stop hook of `retax-gpu`, called when the program calls a method that retax does not implement. The status
-/// file gets `stopped`, the message is printed, and the child exits with 4, so the DLLs' end routines still run. It
-/// runs on the program's threads, so it does not panic.
+/// file gets `stopped` as one line, the message is printed, and the child exits with 4, so the DLLs' end routines run.
+/// Two cases differ. A stop raised from a thread-detach routine ends as a crash, with no end routine: on build 26300,
+/// `ExitProcess` from such a routine ends the process before any process detach (docs/decisions/0004). And if the
+/// `stopped` line cannot be written, the failure and the message are printed and the child aborts. The parent reports
+/// that as a crash, and no end routine runs, so a stop never reads as a program that ended itself. It runs on the
+/// program's threads, so it does not panic.
 fn stop_program(message: &str) -> ! {
-    if let Some(mut status) = STATUS.get() {
-        let _ = writeln!(status, "stopped");
+    // `STATUS` is set before this hook is set, so every stop finds it. `stop_program` only reads it, and a `OnceLock`
+    // cannot be emptied, so it stays set. The `None` arm is only there because `get` returns an `Option`; it counts as
+    // a failed write.
+    let written = match STATUS.get() {
+        Some(mut status) => write_status_line(&mut status, "stopped"),
+        None => Err(io::Error::other("the status file is not open")),
+    };
+    if let Err(err) = written {
+        // The child cannot say that it stopped, and an exit with 4 would read as a program that ended itself, so it
+        // aborts. The parent reports the abort as a crash.
+        let _ = writeln!(io::stderr(), "error: cannot write the status file: {err}");
+        let _ = writeln!(io::stderr(), "error: {message}");
+        process::abort();
     }
     // Not `eprintln!`, which panics when stderr cannot be written.
     let _ = writeln!(io::stderr(), "error: {message}");
@@ -549,12 +565,20 @@ fn read_status(reader: impl Read) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// Writes one line to the status file. A failed write stops the child with exit code 1.
+/// Writes one line to the status file, in one write call. A failed write stops the child with exit code 1.
 fn record(status: &mut File, line: impl Display) -> Result<(), Stop> {
-    writeln!(status, "{line}").map_err(|err| Stop {
+    write_status_line(status, line).map_err(|err| Stop {
         code: 1,
         text: format!("cannot write the status file: {err}"),
     })
+}
+
+/// Writes `line` and a newline to `status` with one `write_all` call, so that a stop on another thread cannot land
+/// inside the line. The line is formatted first: `writeln!` makes one write call for the text and another for the
+/// newline. Returns the error when the write fails.
+fn write_status_line(status: &mut impl Write, line: impl Display) -> io::Result<()> {
+    let text = format!("{line}\n");
+    status.write_all(text.as_bytes())
 }
 
 #[cfg(test)]
@@ -754,7 +778,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stop_from_a_dll_start_routine_has_no_loaded_line() {
+    fn a_stopped_line_without_a_loaded_line_is_a_stop() {
         assert_eq!(classify("stopped\n", Some(4)), Outcome::Stopped);
     }
 
@@ -867,6 +891,50 @@ mod tests {
             }
         }
         assert_eq!(read_status(Broken), "");
+    }
+
+    /// A writer that keeps the bytes of each call to `write`, so that it has one entry for each call.
+    #[derive(Default)]
+    struct Calls(Vec<Vec<u8>>);
+
+    impl Write for Calls {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.push(buf.to_vec());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_status_line_is_written_with_one_write_call() {
+        for (line, text) in [("returned 7", "returned 7\n"), ("stopped", "stopped\n")] {
+            let mut writer = Calls::default();
+
+            write_status_line(&mut writer, line).unwrap();
+
+            assert_eq!(writer.0, [text.as_bytes().to_vec()], "{line}");
+        }
+    }
+
+    #[test]
+    fn a_status_line_that_cannot_be_written_is_an_error() {
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::other("broken"))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let err = write_status_line(&mut Broken, "stopped").unwrap_err();
+
+        assert_eq!(err.to_string(), "broken");
     }
 
     #[test]
