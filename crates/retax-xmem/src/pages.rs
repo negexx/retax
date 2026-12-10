@@ -829,6 +829,20 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_second_zeroing_changes_no_record() {
+        let mut pages = new_pages();
+        assert_eq!(pages.allocate(2), Ok(vec![1, 2]));
+        assert_eq!(pages.free(&[1, 2]), Ok(()));
+        pages.os.calls.clear();
+        pages.os.fail = Some((Op::Zero, 1, ACCESS_DENIED));
+        // Page 2 was freed last, so it is reused first. The zeroing of page 1 is the second, and it fails.
+        assert_eq!(pages.allocate(2), Err(Failed::Refused));
+        assert_eq!(pages.os.calls, [Call::Zero(1), Call::Zero(0)]);
+        assert_eq!(pages.free, [1, 2]);
+        assert_eq!(pages.pages, [Page::Free, Page::Free]);
+    }
+
+    #[test]
     fn a_freed_page_is_reused_first_and_zeroed() {
         let mut pages = new_pages();
         assert_eq!(pages.allocate(3), Ok(vec![1, 2, 3]));
@@ -842,6 +856,29 @@ mod tests {
         assert_eq!(pages.allocate(2), Ok(vec![1, 3]));
         assert_eq!(pages.os.calls, [Call::Zero(0), Call::Zero(2)]);
         assert_eq!(pages.free, Vec::<u32>::new());
+    }
+
+    #[test]
+    fn a_reused_page_is_held_again_and_can_be_freed() {
+        let mut pages = new_pages();
+        assert_eq!(pages.allocate(1), Ok(vec![1]));
+        assert_eq!(pages.free(&[1]), Ok(()));
+        assert_eq!(pages.allocate(1), Ok(vec![1]));
+        assert_eq!(pages.pages, [Page::Held { views: 0 }]);
+        assert_eq!(pages.free(&[1]), Ok(()));
+        assert_eq!(pages.free, [1]);
+        assert_eq!(pages.pages, [Page::Free]);
+    }
+
+    #[test]
+    fn reuse_takes_only_as_many_freed_pages_as_asked() {
+        let mut pages = new_pages();
+        assert_eq!(pages.allocate(3), Ok(vec![1, 2, 3]));
+        assert_eq!(pages.free(&[3, 1]), Ok(()));
+        pages.os.calls.clear();
+        assert_eq!(pages.allocate(1), Ok(vec![1]));
+        assert_eq!(pages.free, [3]);
+        assert_eq!(pages.os.calls, [Call::Zero(0)]);
     }
 
     #[test]
@@ -860,6 +897,18 @@ mod tests {
                 .all(|page| *page == Page::Held { views: 0 })
         );
         assert_eq!(pages.free, Vec::<u32>::new());
+        assert_eq!(pages.os.calls, Vec::<Call>::new());
+    }
+
+    #[test]
+    fn a_page_that_is_already_free_is_refused_and_listed_once() {
+        let mut pages = new_pages();
+        assert_eq!(pages.allocate(2), Ok(vec![1, 2]));
+        assert_eq!(pages.free(&[2]), Ok(()));
+        pages.os.calls.clear();
+        assert_eq!(pages.free(&[2]), Err(Failed::Refused));
+        assert_eq!(pages.free, [2]);
+        assert_eq!(pages.pages, [Page::Held { views: 0 }, Page::Free]);
         assert_eq!(pages.os.calls, Vec::<Call>::new());
     }
 
