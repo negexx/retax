@@ -294,8 +294,24 @@ fn child() {
         "object retax did not make" => {
             let device = create(&ID3D12Device::IID);
             let mut foreign = [0_usize; 1];
-            // SAFETY: `foreign` begins with a readable pointer, which is all a stop reads.
-            unsafe { method(device, 17)(foreign.as_mut_ptr().cast()) };
+            // SAFETY: position 17 of a device is a stop, which takes two pointers and reads them only when they
+            // are objects.
+            let call: unsafe extern "system" fn(*mut c_void, *mut c_void) =
+                unsafe { method_as(device, 17) };
+            // SAFETY: `foreign` is a live array of one word. The second argument is given as null, because a stop
+            // reads it when the first is not an object retax made.
+            unsafe { call(foreign.as_mut_ptr().cast(), null_mut()) };
+        }
+        "a result place first, then the device" => {
+            let device = create(&ID3D12Device::IID);
+            let mut result = [0_usize; 3];
+            // SAFETY: position 26 of a device is `GetCustomHeapProperties`, which the console calls with the place
+            // for its result first and the device second. Only the first two arguments are passed, and the stop
+            // reads only the device.
+            let call: unsafe extern "system" fn(*mut c_void, *mut c_void) =
+                unsafe { method_as(device, 26) };
+            // SAFETY: the device is live, and `result` is three words of this test's that a stop does not write.
+            unsafe { call(result.as_mut_ptr().cast(), device) };
         }
         "unknown interface" => {
             create(&ID3D12Fence::IID);
@@ -489,6 +505,14 @@ fn a_method_called_on_a_foreign_object_stops() {
     assert_stops(
         "object retax did not make",
         "error: method 17 was called on an object retax did not make\n",
+    );
+}
+
+#[test]
+fn a_method_given_a_result_place_first_is_named_by_its_object() {
+    assert_stops(
+        "a result place first, then the device",
+        "error: device method 26 is not implemented\n",
     );
 }
 

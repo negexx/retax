@@ -1,9 +1,11 @@
 //! The objects the program gets. Each is a heap block that begins with a pointer to a method table of the console's
 //! shape, followed by a reference count and the PC interface the object stands for.
 
+use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::ptr::{self, null_mut};
 use std::sync::atomic::{AtomicU32, Ordering, fence};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use windows::core::{GUID, Interface};
 
@@ -70,6 +72,17 @@ pub(crate) struct Wrapped<T> {
     pub(crate) pc: T,
 }
 
+/// The addresses of the live objects. `wrap` adds an object, and `free_wrapped` removes it before the block is
+/// freed, so an address in the set is always the start of a live object. `stop_at` reads a pointer only when it is in
+/// the set.
+static LIVE: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
+
+/// The set of the live objects, locked. A poisoned lock is used as it is: nothing panics while the lock is held, so the
+/// set is never left half changed.
+fn live() -> MutexGuard<'static, BTreeSet<usize>> {
+    LIVE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Makes an object of `kind` that owns `pc`, with one reference, and gives the pointer the program gets.
 pub(crate) fn wrap<T>(kind: Kind, pc: T) -> *mut c_void {
     let block = Box::new(Wrapped {
@@ -80,13 +93,17 @@ pub(crate) fn wrap<T>(kind: Kind, pc: T) -> *mut c_void {
         },
         pc,
     });
-    Box::into_raw(block).cast()
+    let object = Box::into_raw(block);
+    live().insert(object.addr());
+    object.cast()
 }
 
 /// # Safety
 ///
 /// `header` must come from `wrap::<T>`, and nothing may use the object afterwards.
 unsafe fn free_wrapped<T>(header: *mut Header) {
+    // The address leaves the set before the block is freed, so the set never holds a freed block.
+    live().remove(&header.addr());
     // SAFETY: `wrap::<T>` made this pointer from a `Box<Wrapped<T>>`, whose first field is the header.
     drop(unsafe { Box::from_raw(header.cast::<Wrapped<T>>()) });
 }
@@ -235,20 +252,39 @@ pub(crate) unsafe extern "system" fn release(this: *mut Header) -> u32 {
     before.wrapping_sub(1)
 }
 
-/// The method at every position retax does not implement. It takes only `this`: the x64 calling convention lets a callee
-/// ignore the arguments it does not use, so the other arguments of the real method are left unread.
+/// The kind of `object` if it is a live object that `wrap` made, and `None` otherwise. Any pointer may be given: one
+/// that is not a live object is not read.
+fn live_kind(object: *const Header) -> Option<Kind> {
+    let set = live();
+    if !set.contains(&object.addr()) {
+        return None;
+    }
+    // SAFETY: `object` is in the set, so `wrap` made its block and `free_wrapped` has not removed it. This thread holds
+    // the lock while it reads the table. `free_wrapped` removes the address under the lock before it frees the block,
+    // so the block is still allocated during the read.
+    let table = unsafe { (*object).table };
+    kind::of_table(table)
+}
+
+/// The method at every position retax does not implement. It takes the first two arguments that the program passes: the
+/// object it was called on, or, for a method that returns a structure, the place for the result and then the object. A
+/// pointer is read only when it is a live object retax made, so the place for a result is not read. The x64 calling
+/// convention lets a callee ignore the arguments it does not use, so the rest of the real method's arguments are left
+/// unread.
 ///
 /// # Safety
 ///
-/// `this` must point to a readable pointer: the object the program called the method on.
-unsafe extern "system" fn stop_at<const N: usize>(this: *const Header) -> ! {
-    // SAFETY: the caller gives a pointer to a readable pointer. The read does not assume alignment, so a misaligned
-    // one cannot cause a panic here.
-    let table = unsafe { this.cast::<*const Table>().read_unaligned() };
-    match kind::of_table(table) {
-        Some(kind) => stop(&kind::stop_message(kind, N)),
-        None => stop(&format!(
-            "method {N} was called on an object retax did not make"
-        )),
+/// The arguments may be any pointer values. Only a live object that retax made is read.
+unsafe extern "system" fn stop_at<const N: usize>(
+    first: *const Header,
+    second: *const Header,
+) -> ! {
+    for object in [first, second] {
+        if let Some(kind) = live_kind(object) {
+            stop(&kind::stop_message(kind, N));
+        }
     }
+    stop(&format!(
+        "method {N} was called on an object retax did not make"
+    ));
 }

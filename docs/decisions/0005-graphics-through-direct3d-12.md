@@ -50,7 +50,7 @@ Implemented positions:
 
 Checks on each call:
 
-- A position retax does not implement stops the run. The stop names the object and the position, for example `device method 17 is not implemented`. It reads only the table pointer. If the table is not one retax made, the message is `method N was called on an object retax did not make`.
+- A position retax does not implement stops the run. The stop names the object and the position, for example `device method 17 is not implemented`. It takes the first two arguments, because a method that returns a structure takes the place for the result before the object. It reads a pointer only when that pointer is a live object retax made, so a result place is never read. retax keeps the addresses of its live objects in a set behind a mutex: `wrap` adds one, and the release that frees it removes it. If neither argument is such an object, the message is `method N was called on an object retax did not make`.
 - An object argument must be of the kind the method expects. Otherwise the run stops with `<method> was passed an object that retax did not make as a <kind>`. A null object is passed on as null.
 - An interface ID the program asks for must be the one retax makes. The device accepts `ID3D12Device` or `ID3D12Device11`. Any other ID, or a null one, stops the run, and the ID is printed.
 - Structures that hold objects are copied before the call: the pipeline description, barriers, copy locations and the command list array. The copy gets the PC objects, and the program's own structure keeps retax's objects. A test checks this for the pipeline description.
