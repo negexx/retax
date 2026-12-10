@@ -19,7 +19,8 @@ use common::library::{EntrySpec, ExportSpec, ImportSpec, LibrarySpec, library, o
 use common::program::{put, put_directory};
 use common::{
     Import, assert_not_started, dll_spec, entries, export, file_bytes, fresh_dir, names, path_str,
-    program, run, run_title, stderr, temp_folder, test_program, title_folder, titles, write_file,
+    program, retax, run, run_title, stderr, temp_folder, test_program, title_folder, titles,
+    write_file,
 };
 use retax_pe::PeFile;
 
@@ -111,7 +112,7 @@ fn run_without_a_program_is_a_usage_error() {
     let root = fresh_dir("run", "no_program");
     let tmp = temp_folder(&root);
 
-    let output = Command::new(env!("CARGO_BIN_EXE_retax"))
+    let output = Command::new(retax())
         .arg("run")
         .current_dir(&root)
         .env("TMP", &tmp)
@@ -133,7 +134,7 @@ fn run_without_a_program_is_a_usage_error() {
 fn run_with_two_programs_is_a_usage_error() {
     let root = fresh_dir("run", "two_programs");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_retax"))
+    let output = Command::new(retax())
         .args(["run", "a.exe", "b.exe"])
         .current_dir(&root)
         .output()

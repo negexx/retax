@@ -49,7 +49,7 @@ jobs:
         run: cargo test --locked --workspace
       # A release link can drop a thread routine that nothing refers to, so the end-to-end tests also run on a release build.
       - name: Test end to end, release build
-        run: cargo test --locked --release -p retax --test run --test graphics --test xmem --test stop_on_missing --test host
+        run: cargo test --locked --release -p retax --test run --test graphics --test xmem --test stop_on_missing --test host --test system_dlls
 
   # Only a pull request has a base and a head to compare.
   roadmap:

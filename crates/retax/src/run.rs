@@ -309,18 +309,18 @@ fn report(outcome: &Outcome) -> ExitCode {
 /// with 1 for any other failure, with `STOP_EXIT` when `stop_program` stops the program and writes its line, and with
 /// `UNRECORDED_STOP` when it stops the program and cannot write that line. With the software device option, the
 /// graphics device is Windows' software device.
-pub fn run_child(folder: &Path, program: &Path, options: RunOptions) -> ExitCode {
+pub fn run_child(folder: &Path, program: &Path, options: RunOptions) -> u8 {
     quiet_crash_dialogs();
     if options.software_device {
         retax_gpu::set_device_choice(DeviceChoice::Software);
     }
     match child_steps(folder, program, options) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => 0,
         Err(stop) => {
             for line in stop.text.lines() {
                 eprintln!("error: {line}");
             }
-            ExitCode::from(stop.code)
+            stop.code
         }
     }
 }
