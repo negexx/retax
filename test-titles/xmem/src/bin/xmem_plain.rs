@@ -607,7 +607,8 @@ fn meet(round: usize) -> bool {
             return true;
         }
         if ENDED.load(Ordering::SeqCst) {
-            return false;
+            // The other thread may have arrived and then ended since the load of the count above, so it is read again.
+            return ARRIVALS.load(Ordering::SeqCst) >= both;
         }
         spin_loop();
     }
