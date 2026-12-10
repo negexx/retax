@@ -22,3 +22,7 @@ Step 2: minor, to step 9: ADR 0007 records that an off-boundary address with the
 Step 2: complete (commits 28d847b..bf272d1, check: cargo test -p retax-xmem, workspace test, clippy, fmt -> pass; re-review: no blockers or majors). b782c70 between them is a ledger commit.
 Step 2: the VirtualAlloc2 size is rounded up to 4 KB, as Microsoft's page asks; on this PC an unrounded size is accepted too, so the rounding changes nothing observed here.
 Step 2: minor, to step 9: ADR 0007 records that a commit inside a mappable reservation stops before the alignment is looked at (this differs from the wording of plan ruling 2).
+Step 3: implementer sonnet at effort high — unsafe code.
+Step 3: complete (commits bf272d1..b9c2115, check: cargo test -p retax-gpu, workspace test, clippy, fmt -> pass; review: no blockers or majors).
+Step 3: minor: no test shows that the call leaves the 32 bytes unchanged.
+Step 3: minor (kept): style only, `crate::stop::stop` spelled out and two expected messages with a literal line break.
