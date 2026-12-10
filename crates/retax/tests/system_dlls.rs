@@ -8,7 +8,14 @@ use std::path::PathBuf;
 use retax_pe::parse;
 
 /// The DLLs that ship with Windows and that `retax.exe` imports, in lower case.
-const SYSTEM_DLLS: [&str; 3] = ["bcryptprimitives.dll", "kernel32.dll", "ntdll.dll"];
+const SYSTEM_DLLS: [&str; 6] = [
+    "bcryptprimitives.dll",
+    "d3d12.dll",
+    "dxgi.dll",
+    "kernel32.dll",
+    "ntdll.dll",
+    "oleaut32.dll",
+];
 /// The start of every API-set DLL name. The API-set DLLs ship with Windows, so the prefix is accepted.
 const API_SET_PREFIX: &str = "api-ms-win-";
 

@@ -1,7 +1,7 @@
-//! Builds the test titles under `test-titles`: the program `basic`, the DLLs `lower` and `upper`, and the `xmem` programs
-//! with their DLL `xmem_dll`. Each title is a workspace of its own, so each gets its own cargo run. The loader's tests and
-//! the command's tests both include this file (the command's with `#[path]`), so it uses only the environment variables
-//! that cargo sets for every integration test.
+//! Builds the test titles under `test-titles`: the programs `basic` and `graphics`, the DLLs `lower` and `upper`, and
+//! the `xmem` programs with their DLL `xmem_dll`. Each title is a workspace of its own, so each gets its own cargo run.
+//! The loader's tests and the command's tests both include this file (the command's with `#[path]`), so it uses only
+//! the environment variables that cargo sets for every integration test.
 
 #![allow(
     clippy::expect_used,
@@ -28,40 +28,49 @@ const FILES: [&str; 3] = ["basic.exe", "retax_test_lower.dll", "retax_test_upper
 const XMEM_DLL: &str = "retax_test_xmem.dll";
 
 /// The folder that holds `basic.exe`, `retax_test_lower.dll` and `retax_test_upper.dll`, and the `xmem` programs with
-/// `retax_test_xmem.dll`. The crates are built once per test process, with `--release --locked`, into one target folder.
+/// `retax_test_xmem.dll`. The crates are built once per test process, with `--release --locked`, into one target
+/// folder.
 pub fn built() -> &'static Path {
     static FOLDER: OnceLock<PathBuf> = OnceLock::new();
-    FOLDER
-        .get_or_init(|| {
-            let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("test-title-build");
-            for name in CRATES {
-                let manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../test-titles")
-                    .join(name)
-                    .join("Cargo.toml");
-                let output = Command::new(env!("CARGO"))
-                    .args([
-                        "build",
-                        "--release",
-                        "--locked",
-                        "--target",
-                        TARGET,
-                        "--manifest-path",
-                    ])
-                    .arg(&manifest)
-                    .arg("--target-dir")
-                    .arg(&target)
-                    .output()
-                    .expect("run cargo to build a test title");
-                assert!(
-                    output.status.success(),
-                    "building the test title {name} failed: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
-            target.join(TARGET).join("release")
-        })
-        .as_path()
+    FOLDER.get_or_init(|| build(&CRATES)).as_path()
+}
+
+/// The folder that holds `graphics.exe`, built once per test process in the same way. It is apart from `built`, so the
+/// loader's tests do not build a program that needs the Direct3D compiler.
+pub fn built_graphics() -> &'static Path {
+    static FOLDER: OnceLock<PathBuf> = OnceLock::new();
+    FOLDER.get_or_init(|| build(&["graphics"])).as_path()
+}
+
+/// Builds the crates `names` under `test-titles`, and returns the folder that holds what they made.
+fn build(names: &[&str]) -> PathBuf {
+    let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("test-title-build");
+    for name in names {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-titles")
+            .join(name)
+            .join("Cargo.toml");
+        let output = Command::new(env!("CARGO"))
+            .args([
+                "build",
+                "--release",
+                "--locked",
+                "--target",
+                TARGET,
+                "--manifest-path",
+            ])
+            .arg(&manifest)
+            .arg("--target-dir")
+            .arg(&target)
+            .output()
+            .expect("run cargo to build a test title");
+        assert!(
+            output.status.success(),
+            "building the test title {name} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    target.join(TARGET).join("release")
 }
 
 /// Copies `basic.exe`, `retax_test_lower.dll` and `retax_test_upper.dll` into the folder `dest`, which must exist.

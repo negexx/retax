@@ -21,6 +21,8 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Format test program
         run: cargo fmt --manifest-path test-titles/basic/Cargo.toml -- --check
+      - name: Format test program graphics
+        run: cargo fmt --manifest-path test-titles/graphics/Cargo.toml -- --check
       - name: Format test DLL lower
         run: cargo fmt --manifest-path test-titles/lower/Cargo.toml -- --check
       - name: Format test DLL upper
@@ -33,6 +35,8 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Clippy test program
         run: cargo clippy --locked --manifest-path test-titles/basic/Cargo.toml --target-dir target/test-title-lint -- -D warnings
+      - name: Clippy test program graphics
+        run: cargo clippy --locked --manifest-path test-titles/graphics/Cargo.toml --target-dir target/test-title-lint -- -D warnings
       - name: Clippy test DLL lower
         run: cargo clippy --locked --manifest-path test-titles/lower/Cargo.toml --target-dir target/test-title-lint -- -D warnings
       - name: Clippy test DLL upper
@@ -45,4 +49,4 @@ jobs:
         run: cargo test --locked --workspace
       # A release link can drop a thread routine that nothing refers to, so the end-to-end tests also run on a release build.
       - name: Test end to end, release build
-        run: cargo test --locked --release -p retax --test run --test xmem --test stop_on_missing
+        run: cargo test --locked --release -p retax --test run --test graphics --test xmem --test stop_on_missing
