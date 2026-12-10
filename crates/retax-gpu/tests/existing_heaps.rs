@@ -3,6 +3,9 @@
 //!
 //! The test runs this binary again once for each case, with `RETAX_HEAP_CASE` set, so a case that removes the device or
 //! hangs does not lose the results printed before it. With the variable set by hand, only that case runs.
+//!
+//! Run it with `--nocapture`. Without it the test harness captures the lines printed here, and shows none of them:
+//! `cargo test -p retax-gpu --release --test existing_heaps -- --ignored --exact existing_heaps_on_this_pc --nocapture`
 
 #![warn(
     clippy::undocumented_unsafe_blocks,
@@ -16,9 +19,9 @@
 )]
 
 use std::env;
-use std::fmt::Display;
+use std::fmt::{self, Display, Formatter};
 use std::io::{self, Write};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -37,6 +40,9 @@ use windows::core::Interface;
 
 /// Names the case a child runs. Unset, the test is the parent that runs every case.
 const CASE: &str = "RETAX_HEAP_CASE";
+
+/// Names what the stand-in child does, in the tests of `run_child`. Unset, the stand-in does nothing.
+const STAND_IN: &str = "RETAX_HEAP_STAND_IN";
 
 /// The cases, in the order they run. The last one unmaps a page under an open heap, so it runs after the others.
 const CASES: [&str; 10] = [
@@ -66,7 +72,6 @@ fn report(case: &str, key: &str, value: impl Display) {
 }
 
 /// The physical memory that is free, and the memory that every process together has committed.
-#[expect(dead_code, reason = "the cases that open a heap print it")]
 fn memory_line() -> String {
     const MIB: u32 = 1024 * 1024;
     let mut status = MEMORYSTATUSEX {
@@ -75,9 +80,12 @@ fn memory_line() -> String {
     };
     // SAFETY: `status` is a local whose length field holds its size.
     unsafe { GlobalMemoryStatusEx(&raw mut status) }.expect("the memory status is read");
-    let mut performance = PERFORMANCE_INFORMATION::default();
     let size = u32::try_from(size_of::<PERFORMANCE_INFORMATION>()).expect("the size fits");
-    // SAFETY: `performance` is a local of the size passed.
+    let mut performance = PERFORMANCE_INFORMATION {
+        cb: size,
+        ..Default::default()
+    };
+    // SAFETY: `performance` is a local whose `cb` field holds the size passed.
     unsafe { GetPerformanceInfo(&raw mut performance, size) }.expect("the commit total is read");
     format!(
         "avail {} MiB, commit {} MiB",
@@ -87,28 +95,28 @@ fn memory_line() -> String {
     )
 }
 
-/// The first graphics card with vendor 0x1002 that is not a software device. The loop is the test's own, because the
-/// measurement is about Direct3D 12 and does not go through retax.
-fn amd_adapter() -> Option<IDXGIAdapter1> {
+/// The first graphics card with vendor 0x1002 that is not a software device, or `None` when there is none. The loop is
+/// the test's own, because the measurement is about Direct3D 12 and does not go through retax. A failure to list the
+/// cards is returned.
+fn amd_adapter() -> windows::core::Result<Option<IDXGIAdapter1>> {
     // SAFETY: the call has no pointer arguments; the binding owns the factory it returns.
-    let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }
-        .expect("the DXGI factory is made");
+    let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)) }?;
     for index in 0..u32::MAX {
         // SAFETY: any index may be asked for; one past the last adapter gives `DXGI_ERROR_NOT_FOUND`.
         let adapter = match unsafe { factory.EnumAdapters1(index) } {
             Ok(adapter) => adapter,
             Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
-            Err(error) => panic!("listing the adapters failed: {error}"),
+            Err(error) => return Err(error),
         };
         // SAFETY: `adapter` is a live adapter.
-        let description = unsafe { adapter.GetDesc1() }.expect("the adapter's description is read");
+        let description = unsafe { adapter.GetDesc1() }?;
         if description.VendorId == 0x1002
             && (description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0.cast_unsigned()) == 0
         {
-            return Some(adapter);
+            return Ok(Some(adapter));
         }
     }
-    None
+    Ok(None)
 }
 
 fn device(adapter: &IDXGIAdapter1) -> ID3D12Device3 {
@@ -136,9 +144,13 @@ fn feature(case: &str, device: &ID3D12Device3) {
     report(case, "supported", answer);
 }
 
-/// Runs one case in this process.
+/// Runs one case in this process. A name that is not a case fails here, before the card is asked.
 fn run_case(case: &str) {
-    let Some(adapter) = amd_adapter() else {
+    assert!(
+        CASES.contains(&case),
+        "RETAX_HEAP_CASE names no case: {case:?}; the cases are {CASES:?}"
+    );
+    let Some(adapter) = amd_adapter().expect("the graphics cards are listed") else {
         print_line(format_args!("{case}: no AMD card"));
         return;
     };
@@ -148,48 +160,53 @@ fn run_case(case: &str) {
     }
 }
 
-/// Prints what the numbers were measured on.
+/// Prints what the numbers were measured on. A part that cannot be read is printed as that, and the cases still run.
 fn header() {
-    let version = Command::new("cmd")
-        .args(["/c", "ver"])
-        .output()
-        .expect("cmd runs");
-    print_line(format_args!(
-        "header: windows {}",
-        String::from_utf8_lossy(&version.stdout).trim()
-    ));
-    if let Some(adapter) = amd_adapter() {
-        // SAFETY: `adapter` is a live adapter.
-        let description = unsafe { adapter.GetDesc1() }.expect("the adapter's description is read");
-        let name = description
-            .Description
-            .split(|&unit| unit == 0)
-            .next()
-            .unwrap_or_default();
-        print_line(format_args!(
-            "header: adapter {} device {:#06x}",
-            String::from_utf16_lossy(name),
-            description.DeviceId
-        ));
-        // SAFETY: `adapter` is a live adapter, and the interface ID is a constant.
-        match unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) } {
-            Ok(driver) => {
-                let driver = driver.cast_unsigned();
-                print_line(format_args!(
-                    "header: driver {}.{}.{}.{}",
-                    driver >> 48,
-                    (driver >> 32) & 0xFFFF,
-                    (driver >> 16) & 0xFFFF,
-                    driver & 0xFFFF
-                ));
+    match Command::new("cmd").args(["/c", "ver"]).output() {
+        Ok(version) => print_line(format_args!(
+            "header: windows {}",
+            String::from_utf8_lossy(&version.stdout).trim()
+        )),
+        Err(error) => print_line(format_args!("header: windows unknown {error}")),
+    }
+    match amd_adapter() {
+        Ok(Some(adapter)) => {
+            // SAFETY: `adapter` is a live adapter.
+            match unsafe { adapter.GetDesc1() } {
+                Ok(description) => {
+                    let name = description
+                        .Description
+                        .split(|&unit| unit == 0)
+                        .next()
+                        .unwrap_or_default();
+                    print_line(format_args!(
+                        "header: adapter {} device {:#06x}",
+                        String::from_utf16_lossy(name),
+                        description.DeviceId
+                    ));
+                }
+                Err(error) => print_line(format_args!("header: adapter unknown {error}")),
             }
-            Err(error) => print_line(format_args!(
-                "header: driver unknown {:#010x}",
-                error.code().0
-            )),
+            // SAFETY: `adapter` is a live adapter, and the interface ID is a constant.
+            match unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) } {
+                Ok(driver) => {
+                    let driver = driver.cast_unsigned();
+                    print_line(format_args!(
+                        "header: driver {}.{}.{}.{}",
+                        driver >> 48,
+                        (driver >> 32) & 0xFFFF,
+                        (driver >> 16) & 0xFFFF,
+                        driver & 0xFFFF
+                    ));
+                }
+                Err(error) => print_line(format_args!(
+                    "header: driver unknown {:#010x}",
+                    error.code().0
+                )),
+            }
         }
-    } else {
-        print_line("header: adapter no AMD card");
+        Ok(None) => print_line("header: adapter no AMD card"),
+        Err(error) => print_line(format_args!("header: adapter unknown {error}")),
     }
     let profile = if cfg!(debug_assertions) {
         "debug"
@@ -199,9 +216,38 @@ fn header() {
     print_line(format_args!("header: profile {profile}"));
 }
 
-/// Runs `case` in a child process, which prints into this one's output, and says how the child ended.
-fn run_child(case: &str) {
-    let mut child = Command::new(env::current_exe().expect("the path of this test binary"))
+/// How a child ended. The parent prints it after the name of the case.
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    /// The child ended before its limit, with this code.
+    Exited(i32),
+    /// The child was still running at its limit, and was killed.
+    TimedOut(Duration),
+    /// The child was still running at its limit, and could not be killed.
+    KillFailed(Duration, String),
+    /// The child's state could not be read.
+    WaitFailed(String),
+}
+
+impl Display for Outcome {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Exited(code) => write!(f, "exit {code}"),
+            Self::TimedOut(limit) => write!(f, "timed out after {} s", limit.as_secs()),
+            Self::KillFailed(limit, error) => write!(
+                f,
+                "timed out after {} s, and could not be killed: {error}",
+                limit.as_secs()
+            ),
+            Self::WaitFailed(error) => write!(f, "could not read the child's state: {error}"),
+        }
+    }
+}
+
+/// The command that runs `case` in a child: this test binary, once, with the case named.
+fn case_command(case: &str) -> Command {
+    let mut command = Command::new(env::current_exe().expect("the path of this test binary"));
+    command
         .args([
             "existing_heaps_on_this_pc",
             "--exact",
@@ -209,25 +255,32 @@ fn run_child(case: &str) {
             "--nocapture",
             "-q",
         ])
-        .env(CASE, case)
-        .spawn()
-        .expect("the test binary runs");
+        .env(CASE, case);
+    command
+}
+
+/// Runs the child that `command` describes, and waits up to `limit` for it to end. A child still running at the limit
+/// is killed, and the outcome says whether that worked. The caller prints the outcome.
+fn run_child(command: &mut Command, limit: Duration) -> Outcome {
+    let mut child = command.spawn().expect("the child runs");
     let start = Instant::now();
-    while start.elapsed() < CASE_LIMIT {
-        if let Ok(Some(status)) = child.try_wait() {
-            report(case, "exit", status.code().unwrap_or(-1));
-            return;
+    while start.elapsed() < limit {
+        match child.try_wait() {
+            Ok(Some(status)) => return Outcome::Exited(status.code().unwrap_or(-1)),
+            Ok(None) => thread::sleep(Duration::from_millis(100)),
+            Err(error) => return Outcome::WaitFailed(error.to_string()),
         }
-        thread::sleep(Duration::from_millis(100));
     }
-    // A child that ends between the last poll and here cannot be killed, which is not a failure.
-    let _ = child.kill();
-    let _ = child.wait();
-    report(
-        case,
-        "timed out after",
-        format_args!("{} s", CASE_LIMIT.as_secs()),
-    );
+    // This look comes after the limit, so a child that ended in the last interval is not a time-out.
+    match child.try_wait() {
+        Ok(Some(status)) => Outcome::Exited(status.code().unwrap_or(-1)),
+        Ok(None) => match child.kill() {
+            Ok(()) => Outcome::TimedOut(limit),
+            // A child that could not be killed is not waited for: the wait would block for ever.
+            Err(error) => Outcome::KillFailed(limit, error.to_string()),
+        },
+        Err(error) => Outcome::WaitFailed(error.to_string()),
+    }
 }
 
 #[test]
@@ -245,6 +298,52 @@ fn existing_heaps_on_this_pc() {
             );
         }
         print_line(format_args!("--- {case}"));
-        run_child(case);
+        let outcome = run_child(&mut case_command(case), CASE_LIMIT);
+        print_line(format_args!("{case}: {outcome}"));
     }
+}
+
+/// The stand-in that the tests of `run_child` run as a child: this test binary, which ends with code 7 or sleeps past any
+/// limit, as `STAND_IN` says. Unset, it does nothing, so a normal run passes it.
+#[test]
+fn stand_in_child() {
+    match env::var(STAND_IN).as_deref() {
+        Ok("exit") => std::process::exit(7),
+        Ok("sleep") => thread::sleep(Duration::from_secs(60)),
+        _ => {}
+    }
+}
+
+/// The command that runs the stand-in as a child, which does what `behaviour` names. Its output is dropped.
+fn stand_in_command(behaviour: &str) -> Command {
+    let mut command = Command::new(env::current_exe().expect("the path of this test binary"));
+    command
+        .args(["stand_in_child", "--exact"])
+        .env(STAND_IN, behaviour)
+        .stdout(Stdio::null());
+    command
+}
+
+#[test]
+fn a_child_that_ends_is_reported_with_its_code() {
+    let outcome = run_child(&mut stand_in_command("exit"), Duration::from_secs(60));
+    assert_eq!(outcome, Outcome::Exited(7));
+}
+
+#[test]
+fn a_child_that_outlives_the_limit_is_killed() {
+    let limit = Duration::from_millis(200);
+    let outcome = run_child(&mut stand_in_command("sleep"), limit);
+    assert_eq!(outcome, Outcome::TimedOut(limit));
+}
+
+#[test]
+#[should_panic(expected = "names no case")]
+fn an_unknown_case_is_refused_before_the_card_is_asked() {
+    run_case("no-such-case");
+}
+
+#[test]
+fn the_memory_line_reads_the_commit_total() {
+    assert!(memory_line().contains(", commit "));
 }
