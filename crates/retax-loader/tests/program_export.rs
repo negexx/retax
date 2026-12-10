@@ -61,7 +61,8 @@ fn program() -> Vec<u8> {
     };
     let mut bytes = library(&spec);
     // The name `zq` is in the file once, in the export name table. Changing it to `f` gives `f` a second export, as
-    // duplicate_export.rs does with `g`. The NUL that ends `zq` also ends `f`.
+    // duplicate_export.rs does with `g`. The write puts `f` and its own NUL over `zq`; the NUL that ended `zq` stays
+    // after them.
     let places: Vec<usize> = bytes
         .windows(3)
         .enumerate()

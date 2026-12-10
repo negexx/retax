@@ -1553,6 +1553,25 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_merge_changes_no_placeholder_record_and_keeps_the_reservation() {
+        let mut pages = new_pages();
+        let base = reserve_pages(&mut pages, 4);
+        assert_eq!(pages.allocate(1), Ok(vec![1]));
+        // Mapping the third page splits the reservation into placeholders that start at pages 0, 2 and 3.
+        assert_eq!(pages.map_row(base + 2 * PAGE, 1, Some(&[1])), Ok(()));
+        pages.os.fail = Some((Op::Merge, 0, ACCESS_DENIED));
+        assert_eq!(
+            pages.release(base, 0),
+            Err(Failed::Windows("VirtualFree", ACCESS_DENIED))
+        );
+        // The merge was refused, so the placeholders are still split and the reservation is kept. The view that was
+        // unmapped before the merge stays unmapped.
+        assert_eq!(pages.reservations[&base].starts, BTreeSet::from([0, 2, 3]));
+        assert!(pages.reservations[&base].mapped.is_empty());
+        assert!(pages.reservations.contains_key(&base));
+    }
+
+    #[test]
     fn a_refused_map_keeps_the_pages_that_were_mapped_before_it() {
         let mut pages = new_pages();
         let base = reserve_pages(&mut pages, 4);

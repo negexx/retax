@@ -18,7 +18,9 @@ pub(crate) const STUB_LEN: usize = 16;
 const JUMP_END: usize = 11;
 
 /// An import that nothing answers, and that gets a stand-in: its library and symbol, and the module that imports it.
-/// Imports from one library share its name, and imports from one module share its name. Each keeps only its symbol.
+/// Within one importing module, the imports under one import descriptor share its library name, and the stand-ins of
+/// the module share the module's name. Each keeps only its symbol. Each module resolves its own imports, so two
+/// modules that import one library each keep their own copy of its name.
 pub(crate) struct MissingName {
     /// The import name of the module that imports the function, escaped, or empty for the program.
     pub(crate) importer: Arc<str>,
