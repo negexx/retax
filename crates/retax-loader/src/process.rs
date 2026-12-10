@@ -215,8 +215,8 @@ pub fn load_with_libraries(
 /// # Errors
 ///
 /// The same as `load_with_libraries`, except that with `stop_on_missing` the imports that get a stand-in are not
-/// `MissingImports`. With `program_in_slot_zero`, also returns `Refused` if the program's preferred base is not free,
-/// and the refusals of `check_slot_zero`.
+/// `MissingImports`. With `program_in_slot_zero`, also returns `Refused` if the program's preferred base is not a multiple
+/// of 64 KiB or is not free, and the refusals of `check_slot_zero`.
 pub fn load_with_options(
     program: &[u8],
     stand_ins: &[StandIn],
@@ -248,17 +248,23 @@ pub fn load_with_options(
         ));
     }
 
+    // The program is last in start order. In slot-zero mode it alone must be at its preferred base, so it is reserved
+    // before the stand-ins and the DLLs, which could otherwise take that address.
+    let in_slot_zero = options
+        .program_in_slot_zero
+        .then(|| set.modules.len().saturating_sub(1));
+    let program = in_slot_zero
+        .and(set.modules.last())
+        .map(reserve_at_preferred_base)
+        .transpose()?;
+
     // The list of stand-ins is complete only when no problem was found, so their block is made from here on.
     let stubs = (!names.is_empty())
         .then(|| StubBlock::new(names.len()))
         .transpose()?;
 
     // Every module is reserved before any is written, so each one's address is known when the import slots are made.
-    // The program is last in start order. It alone may have to be at its preferred base, with its data in slot 0.
-    let in_slot_zero = options
-        .program_in_slot_zero
-        .then(|| set.modules.len().saturating_sub(1));
-    let mut reservations = reserve_modules(&set.modules, in_slot_zero)?;
+    let mut reservations = reserve_modules(&set.modules, program)?;
     let bases: Vec<usize> = reservations.iter().map(Reservation::address).collect();
 
     // Each module is laid out, whatever happened to the ones before it, so that every problem of every image is reported.
@@ -470,34 +476,50 @@ fn images_over_total(sizes: impl IntoIterator<Item = u32>) -> bool {
     total.is_none_or(|total| total > MAX_TOTAL_BYTES)
 }
 
-/// Reserves the memory of each module, in start order. The module with the index `at_preferred_base` is reserved at its
-/// preferred base, and every other where Windows picks.
+/// Reserves the memory of `module` at its preferred base, which its image is laid out for.
 ///
 /// # Errors
 ///
-/// Returns the first refusal, with a DLL's name in front: `OutOfBounds("image")` for a size or a base that is not an
-/// address, and the refusals of `Reservation::new` and `Reservation::at`. The reservations made before it are released.
+/// Returns the refusal, with the module's name in front, for a size or a base that is not an address, or for the refusals
+/// of `Reservation::at`.
+fn reserve_at_preferred_base(module: &Module<'_>) -> Result<Reservation, LoadError> {
+    let outside = |_| LoadError::OutOfBounds("image");
+    let size = usize::try_from(module.pe.size_of_image).map_err(outside);
+    let address = usize::try_from(module.pe.image_base).map_err(outside);
+    size.and_then(|size| Reservation::at(address?, size))
+        .map_err(|error| in_module(&module.name, error))
+}
+
+/// Reserves the memory of the modules in start order, each where Windows picks. `program` is the reservation of the last
+/// module, made by `reserve_at_preferred_base` before the stand-ins, or `None` if no module is at its preferred base. The
+/// last module is then not reserved again.
+///
+/// # Errors
+///
+/// Returns the first refusal, with a DLL's name in front: `OutOfBounds("image")` for a size that is not an address, and the
+/// refusals of `Reservation::new`. The reservations made before it are released.
 fn reserve_modules(
     modules: &[Module<'_>],
-    at_preferred_base: Option<usize>,
+    program: Option<Reservation>,
 ) -> Result<Vec<Reservation>, LoadError> {
     let outside = |_| LoadError::OutOfBounds("image");
-    modules
+    let others = if program.is_some() {
+        modules.len().saturating_sub(1)
+    } else {
+        modules.len()
+    };
+    let mut reservations = modules
         .iter()
-        .enumerate()
-        .map(|(index, module)| {
-            let size = usize::try_from(module.pe.size_of_image).map_err(outside);
-            size.and_then(|size| {
-                if at_preferred_base == Some(index) {
-                    let address = usize::try_from(module.pe.image_base).map_err(outside)?;
-                    Reservation::at(address, size)
-                } else {
-                    Reservation::new(size)
-                }
-            })
-            .map_err(|error| in_module(&module.name, error))
+        .take(others)
+        .map(|module| {
+            usize::try_from(module.pe.size_of_image)
+                .map_err(outside)
+                .and_then(Reservation::new)
+                .map_err(|error| in_module(&module.name, error))
         })
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    reservations.extend(program);
+    Ok(reservations)
 }
 
 /// Turns the targets of one module's imports into slots, now that every module has a base. The address of an export is its

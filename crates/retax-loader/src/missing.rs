@@ -56,8 +56,10 @@ pub struct LoadOptions {
     /// The function that a stand-in passes its message to when the program calls it. It does not return.
     pub stop_on_missing: Option<fn(&str) -> !>,
     /// Whether the program is loaded at its preferred base, with 0 as its per-thread index and no helper DLL. The load
-    /// is refused if the address is not free, or if slot 0 does not hold the program's per-thread data. DLLs beside the
-    /// program keep their helper DLLs.
+    /// is refused if the program's preferred base is not a multiple of 64 KiB or is not free. It is also refused if this
+    /// process's executable does not hold the program's per-thread data in slot 0: the executable's headers cannot be
+    /// read, it has no per-thread data, its per-thread data has a zero fill, Windows did not give it slot 0, or slot 0
+    /// does not hold the program's data. DLLs beside the program keep their helper DLLs.
     pub program_in_slot_zero: bool,
 }
 

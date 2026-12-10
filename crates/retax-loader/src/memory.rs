@@ -8,7 +8,7 @@ use std::ffi::c_void;
 use std::ptr::{null, with_exposed_provenance};
 use std::slice;
 
-use windows_sys::Win32::Foundation::GetLastError;
+use windows_sys::Win32::Foundation::{ERROR_INVALID_ADDRESS, GetLastError};
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
@@ -17,6 +17,9 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use crate::error::LoadError;
 use crate::image::Protection;
+
+/// The granularity of Windows' reservations. `VirtualAlloc` rounds an address that it is given down to a multiple of it.
+const RESERVATION_GRANULARITY: usize = 0x1_0000;
 
 /// A block of committed memory that holds one program image, or the stand-ins of a load. `new` and `at` return it
 /// read-write and zeroed. `protect` consumes it, so no slice of it can be used after the page protections have changed.
@@ -51,11 +54,17 @@ impl Reservation {
     ///
     /// # Errors
     ///
-    /// Returns `Refused`, with the address in its text, if Windows does not give the memory at exactly `address`. Windows
-    /// rounds an address down to a multiple of 64 KiB, so any other address is refused. Nothing stays reserved.
+    /// Returns `Refused`, with the address in its text, if `address` is not a multiple of 64 KiB, which Windows would
+    /// round down, or if the memory at `address` is already in use. Returns `Windows` with `VirtualAlloc` and its error
+    /// code if Windows refuses for any other reason. Nothing stays reserved.
     pub fn at(address: usize, len: usize) -> Result<Self, LoadError> {
-        let not_free =
-            || LoadError::Refused(format!("the program's address {address:#x} is not free"));
+        // Windows reserves on a multiple of 64 KiB and rounds any other address down. An address that is not one is
+        // refused before Windows is asked, so no block is reserved at the address that Windows would round it to.
+        if !address.is_multiple_of(RESERVATION_GRANULARITY) {
+            return Err(LoadError::Refused(format!(
+                "the program's address {address:#x} is not a multiple of 64 KiB"
+            )));
+        }
         // SAFETY: MEM_RESERVE takes free address space only: if any part of the range is already reserved, the call
         // fails and changes nothing. So no memory in use is touched, whatever `address` and `len` are. The memory it
         // gives is committed, read-write and zeroed, which is what the loader writes into.
@@ -68,14 +77,19 @@ impl Reservation {
             )
         };
         if base.is_null() {
-            return Err(not_free());
+            let code = last_error();
+            // A range that is already reserved or committed fails with ERROR_INVALID_ADDRESS. Any other code is not about
+            // the address being in use.
+            return Err(if code == ERROR_INVALID_ADDRESS {
+                LoadError::Refused(format!("the program's address {address:#x} is not free"))
+            } else {
+                LoadError::Windows {
+                    call: "VirtualAlloc",
+                    code,
+                }
+            });
         }
-        let reservation = Self { base, len };
-        if reservation.address() != address {
-            // Dropping the reservation releases the memory.
-            return Err(not_free());
-        }
-        Ok(reservation)
+        Ok(Self { base, len })
     }
 
     /// The address of the first byte, which is the program's base address.
@@ -245,17 +259,38 @@ mod tests {
     }
 
     #[test]
-    fn an_address_that_windows_would_round_down_is_refused_and_nothing_stays_reserved() {
+    fn an_address_that_is_not_a_multiple_of_64_kib_is_refused_by_name_and_nothing_stays_reserved() {
         let _reserving = reserving();
-        // Windows reserves on a multiple of 64 KiB, so it would put this block at 0x1_4000_0000.
+        // Windows reserves on a multiple of 64 KiB, so it would round this address down to 0x1_4000_0000. The address is
+        // refused before Windows is asked, so that block is not reserved either.
         assert_eq!(
             Reservation::at(0x1_4000_8000, 0x1000).err(),
-            Some(not_free(0x1_4000_8000))
+            Some(LoadError::Refused(
+                "the program's address 0x140008000 is not a multiple of 64 KiB".to_string()
+            ))
         );
         assert_eq!(
             region_at(0x1_4000_0000).State,
             MEM_FREE,
-            "the rounded block is released"
+            "the rounded block is not reserved"
+        );
+    }
+
+    #[test]
+    fn an_address_that_windows_cannot_reserve_is_a_windows_error_and_not_a_refusal() {
+        let _reserving = reserving();
+        // 0x8000_0000_0000 is past the user address space, so Windows refuses the address itself. No range is in use there,
+        // so the failure is not that the address is taken.
+        let error = Reservation::at(0x8000_0000_0000, 0x1000).err();
+        assert!(
+            matches!(
+                error,
+                Some(LoadError::Windows {
+                    call: "VirtualAlloc",
+                    ..
+                })
+            ),
+            "{error:?} is a VirtualAlloc error"
         );
     }
 

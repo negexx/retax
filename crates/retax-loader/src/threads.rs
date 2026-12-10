@@ -41,7 +41,8 @@ const UNASSIGNED_SLOT: u32 = u32::MAX;
 /// The bytes of an image that hold its headers, and that `check_slot_zero` reads them from.
 const FIRST_PAGE: usize = 0x1000;
 
-/// The bytes from the PE signature that `check_slot_zero` may read: past the entry of data directory 9.
+/// The bytes of the NT headers from the PE signature: the signature, the file header, and the optional header with its 16
+/// data directories.
 const NT_HEADERS_LEN: usize = 0x108;
 
 /// The bytes of an `IMAGE_TLS_DIRECTORY64`.
@@ -204,12 +205,18 @@ pub fn load_helper(
 ///
 /// The calling thread must have been started by Windows' normal thread start, as for `load_helper`.
 ///
+/// The executable must be an image that Windows loaded. Its TLS directory and its TLS index must lie in its sections,
+/// which Windows maps. `SizeOfImage` does not promise that the pages between the sections are mapped, and this function
+/// does not check that. Windows reads the directory and writes the index when it sets up the executable's per-thread data,
+/// so a linker's image meets this. The first page of the image holds its headers, and Windows maps it.
+///
 /// # Errors
 ///
-/// Returns `Refused` if the executable's headers cannot be read, if it has no per-thread data, if Windows did not give it
-/// slot 0, or if slot 0 does not hold `template`.
-pub fn check_slot_zero(template: &[u8]) -> Result<(), LoadError> {
-    // SAFETY: a null name asks for the handle of this process's executable. GetModuleHandleW takes no other argument.
+/// Returns `Refused` if the executable's headers cannot be read, if it has no per-thread data, if its per-thread data has
+/// a zero fill, if Windows did not give it slot 0, or if slot 0 does not hold `template`.
+pub(crate) fn check_slot_zero(template: &[u8]) -> Result<(), LoadError> {
+    // SAFETY: a null name asks for the handle of this process's executable. GetModuleHandleW takes the name of a module, and
+    // a null name gives the executable's handle. The call reads no memory through the name.
     let module = unsafe { GetModuleHandleW(null()) };
     let base = module.cast::<u8>().cast_const();
     if base.is_null() {
@@ -218,6 +225,47 @@ pub fn check_slot_zero(template: &[u8]) -> Result<(), LoadError> {
     // SAFETY: `base` is the executable's image, which stays mapped for the life of the process. The first page of an
     // image holds its headers, which Windows maps readable, and nothing in retax writes them.
     let first_page = unsafe { slice::from_raw_parts(base, FIRST_PAGE) };
+    let directory_at = tls_directory_at(first_page)?;
+    // SAFETY: the directory's bytes lie inside the executable's image (`tls_directory_at` checked them against
+    // `SizeOfImage`). They are the TLS directory that Windows read to set up the executable's per-thread data, so they
+    // are readable. An array of bytes needs no alignment.
+    let directory = unsafe {
+        read_volatile(image_address(base, directory_at.rva)?.cast::<[u8; TLS_DIRECTORY_LEN]>())
+    };
+    let index_rva = index_at(&directory, base.addr() as u64, directory_at.size_of_image)?;
+    // SAFETY: the four bytes lie inside the executable's image (`index_at` checked them against `SizeOfImage`). They are
+    // its TLS index, which Windows writes when it sets up the per-thread data, so they are readable. An array of bytes
+    // needs no alignment.
+    let index = unsafe { read_volatile(image_address(base, index_rva)?.cast::<[u8; 4]>()) };
+    // The index is confirmed to be 0 here, before slot 0 is read.
+    check_directory_and_index(&directory, u32::from_le_bytes(index), template.len())?;
+    // SAFETY: the calling thread was started the normal way, as this function requires. Slot 0 is the executable's, as
+    // its index says (checked above). `template.len()` is End - Start of its own directory, and the directory's zero fill
+    // is 0 (both checked above). So the data that Windows gives slot 0 is `template.len()` bytes long, which is the
+    // length that `slot_data` reads.
+    if unsafe { slot_data(0, template.len()) }.as_deref() != Some(template) {
+        return Err(wrong_data());
+    }
+    Ok(())
+}
+
+/// Where the executable's TLS directory is, and `SizeOfImage`, which bounds every read of the executable's image.
+#[derive(Debug, PartialEq, Eq)]
+struct DirectoryAt {
+    /// The directory's RVA. Its `TLS_DIRECTORY_LEN` bytes lie inside the image.
+    rva: u32,
+    /// `SizeOfImage`.
+    size_of_image: u32,
+}
+
+/// Reads the executable's headers from `first_page`, the first page of its image, and returns where its TLS directory is.
+/// Nothing here reads the image itself.
+///
+/// # Errors
+///
+/// Returns `Refused` if the headers do not lie in the page or are not a PE32+ header with at least ten data directories,
+/// if the executable has no TLS directory, or if the directory does not lie inside the image.
+fn tls_directory_at(first_page: &[u8]) -> Result<DirectoryAt, LoadError> {
     let e_lfanew = u32::from_le_bytes(field(first_page, 0x3C)?);
     // All of the headers that are read must lie in the first page, so `e_lfanew` is at most 0x1000 - 0x108.
     let headers: &[u8; NT_HEADERS_LEN] = usize::try_from(e_lfanew)
@@ -230,7 +278,7 @@ pub fn check_slot_zero(template: &[u8]) -> Result<(), LoadError> {
     if magic != 0x20B || directories < 10 {
         return Err(unreadable_host());
     }
-    let size_of_image = u64::from(u32::from_le_bytes(field(headers, 0x50)?));
+    let size_of_image = u32::from_le_bytes(field(headers, 0x50)?);
     // Data directory 9 is the TLS directory.
     let tls_rva = u32::from_le_bytes(field(headers, 0xD0)?);
     if tls_rva == 0 {
@@ -238,53 +286,78 @@ pub fn check_slot_zero(template: &[u8]) -> Result<(), LoadError> {
             "the host has no per-thread data".to_string(),
         ));
     }
-    // The address of `len` bytes at `rva` in the executable's image, if they all lie inside it.
-    let in_image = |rva: u64, len: u64| {
-        rva.checked_add(len)
-            .filter(|&end| end <= size_of_image)
-            .and_then(|_| usize::try_from(rva).ok())
-            .map(|rva| base.wrapping_add(rva))
-            .ok_or_else(unreadable_host)
-    };
-    let directory_at = in_image(u64::from(tls_rva), TLS_DIRECTORY_LEN as u64)?;
-    // SAFETY: the directory's bytes lie inside the executable's image (checked above). They are the TLS directory that
-    // Windows read to set up the executable's per-thread data, so they are readable. An array of bytes needs no
-    // alignment.
-    let directory = unsafe { read_volatile(directory_at.cast::<[u8; TLS_DIRECTORY_LEN]>()) };
-    let start = u64::from_le_bytes(field(&directory, 0)?);
-    let end = u64::from_le_bytes(field(&directory, 8)?);
-    let index_va = u64::from_le_bytes(field(&directory, 16)?);
-    let zero_fill = u32::from_le_bytes(field(&directory, 32)?);
-
-    let index_rva = index_va
-        .checked_sub(base.addr() as u64)
+    let end = u64::from(tls_rva)
+        .checked_add(TLS_DIRECTORY_LEN as u64)
         .ok_or_else(unreadable_host)?;
-    let index_at = in_image(index_rva, 4)?;
-    // SAFETY: the four bytes lie inside the executable's image (checked above). They are its TLS index, which Windows
-    // writes when it sets up the per-thread data, so they are readable. An array of bytes needs no alignment.
-    let index = unsafe { read_volatile(index_at.cast::<[u8; 4]>()) };
-    if u32::from_le_bytes(index) != 0 {
+    if end > u64::from(size_of_image) {
+        return Err(unreadable_host());
+    }
+    Ok(DirectoryAt {
+        rva: tls_rva,
+        size_of_image,
+    })
+}
+
+/// The RVA of the TLS index, which the directory gives as a VA. The index's four bytes must lie inside the image, which is
+/// `size_of_image` bytes long from `base`, and the VA must not be below `base`.
+///
+/// # Errors
+///
+/// Returns `Refused` if the index is below `base` or its four bytes do not lie inside the image.
+fn index_at(
+    directory: &[u8; TLS_DIRECTORY_LEN],
+    base: u64,
+    size_of_image: u32,
+) -> Result<u32, LoadError> {
+    let index_va = u64::from_le_bytes(field(directory, 16)?);
+    let rva = index_va.checked_sub(base).ok_or_else(unreadable_host)?;
+    let end = rva.checked_add(4).ok_or_else(unreadable_host)?;
+    if end > u64::from(size_of_image) {
+        return Err(unreadable_host());
+    }
+    u32::try_from(rva).map_err(|_| unreadable_host())
+}
+
+/// Checks the executable's TLS index and its data. The index must be 0, the slot that Windows gave the executable. The
+/// directory's zero fill must be 0, and its data, End - Start bytes, must be `template_len` bytes long.
+///
+/// # Errors
+///
+/// Returns `Refused` if the index is not 0, if the zero fill is not 0, or if the length of the data differs from
+/// `template_len`.
+fn check_directory_and_index(
+    directory: &[u8; TLS_DIRECTORY_LEN],
+    index: u32,
+    template_len: usize,
+) -> Result<(), LoadError> {
+    if index != 0 {
         return Err(LoadError::Refused(
             "Windows did not give the host slot 0".to_string(),
         ));
     }
-
-    let wrong_data =
-        || LoadError::Refused("slot 0 does not hold the program's per-thread data".to_string());
-    let len = end
-        .checked_sub(start)
-        .and_then(|data| data.checked_add(u64::from(zero_fill)));
-    if len != u64::try_from(template.len()).ok() {
-        return Err(wrong_data());
+    // The zero fill would make the block longer than End - Start, which the length check below does not cover. Retax's
+    // host has none, so a host that has one is refused.
+    let zero_fill = u32::from_le_bytes(field(directory, 32)?);
+    if zero_fill != 0 {
+        return Err(LoadError::Refused(
+            "the host's per-thread data has a zero fill, which the check cannot compare"
+                .to_string(),
+        ));
     }
-    // SAFETY: the calling thread was started the normal way, as this function requires. Slot 0 is the executable's, as
-    // its index says (checked above). `template.len()` is the length of its per-thread data: End - Start plus the zero
-    // fill, from its own directory (checked above). This relies on Windows giving each thread the zero fill too, as the
-    // PE format describes the data; a host that retax writes has none.
-    if unsafe { slot_data(0, template.len()) }.as_deref() != Some(template) {
+    let start = u64::from_le_bytes(field(directory, 0)?);
+    let end = u64::from_le_bytes(field(directory, 8)?);
+    let len = end.checked_sub(start);
+    if len != u64::try_from(template_len).ok() {
         return Err(wrong_data());
     }
     Ok(())
+}
+
+/// The address of the byte `rva` bytes above `base`, the executable's image base. The caller checks that the bytes it reads
+/// lie inside the image.
+fn image_address(base: *const u8, rva: u32) -> Result<*const u8, LoadError> {
+    let offset = usize::try_from(rva).map_err(|_| unreadable_host())?;
+    Ok(base.wrapping_add(offset))
 }
 
 /// The `N` bytes at `at` in `bytes`, a part of the executable's headers or of its TLS directory.
@@ -299,6 +372,11 @@ fn field<const N: usize>(bytes: &[u8], at: usize) -> Result<[u8; N], LoadError> 
 /// The refusal for an executable whose headers do not lie where a PE image has them.
 fn unreadable_host() -> LoadError {
     LoadError::Refused("the host's headers cannot be read".to_string())
+}
+
+/// The refusal for an executable whose slot 0 does not hold the program's per-thread data.
+fn wrong_data() -> LoadError {
+    LoadError::Refused("slot 0 does not hold the program's per-thread data".to_string())
 }
 
 /// Creates `path`, which must not exist yet, and writes `bytes` to it.
@@ -1006,6 +1084,137 @@ mod tests {
                 "slot 0 does not hold the program's per-thread data".to_string()
             ))
         );
+    }
+
+    /// Writes `value` at `at` in `bytes`. The test's synthetic headers and directories are built with it.
+    fn put(bytes: &mut [u8], at: usize, value: &[u8]) {
+        bytes[at..][..value.len()].copy_from_slice(value);
+    }
+
+    /// The first page of a PE32+ image: `e_lfanew` is `e_lfanew`, the NT headers there have `magic`, `directories` data
+    /// directories and `size_of_image`, and data directory 9 is at `tls_rva` with a size of 40.
+    fn header_page(
+        e_lfanew: u32,
+        magic: u16,
+        directories: u32,
+        size_of_image: u32,
+        tls_rva: u32,
+    ) -> Vec<u8> {
+        let mut page = vec![0u8; FIRST_PAGE];
+        put(&mut page, 0x3C, &e_lfanew.to_le_bytes());
+        let nt = usize::try_from(e_lfanew).expect("an offset fits in memory");
+        // The field at `offset` from the PE signature.
+        let at = |offset: usize| nt.checked_add(offset).expect("the field is in the page");
+        put(&mut page, nt, b"PE\0\0");
+        put(&mut page, at(0x18), &magic.to_le_bytes());
+        put(&mut page, at(0x50), &size_of_image.to_le_bytes());
+        put(&mut page, at(0x84), &directories.to_le_bytes());
+        put(&mut page, at(0xD0), &tls_rva.to_le_bytes());
+        put(&mut page, at(0xD4), &40u32.to_le_bytes());
+        page
+    }
+
+    /// A TLS directory with the given fields, as its 40 bytes.
+    fn directory(start: u64, end: u64, index_va: u64, zero_fill: u32) -> [u8; TLS_DIRECTORY_LEN] {
+        let mut bytes = [0u8; TLS_DIRECTORY_LEN];
+        put(&mut bytes, 0, &start.to_le_bytes());
+        put(&mut bytes, 8, &end.to_le_bytes());
+        put(&mut bytes, 16, &index_va.to_le_bytes());
+        put(&mut bytes, 32, &zero_fill.to_le_bytes());
+        bytes
+    }
+
+    const BASE: u64 = 0x1_4000_0000;
+
+    #[test]
+    fn the_nt_headers_must_fit_in_the_first_page() {
+        // The NT headers are 0x108 bytes, so they end at the end of the page when `e_lfanew` is 0xEF8.
+        assert!(tls_directory_at(&header_page(0xEF8, 0x20B, 16, 0x3000, 0x2000)).is_ok());
+        assert_eq!(
+            tls_directory_at(&header_page(0xEF9, 0x20B, 16, 0x3000, 0x2000)).err(),
+            Some(unreadable_host())
+        );
+    }
+
+    #[test]
+    fn a_header_that_is_not_pe32_plus_or_has_fewer_than_ten_directories_is_refused() {
+        assert_eq!(
+            tls_directory_at(&header_page(0x40, 0x10B, 16, 0x3000, 0x2000)).err(),
+            Some(unreadable_host())
+        );
+        assert_eq!(
+            tls_directory_at(&header_page(0x40, 0x20B, 9, 0x3000, 0x2000)).err(),
+            Some(unreadable_host())
+        );
+        assert!(tls_directory_at(&header_page(0x40, 0x20B, 10, 0x3000, 0x2000)).is_ok());
+    }
+
+    #[test]
+    fn a_host_without_a_tls_directory_is_refused() {
+        assert_eq!(
+            tls_directory_at(&header_page(0x40, 0x20B, 16, 0x3000, 0)).err(),
+            Some(LoadError::Refused(
+                "the host has no per-thread data".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn a_tls_directory_may_end_exactly_at_size_of_image_and_not_one_byte_past_it() {
+        let exact = header_page(0x40, 0x20B, 16, 0x3000, 0x3000 - 40);
+        assert_eq!(tls_directory_at(&exact).map(|at| at.rva), Ok(0x3000 - 40));
+        let one_past = header_page(0x40, 0x20B, 16, 0x3000, 0x3000 - 39);
+        assert_eq!(tls_directory_at(&one_past).err(), Some(unreadable_host()));
+    }
+
+    #[test]
+    fn the_index_must_lie_inside_the_image_and_at_or_above_the_base() {
+        let at = |index_va: u64| index_at(&directory(0, 0, index_va, 0), BASE, 0x3000);
+        assert_eq!(at(BASE + 0x2FFC), Ok(0x2FFC), "the last four bytes fit");
+        assert_eq!(at(BASE + 0x2FFD).err(), Some(unreadable_host()));
+        assert_eq!(at(BASE).ok(), Some(0));
+        assert_eq!(at(BASE - 1).err(), Some(unreadable_host()));
+    }
+
+    #[test]
+    fn a_nonzero_index_is_refused_as_not_slot_zero() {
+        let dir = directory(0x1000, 0x1010, BASE + 0x2000, 0);
+        assert_eq!(
+            check_directory_and_index(&dir, 1, 16),
+            Err(LoadError::Refused(
+                "Windows did not give the host slot 0".to_string()
+            ))
+        );
+        assert_eq!(check_directory_and_index(&dir, 0, 16), Ok(()));
+    }
+
+    #[test]
+    fn a_data_length_that_differs_from_the_template_is_refused() {
+        let dir = directory(0x1000, 0x1010, BASE + 0x2000, 0);
+        let wrong_data =
+            LoadError::Refused("slot 0 does not hold the program's per-thread data".to_string());
+        assert_eq!(
+            check_directory_and_index(&dir, 0, 15),
+            Err(wrong_data.clone())
+        );
+        assert_eq!(check_directory_and_index(&dir, 0, 17), Err(wrong_data));
+        assert_eq!(check_directory_and_index(&dir, 0, 16), Ok(()));
+    }
+
+    #[test]
+    fn a_host_with_a_zero_fill_is_refused_with_its_own_message_whatever_the_length() {
+        // The data is 16 bytes long, and the zero fill is 8. The length is compared with End - Start alone, so a template
+        // of 24 bytes does not pass, and neither does one of 16.
+        let dir = directory(0x1000, 0x1010, BASE + 0x2000, 8);
+        let zero_fill = LoadError::Refused(
+            "the host's per-thread data has a zero fill, which the check cannot compare"
+                .to_string(),
+        );
+        assert_eq!(
+            check_directory_and_index(&dir, 0, 24),
+            Err(zero_fill.clone())
+        );
+        assert_eq!(check_directory_and_index(&dir, 0, 16), Err(zero_fill));
     }
 
     #[test]
