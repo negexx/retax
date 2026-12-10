@@ -22,3 +22,6 @@ Ruling: a null result pointer passes the PC's answer through, which is S_FALSE o
 Ruling: a barrier of an unknown type, a null array with a count, or a count above 65536 stops the run. — The PC would crash or retax could not swap the pointers. — If wrong: a title with a huge list stops.
 Minor (open): no positive swap test for aliasing barriers; the PC rejects them on committed resources and retax has no placed ones.
 Step 6: implementer sonnet — unsafe code
+Step 6: complete (commits 927920f..20ddac2, check: cargo test -p retax-gpu and -p retax, clippy, fmt -> pass; retax run on the graphics program prints "program returned 15634" with and without --software-device on the RX 6650 XT; review: 1 major, test added in 20ddac2 with a breakage proof)
+Ruling: the null-array and count-limit stops apply to arrays retax copies, not to arrays it passes straight to the PC. — retax never reads the passed ones. — If wrong: a bad title crashes in Direct3D instead of stopping with a message.
+Step 6: the pull request cites the adapter LUID tests for "never a non-AMD device", not check (d), which cannot tell WARP from the card.
