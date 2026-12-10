@@ -28,6 +28,7 @@ use std::slice;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use retax_xmem::{PAGE, PageTester};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::{
@@ -38,8 +39,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_FLAGS,
     D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ,
     D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12CreateDevice, ID3D12CommandAllocator, ID3D12CommandList,
-    ID3D12CommandQueue, ID3D12Device3, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Heap,
-    ID3D12Resource,
+    ID3D12CommandQueue, ID3D12Device3, ID3D12Device13, ID3D12Fence, ID3D12GraphicsCommandList,
+    ID3D12Heap, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
@@ -318,12 +319,10 @@ impl Gpu {
         buffer.expect("a buffer was returned")
     }
 
-    /// A heap over the allocation that `address` is in, and how long the call took.
-    fn open(&self, address: *const c_void) -> windows::core::Result<(ID3D12Heap, Duration)> {
-        let start = Instant::now();
+    /// A heap over the allocation that `address` is in.
+    fn open(&self, address: *const c_void) -> windows::core::Result<ID3D12Heap> {
         // SAFETY: the call only looks the address up; what is not memory it can open gives an error.
-        let heap: ID3D12Heap = unsafe { self.device.OpenExistingHeapFromAddress(address) }?;
-        Ok((heap, start.elapsed()))
+        unsafe { self.device.OpenExistingHeapFromAddress(address) }
     }
 
     /// Copies the first `bytes` bytes of `from` to `to` and waits for the card. The time is from handing the list to the
@@ -381,6 +380,15 @@ fn device_line(case: &str, device: &ID3D12Device3) {
     }
 }
 
+/// Prints that no heap could be opened.
+fn open_failed(case: &str, error: &windows::core::Error) {
+    report(
+        case,
+        "open",
+        format_args!("failed {:#010x}", error.code().0),
+    );
+}
+
 /// Opens a heap over the program's memory and checks that the program and the card see each other's bytes.
 ///
 /// # Safety
@@ -388,16 +396,33 @@ fn device_line(case: &str, device: &ID3D12Device3) {
 /// `memory` must be the start of an allocation of `bytes` bytes that the CPU can read and write, that holds pattern `A`
 /// and that nothing else uses until this returns.
 unsafe fn check_heap(case: &str, gpu: &mut Gpu, memory: *mut u8, bytes: usize) {
+    let open = |gpu: &Gpu| gpu.open(memory.cast_const().cast());
+    // SAFETY: the caller says what `check_heap_with` asks for, and the heap of an allocation's address is over it.
+    unsafe { check_heap_with(case, gpu, memory, bytes, open) };
+}
+
+/// The checks of `check_heap`, over the heap that `open` makes.
+///
+/// # Safety
+///
+/// `memory` must be the start of `bytes` bytes that the CPU can read and write, that hold pattern `A` and that nothing
+/// else uses until this returns. The heap that `open` makes must be over those bytes.
+unsafe fn check_heap_with(
+    case: &str,
+    gpu: &mut Gpu,
+    memory: *mut u8,
+    bytes: usize,
+    open: impl Fn(&Gpu) -> windows::core::Result<ID3D12Heap>,
+) {
     let size = u64::try_from(bytes).expect("the size fits");
     report(case, "memory before", memory_line());
-    let (heap, time) = match gpu.open(memory.cast_const().cast()) {
-        Ok(opened) => opened,
+    let start = Instant::now();
+    let opened = open(gpu);
+    let time = start.elapsed();
+    let heap = match opened {
+        Ok(heap) => heap,
         Err(error) => {
-            report(
-                case,
-                "open",
-                format_args!("failed {:#010x}", error.code().0),
-            );
+            open_failed(case, &error);
             return;
         }
     };
@@ -508,6 +533,136 @@ fn ordinary(case: &str, gpu: &mut Gpu, bytes: usize, protect: PAGE_PROTECTION_FL
     unsafe { VirtualFree(memory.cast(), 0, MEM_RELEASE) }.expect("the memory is freed");
 }
 
+/// 64 KB pages of `retax-xmem` mapped in a row, which is how a program's memory looks under retax. What is reserved and
+/// allocated stays until the process ends.
+struct Row {
+    tester: PageTester,
+    base: usize,
+    count: usize,
+}
+
+impl Row {
+    /// `count` new pages, mapped read-write in a reservation of their own.
+    fn new(count: usize) -> Self {
+        let mut tester = PageTester::default();
+        let base = tester
+            .reserve(0, count * PAGE, false, PAGE_READWRITE.0)
+            .expect("the pages are given a reservation");
+        let numbers = tester.allocate(count).expect("the pages are allocated");
+        tester
+            .map_row(base, count, Some(&numbers))
+            .expect("the pages are mapped");
+        Self {
+            tester,
+            base,
+            count,
+        }
+    }
+
+    /// The address of the first page.
+    fn memory(&self) -> *mut u8 {
+        ptr::with_exposed_provenance_mut(self.base)
+    }
+
+    /// The bytes in the row.
+    fn len(&self) -> usize {
+        self.count * PAGE
+    }
+
+    fn unmap(mut self) {
+        self.tester
+            .map_row(self.base, self.count, None)
+            .expect("the pages are unmapped");
+    }
+}
+
+/// Measures one page.
+fn page_one(case: &str, gpu: &mut Gpu) {
+    let row = Row::new(1);
+    // SAFETY: the page is mapped read-write, and only this function knows it.
+    fill(
+        unsafe { slice::from_raw_parts_mut(row.memory(), row.len()) },
+        A,
+    );
+    // SAFETY: as above, and it now holds pattern A.
+    unsafe { check_heap(case, gpu, row.memory(), row.len()) };
+    row.unmap();
+}
+
+/// Measures whether one heap can cover 4 pages mapped in a row: first how much `OpenExistingHeapFromAddress` covers, then
+/// `OpenExistingHeapFromAddress1`, which takes a size, where the runtime has it.
+fn pages_row(case: &str, gpu: &mut Gpu) {
+    let row = Row::new(4);
+    let memory = row.memory();
+    let bytes = row.len();
+    // SAFETY: the pages are mapped read-write, and only this function knows them.
+    fill(unsafe { slice::from_raw_parts_mut(memory, bytes) }, A);
+    match gpu.open(memory.cast_const().cast()) {
+        Ok(heap) => {
+            // SAFETY: the heap is live.
+            let desc = unsafe { heap.GetDesc() };
+            report(
+                case,
+                "one call",
+                format_args!("covers {} bytes", desc.SizeInBytes),
+            );
+        }
+        Err(error) => open_failed(case, &error),
+    }
+    match gpu.device.cast::<ID3D12Device13>() {
+        Ok(device) => {
+            let open = |_: &Gpu| {
+                // SAFETY: the call only looks the range up; what is not memory it can open gives an error.
+                unsafe { device.OpenExistingHeapFromAddress1(memory.cast_const().cast(), bytes) }
+            };
+            // SAFETY: the pages hold pattern A, only this function knows them, and the heap is over the same range.
+            unsafe { check_heap_with(case, gpu, memory, bytes, open) };
+        }
+        Err(_) => report(case, "OpenExistingHeapFromAddress1", "not in this runtime"),
+    }
+    row.unmap();
+}
+
+/// Measures how long one heap for each of 10,000 pages takes to open and release.
+fn pages_many(case: &str, gpu: &Gpu) {
+    const COUNT: usize = 10_000;
+    let row = Row::new(COUNT);
+    report(case, "memory before", memory_line());
+    let mut heaps = Vec::with_capacity(COUNT);
+    let mut failure = None;
+    let start = Instant::now();
+    for page in 0..COUNT {
+        let address = row.memory().wrapping_add(page * PAGE);
+        match gpu.open(address.cast_const().cast()) {
+            Ok(heap) => heaps.push(heap),
+            Err(error) => {
+                failure.get_or_insert((error.code().0, page));
+            }
+        }
+    }
+    let time = start.elapsed();
+    report(
+        case,
+        "opened",
+        format_args!("{} of {COUNT} in {} ms", heaps.len(), time.as_millis()),
+    );
+    if let Some((code, page)) = failure {
+        report(
+            case,
+            "first failure",
+            format_args!("{code:#010x} at page {page}"),
+        );
+    }
+    report(case, "memory open", memory_line());
+    let start = Instant::now();
+    drop(heaps);
+    let time = start.elapsed();
+    report(case, "released", format_args!("in {} ms", time.as_millis()));
+    report(case, "memory released", memory_line());
+    device_line(case, &gpu.device);
+    row.unmap();
+}
+
 /// Runs one case in this process. A name that is not a case fails here, before the card is asked.
 fn run_case(case: &str) {
     assert!(
@@ -526,6 +681,9 @@ fn run_case(case: &str) {
         "plain-256m" => ordinary(case, &mut gpu(), 0x1000_0000, PAGE_READWRITE),
         "write-combined-64k" => ordinary(case, &mut gpu(), 0x1_0000, write_combined),
         "write-combined-256m" => ordinary(case, &mut gpu(), 0x1000_0000, write_combined),
+        "page-one" => page_one(case, &mut gpu()),
+        "pages-row" => pages_row(case, &mut gpu()),
+        "pages-many" => pages_many(case, &gpu()),
         _ => print_line(format_args!("{case}: not built yet")),
     }
 }
@@ -736,6 +894,17 @@ fn the_first_wrong_byte_is_found() {
     bytes[600] ^= 1;
     bytes[900] ^= 1;
     assert_eq!(first_wrong(&bytes, B), Some(600));
+}
+
+#[test]
+fn pages_mapped_in_a_row_are_one_run_of_bytes() {
+    let row = Row::new(2);
+    assert_eq!(row.len(), 2 * PAGE);
+    // SAFETY: the 2 pages are mapped read-write, and only this test knows them.
+    let bytes = unsafe { slice::from_raw_parts_mut(row.memory(), row.len()) };
+    fill(bytes, A);
+    assert_eq!(first_wrong(bytes, A), None);
+    row.unmap();
 }
 
 #[test]
