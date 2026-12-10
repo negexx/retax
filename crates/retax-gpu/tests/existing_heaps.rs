@@ -326,10 +326,19 @@ fn reaches(fence: &ID3D12Fence, value: u64, limit: Duration) -> bool {
 /// A panic would unwind and release those buffers while the card may still read or write them, so no panic is made on
 /// this path. `exit` runs no destructors.
 fn exit_card_busy(why: &str, error: &windows::core::Error) -> ! {
-    print_line(format_args!(
-        "{why}: {error}; the card may still use the buffers, so the process ends without releasing them"
-    ));
+    note_card_busy(&mut io::stdout(), why, error);
     std::process::exit(CARD_BUSY_EXIT)
+}
+
+/// Writes the note that `exit_card_busy` gives, and flushes it. A write error is ignored: a panic here would unwind through
+/// the caller and release the buffers of the copy while the card may still use them. The process ends with `CARD_BUSY_EXIT`
+/// either way.
+fn note_card_busy(out: &mut impl Write, why: &str, error: &windows::core::Error) {
+    let _ = writeln!(
+        out,
+        "{why}: {error}; the card may still use the buffers, so the process ends without releasing them"
+    );
+    let _ = out.flush();
 }
 
 /// What the card's copies need: a direct queue, one list that is recorded again for each copy, and a fence.
@@ -1566,6 +1575,29 @@ fn a_child_that_ends_for_a_busy_card_exits_with_the_card_busy_code() {
 fn a_case_that_keeps_objects_ends_with_the_card_busy_code() {
     let outcome = run_child(&mut stand_in_command("kept"), Duration::from_secs(60));
     assert_eq!(outcome, Outcome::Exited(CARD_BUSY_EXIT));
+}
+
+/// A writer whose writes and flushes all fail, as stdout does when it is a pipe whose reader has closed.
+struct BrokenPipe;
+
+impl Write for BrokenPipe {
+    fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+        Err(io::ErrorKind::BrokenPipe.into())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Err(io::ErrorKind::BrokenPipe.into())
+    }
+}
+
+#[test]
+fn a_write_error_in_the_card_busy_note_is_ignored() {
+    // The test passes by returning: a panic here would unwind and release the buffers the card may still use.
+    note_card_busy(
+        &mut BrokenPipe,
+        "a copy failed",
+        &windows::core::Error::from_hresult(E_FAIL),
+    );
 }
 
 #[test]
