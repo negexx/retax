@@ -29,12 +29,15 @@ pub(crate) fn check_settings(bytes: &[u8; SETTINGS_LEN]) -> Result<(), String> {
 ///
 /// # Safety
 ///
-/// `settings` must be null or valid for reading `SETTINGS_LEN` bytes.
+/// `settings` must be null, or the address of `SETTINGS_LEN` initialized bytes that stay readable for the whole call,
+/// with nothing writing to them during the call. A null address stops the program before anything is read.
 pub(crate) unsafe extern "system" fn configure_virtual_memory(settings: *const c_void) -> HRESULT {
     if settings.is_null() {
         crate::stop::stop("D3D12ConfigureVirtualMemoryX was passed a null address");
     }
-    // SAFETY: `settings` is not null, so the caller says its 32 bytes can be read. Bytes need no alignment.
+    // SAFETY: the caller gives `SETTINGS_LEN` initialized bytes at `settings` that stay readable for the whole call,
+    // with nothing writing them during it. That is why the read is sound; the null check only keeps it off address 0.
+    // Bytes need no alignment, which `read_unaligned` allows.
     let bytes = unsafe { settings.cast::<[u8; SETTINGS_LEN]>().read_unaligned() };
     if let Err(message) = check_settings(&bytes) {
         crate::stop::stop(&message);
