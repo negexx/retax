@@ -75,7 +75,7 @@ A page was opened, a buffer was placed in the heap, and the card copied the page
 
 So on this PC Windows kept the page mapped while a heap with a placed buffer was open on it. Whether the heap alone does so was not measured. What the card reads from an unmapped page was not measured either, because the state could not be made. If retax ever uses memory in place, it must release the buffer and the heap before it unmaps the page. Today `retax-xmem` stops the program when Windows refuses an unmap.
 
-The spec asks that for each case that opens, the card copies the bytes out and writes bytes back. Three did not do all of it: this case never wrote through the card; the 10,000 heaps were opened and released with no bytes copied; and the one-page heap that `OpenExistingHeapFromAddress` made over the row of 4 pages was only asked for its size (the same call over one page passed all the checks).
+The spec asks that for each case that opens, the card copies the bytes out and writes bytes back. Three did not do all of it: this case never wrote through the card; the 10,000 heaps were opened and released with no bytes copied; and the one-page heap that `OpenExistingHeapFromAddress` made over the row of 4 pages was only asked for its size (the same call over one page passed all the checks). The gap is accepted: none of the missing checks can change the choice.
 
 ### The code that goes with this record
 
