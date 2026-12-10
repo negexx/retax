@@ -15,3 +15,4 @@ Step 2 ctx7 (Win32 API, learn.microsoft.com, `VirtualAlloc2` and `MEM_ADDRESS_RE
 Step 2 ctx7 (`windows-rs`): it did not return the extended parameter structures. They were read in the `windows-sys` 0.101 source instead: `MEM_EXTENDED_PARAMETER` needs `Win32_Foundation`, its type is in `_bitfield: u64`, and `MemExtendedParameterAddressRequirements` is 1. No new feature.
 Step 2: the temporary `Request::Large` arm of step 1 is replaced.
 Step 2: minor (kept): an extra `child` case, `large-inside`, covers the stop for a large-page request inside a mappable reservation (review focus 1).
+Ruling: one extra step after step 9 and before the pull request adds docs/roadmap.md, a rule in .claude/CLAUDE.md that each slice's pull request updates it, and a CI check for that — the owner asked for it on this branch and approved the rule and the check on 2026-12-10 — cost if wrong: one commit to revert.
