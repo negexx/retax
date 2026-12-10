@@ -20,13 +20,13 @@ A real program imports console libraries that a PC does not have, so `retax run`
 - A stop goes through `stop_program(message) -> !` in `crates/retax/src/run.rs`. The first call wins. A later call waits and prints nothing.
 - The first call prints `error: {message}`, appends `stopped` to the child's status file, and ends the child with exit code 4 through `end_now`. `end_now` calls `TerminateProcess` on the current process. No end call of the program or its DLLs runs, and no DLL is told that the process ends.
 - If the `stopped` line cannot be written, the child prints the reason and ends with `0xC0000001`. The parent reads that as a crash.
-- The parent reads a complete `stopped` line, with exit code 4 and no `returned` line, as a stop. It prints `error: program was stopped` and exits 1.
+- The parent reads a complete `stopped` line as a stop, whatever the exit code and whether or not there is a `returned` line. It prints `error: program was stopped` and exits 1.
 - Before `install`, a stop prints its message and calls `std::process::abort`. No program code runs before `install`, so only tests reach this.
 
 ### Hooks
 
 - After loading, and before the `loaded` line, the command reads the program's `__XMemAllocationHooks__` export. It is 16 bytes: the allocate address, then the free address, each a little-endian 64-bit value. The read happens once for every program, whether or not the program imports `xmem.dll`.
-- The export must be named and must not be a forwarder. Its bytes must lie in readable memory of the program's own image, inside `SizeOfImage`. An export at RVA 0 reads the start of the header, which is not code, so that program is refused.
+- The export must be named and must not be a forwarder. Its bytes must lie in readable memory of the program's own image, inside `SizeOfImage`. An export at RVA 0 is dropped by the PE parser, so it reads as no export: the program has no hooks, and it is not refused.
 - Both addresses zero means no hooks. Exactly one zero is refused. A non-zero address must be executable code of the program's own image. Code of a DLL does not count.
 - If two exports share the name, the first one counts.
 - A refusal is load text, with exit code 3 and no `loaded` line.
@@ -38,7 +38,7 @@ A real program imports console libraries that a PC does not have, so `retax run`
 - Without hooks, `XMemAlloc` and `XMemFree` do what the default functions do. So `XMemFree` with no hooks stops the program, and the message names `XMemFreeDefault`.
 - `XMemAllocDefault` gives read-write memory from Windows on a 64 KB boundary, or null. Size 0 gives a 1-byte block. The attributes number is ignored. Both are assumptions.
 - `XMemFreeDefault` ignores null. An address that is not a live block from `XMemAllocDefault` stops the program, and the message names the function and the address. The record is taken out and the block is released under one hold of the lock.
-- `XMemFreeDefault` is a safe function that takes a raw pointer, on purpose. It only compares the address with its records, and it releases only a block that the records hold. Every other shim that takes a pointer or an address from the program is `unsafe extern "system"`.
+- `XMemFreeDefault` is `unsafe extern "system"`, like every other shim that takes a pointer or an address from the program. Its `# Safety` section requires the address to be null or a block that `XMemAllocDefault` returned and that has not been released, and nothing may borrow the block's memory during or after the call. The records check the address as a safeguard, and an address that they do not hold stops the program.
 - A default block that the program releases with `VirtualFree` is forgotten. `virtual_free` rounds the address down to 4 KB first, because Windows releases a block for any address in its first 4 KB. A later `XMemFreeDefault` of that block then stops the program.
 - `XMemTransferMemory` ignores its arguments and returns success. `XMemIsToolsMemAvailable` returns 0.
 
@@ -144,7 +144,7 @@ No public page states these. Each may turn out wrong.
 
 ## Accepted gaps
 
-- A program can write to the status file. A `returned` line there hides a stop: with exit code 4 the outcome becomes "ended itself", and `retax run` exits 0. A program that writes `stopped` and exits with 4 looks like a stop. Both are accepted, as the other status lines are.
+- A program can write to the status file. A complete `stopped` line there makes its run a stop, whatever its exit code, so a program that writes one is reported as stopped. A `returned` line there does not hide a stop. Both are accepted, as the other status lines are.
 - No test shows that no DLL is told the process ends during a stop.
 - A write to a missing imported variable faults and is reported as a crash, not as a named stop.
 - No test would catch a stop made while the lock is held.
@@ -153,8 +153,10 @@ No public page states these. Each may turn out wrong.
 - No test covers a second stand-in table. It aborts the process.
 - Windows error codes are lost on the reserve, commit and zeroing paths. Those calls report `ERROR_INVALID_PARAMETER`. A refusal (`Failed::Refused`) carries no code.
 - `view_added` and `view_gone` ignore a broken record without a message.
-- A release that fails after the placeholders are merged leaves stale placeholder starts in the record. A Windows refusal stops the program, so only the test seam can reach this, and it cannot retry.
+- A release whose last `VirtualFree` fails after the placeholders are merged leaves stale placeholder starts in the record. Windows can refuse that call, as well as the test seam, and a refusal stops the program. The stop is made after the lock is released, so another thread can still take the lock and see the stale record before the process ends. Nothing retries the release. The page tests make a release fail through the fake `Os`, but none of them does so after a merge.
 - `PageTester` keeps its section, its view and its reservations until the process ends.
 - The code says that stand-in memory is released after a late refusal. It does not say why no call can reach that memory.
 - No end-to-end case covers a program that imports `VirtualFree` without `xmem.dll` or a hooks export. The test program imports `VirtualFree` from `kernel32.dll` only, so the API-set name is covered only by the stand-in table and the loader's import tests.
 - The `VirtualProtect` probe result is not kept as a test.
+- A default block that the program releases by a route retax does not see keeps its record. Such a route is a `VirtualFree` that reaches Windows without `virtual_free`: one that the program imports from a library other than `kernel32.dll` and `api-ms-win-core-memory-l1-1-0.dll`, which the system resolver answers, or one that it gets with `GetProcAddress`. If the program then frees that address with `XMemFreeDefault`, after Windows has given the address to another allocation that starts there, that allocation is released.
+- With `--stop-on-missing`, each missing import keeps its own copy of its library and name text for the life of the process, in the table that its stand-in reads. Without the option, the refusal list builds the same text for each missing import, and it is printed and dropped with the refusal.

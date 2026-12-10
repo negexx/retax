@@ -83,7 +83,8 @@ pub enum Outcome {
     Returned(u32),
     /// The program ended on its own with this exit code, and did not crash.
     EndedItself(u32),
-    /// The program was stopped by `stop_program`, which ends the child with `STOP_EXIT` after it writes `stopped`.
+    /// The status file has a complete `stopped` line, which `stop_program` writes before it ends the child
+    /// with `STOP_EXIT`.
     Stopped,
     /// The program crashed with this exception code.
     Crashed(u32),
@@ -95,8 +96,12 @@ pub enum Outcome {
 
 /// Decides how a program ended, from the child's status file and its exit code.
 ///
-/// The first `returned N` line whose `N` is a u32 is the program's result, but only when the child exits with
-/// 0. With any other exit code, a crash code makes the outcome `Crashed`, and any other code means the program
+/// A complete `stopped` line, which `stop_program` writes before it ends the child, makes the outcome `Stopped`,
+/// whatever the exit code is and whether or not there is a `returned` line. A `stopped` line that a newline does not
+/// end does not count. The program can write to the status file too, so a line it wrote counts in the same way.
+///
+/// Otherwise, the first `returned N` line whose `N` is a u32 is the program's result, but only when the child exits
+/// with 0. With any other exit code, a crash code makes the outcome `Crashed`, and any other code means the program
 /// ended itself. A crash code is `0xC000_0000` or more (an NTSTATUS exception), or one of `0x8000_0001` to
 /// `0x8000_0004` (a guard page, a misalignment, a breakpoint or a single step). A missing exit code is a crash
 /// too. Only a line that a newline ends counts, since a status read that the cap cut short can end in the middle
@@ -107,25 +112,18 @@ pub enum Outcome {
 /// A `not started` line, which the child writes after `loaded` when running the program fails before its entry point,
 /// such as a DLL's start routine that reports failure, makes the outcome `NotLoaded` too. The program can write to the
 /// status file, so that line counts only with the child's exit code 3 and no `returned` line.
-///
-/// A `stopped` line, which `stop_program` writes before it ends the child with exit code 4, makes the outcome `Stopped`
-/// when there is no `returned` line and the exit code is 4. The program can write to the status file too, so a line it
-/// wrote counts in the same way.
 pub fn classify(status: &str, exit_code: Option<i32>) -> Outcome {
     let code = exit_code.map_or(u32::MAX, i32::cast_unsigned);
     // The text up to the last newline. A line that the cap cut short has no newline after it, so it is left out.
     let complete = status.rsplit_once('\n').map_or("", |(lines, _)| lines);
+    if complete.lines().any(|line| line == "stopped") {
+        return Outcome::Stopped;
+    }
     let returned = complete
         .lines()
         .find_map(|line| line.strip_prefix("returned ")?.parse::<u32>().ok());
     if let (Some(0), Some(value)) = (exit_code, returned) {
         return Outcome::Returned(value);
-    }
-    if returned.is_none()
-        && exit_code == Some(i32::from(STOP_EXIT))
-        && complete.lines().any(|line| line == "stopped")
-    {
-        return Outcome::Stopped;
     }
     if returned.is_none()
         && exit_code == Some(3)
@@ -609,17 +607,24 @@ fn stop_exit_code(recorded: bool) -> u32 {
     }
 }
 
+/// Prints `text` as an error line on stderr. `eprintln!` panics when stderr cannot be written, and a panic in a stop
+/// would end the process before the stop is recorded, so a failed write is ignored here.
+fn print_error(text: &str) {
+    let _ = writeln!(io::stderr(), "error: {text}");
+}
+
 /// Stops the program. The first stop prints `message` as an error, writes `stopped` to the status file and ends the
 /// child with `STOP_EXIT`. If the line cannot be written, the reason is printed too, and the child ends with
-/// `UNRECORDED_STOP` instead. No end call runs and no DLL is told that the process ends, since the program is stopped
-/// in a state that may be broken. A later stop waits here, so that its text is not printed beside the first one.
+/// `UNRECORDED_STOP` instead. A message that cannot be printed is dropped, and the stop goes on. No end call runs
+/// and no DLL is told that the process ends, since the program is stopped in a state that may be broken. A later stop
+/// waits here, so that its text is not printed beside the first one.
 fn stop_program(message: &str) -> ! {
     if STOPPING.swap(true, Ordering::SeqCst) {
         loop {
             thread::park();
         }
     }
-    eprintln!("error: {message}");
+    print_error(message);
     let recorded = match STOP_STATUS.get() {
         Some(status) => {
             record_stop(status).map_err(|err| format!("cannot write the status file: {err}"))
@@ -627,7 +632,7 @@ fn stop_program(message: &str) -> ! {
         None => Err("the status file of the child is not set".to_string()),
     };
     if let Err(reason) = &recorded {
-        eprintln!("error: {reason}");
+        print_error(reason);
     }
     end_now(stop_exit_code(recorded.is_ok()))
 }
@@ -829,21 +834,33 @@ mod tests {
     }
 
     #[test]
-    fn a_stopped_line_with_another_exit_code_does_not_count() {
-        for code in [0, 1] {
+    fn a_stopped_line_is_a_stop_whatever_the_exit_code() {
+        for code in [
+            Some(0),
+            Some(1),
+            Some(4),
+            Some(0xC000_0005_u32.cast_signed()),
+            None,
+        ] {
             assert_eq!(
-                classify("loaded\nstopped\n", Some(code)),
-                Outcome::EndedItself(code.cast_unsigned()),
-                "exit code {code}"
+                classify("loaded\nstopped\n", code),
+                Outcome::Stopped,
+                "exit code {code:?}"
             );
         }
     }
 
     #[test]
-    fn a_stopped_line_beside_a_returned_line_does_not_count() {
+    fn a_stopped_line_beside_a_returned_line_is_a_stop() {
+        // The program returned on its main thread, and then another thread called a missing function, so the stop
+        // comes after the result.
         assert_eq!(
             classify("loaded\nreturned 7\nstopped\n", Some(4)),
-            Outcome::EndedItself(4)
+            Outcome::Stopped
+        );
+        assert_eq!(
+            classify("loaded\nreturned 7\nstopped\n", Some(0)),
+            Outcome::Stopped
         );
     }
 

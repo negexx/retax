@@ -102,9 +102,12 @@ pub extern "system" fn x_mem_alloc(size: usize, attributes: u64) -> *mut c_void 
 /// # Safety
 ///
 /// When the program has a free hook, `address` must be a value that the hook accepts, since the hook gets it unchanged.
+/// Without a hook, `address` goes to `XMemFreeDefault`, so it must meet that function's `# Safety` too.
 pub unsafe extern "system" fn x_mem_free(address: *mut c_void, attributes: u64) {
     let Some(hooks) = hooks() else {
-        x_mem_free_default(address, attributes);
+        // SAFETY: with no hook, this call is `XMemFreeDefault`, and the caller of `x_mem_free` promises what that
+        // function needs, as the `# Safety` above says.
+        unsafe { x_mem_free_default(address, attributes) };
         return;
     };
     let hook_address = with_exposed_provenance::<()>(hooks.free);
@@ -134,10 +137,13 @@ pub extern "system" fn x_mem_alloc_default(size: usize, _attributes: u64) -> *mu
 /// `XMemFreeDefault`: releases a block of `XMemAllocDefault`. Null is ignored, and any other address stops the
 /// program.
 ///
-/// Its signature is safe, though it takes a raw pointer, because the address is never read or written. It is only
-/// compared with the records, and Windows releases it only when the records hold it as a block that `XMemAllocDefault`
-/// returned. Any other address stops the program before anything is released.
-pub extern "system" fn x_mem_free_default(address: *mut c_void, _attributes: u64) {
+/// # Safety
+///
+/// `address` must be null, or a block that `XMemAllocDefault` returned and that has not been released. The call
+/// releases the block, so nothing may borrow or use its memory during or after the call. The records check the address
+/// first, and an address that they do not hold stops the program before anything is released. The address itself is
+/// never read or written.
+pub unsafe extern "system" fn x_mem_free_default(address: *mut c_void, _attributes: u64) {
     let address = address.addr();
     // The record is taken out and the block released in one hold of the lock, so that `virtual_free` cannot release
     // the same block in between. The stop is made after the lock is released.

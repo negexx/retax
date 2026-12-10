@@ -53,7 +53,9 @@ extern "system" fn allocate(size: usize, attributes: u64) -> *mut c_void {
 /// The program's free hook.
 extern "system" fn free(address: *mut c_void, attributes: u64) {
     record(&FREED, address.expose_provenance(), attributes);
-    x_mem_free_default(address, attributes);
+    // SAFETY: this test calls `x_mem_free` only with null or a block that the allocate hook gave and nothing has
+    // released, so `address` is within the contract that `x_mem_free` states for its hook.
+    unsafe { x_mem_free_default(address, attributes) };
 }
 
 fn no_stop(message: &str) -> ! {
@@ -91,7 +93,8 @@ fn x_mem_alloc_and_x_mem_free_reach_the_hooks_with_the_same_arguments() {
     unsafe { x_mem_free(std::ptr::null_mut(), 7) };
     assert_eq!(recorded(&FREED), [(block.addr(), attributes), (0, 7)]);
     let direct = x_mem_alloc_default(1, 0);
-    x_mem_free_default(direct, 0);
+    // SAFETY: `direct` is a block that `x_mem_alloc_default` gave above, and nothing has released it.
+    unsafe { x_mem_free_default(direct, 0) };
     assert_eq!(recorded(&ALLOCATED), [(0x1234, attributes)]);
     assert_eq!(recorded(&FREED).len(), 2);
 }

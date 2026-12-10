@@ -482,7 +482,9 @@ fn a_default_block_that_virtual_free_keeps_can_still_be_freed() {
     assert_eq!(release(block.addr(), PAGE, MEM_RELEASE), 0);
     assert_eq!(release(block.addr(), 1, MEM_DECOMMIT), 1);
     // A block that was not known any more would stop, which aborts this process.
-    x_mem_free_default(block, 0);
+    // SAFETY: `block` is still a block of `x_mem_alloc_default`: the refused release changed nothing, and the decommit
+    // left its record in place. Nothing borrows it.
+    unsafe { x_mem_free_default(block, 0) };
     assert_eq!(query(block.addr()).State, MEM_FREE);
 }
 
@@ -545,7 +547,8 @@ fn rounds(first_byte: u8, rounds: u8) {
         thread::yield_now();
         assert!(holds(base, PAGES * PAGE, byte), "round {round}");
         assert!(holds(block.addr(), PAGE, byte), "round {round}");
-        x_mem_free_default(block, 0);
+        // SAFETY: `block` is the block that this round allocated, and nothing uses it after this call.
+        unsafe { x_mem_free_default(block, 0) };
         assert_eq!(free(&pages), 1);
         assert_eq!(release(base, 0, MEM_RELEASE), 1);
     }
@@ -635,7 +638,8 @@ fn a_default_block_that_virtual_free_released_is_forgotten() {
 fn stop(message: &str) -> ! {
     let (done, wait) = mpsc::channel();
     thread::spawn(move || {
-        x_mem_free_default(x_mem_alloc_default(1, 0), 0);
+        // SAFETY: `x_mem_alloc_default` gives this block, which is freed once, and nothing else refers to it.
+        unsafe { x_mem_free_default(x_mem_alloc_default(1, 0), 0) };
         let _ = done.send(());
     });
     if wait.recv_timeout(Duration::from_secs(20)).is_err() {
@@ -706,7 +710,9 @@ fn child() {
             let block = x_mem_alloc_default(1, 0);
             let inside = usize::from(case == "released-inside");
             assert_eq!(release(block.addr() + inside, 0, MEM_RELEASE), 1);
-            x_mem_free_default(block, 0);
+            // SAFETY: outside the contract on purpose. `block` was released above, so the records no longer hold it,
+            // and the call stops the program before it reads or writes `block`.
+            unsafe { x_mem_free_default(block, 0) };
         }
         _ => panic!("unknown case {case}"),
     }

@@ -6,7 +6,8 @@
 
 mod common;
 
-use std::process::Output;
+use std::fs::{self, File};
+use std::process::{Command, Output, Stdio};
 
 use common::library::{EntrySpec, ExportSpec, TlsSpec, library};
 use common::{
@@ -200,5 +201,36 @@ fn with_the_option_a_stop_in_a_dll_with_per_thread_data_leaves_no_helper_dll_beh
     assert_stopped(
         &output,
         &["mid.dll called a missing function: xmem.dll XMemVirtualQuery"],
+    );
+}
+
+#[test]
+fn a_stop_is_recorded_when_stderr_cannot_be_written() {
+    // The child's stderr is a file that is open for reading only, so each write to it fails. The stop must still be
+    // recorded, and the child must end with the exit code of a stop, which is 4.
+    let root = fresh_dir("stop_on_missing", "unwritable_stderr");
+    let title = title_folder(&root);
+    let game = write_file(
+        &title,
+        "game.exe",
+        &program("xmem.dll", &Import::Name(MISSING)),
+    );
+    let run_folder = root.join("run");
+    fs::create_dir(&run_folder).expect("create the run folder");
+    let unwritable = File::open(&game).expect("open the program for reading");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_retax"))
+        .arg("run-child")
+        .arg(&run_folder)
+        .arg(&game)
+        .arg(STOP_ON_MISSING)
+        .stderr(Stdio::from(unwritable))
+        .output()
+        .expect("run the child");
+
+    assert_eq!(output.status.code(), Some(4), "{:?}", output.status);
+    assert_eq!(
+        fs::read_to_string(run_folder.join("status")).expect("read the status file"),
+        "loaded\nstopped\n"
     );
 }

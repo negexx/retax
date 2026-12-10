@@ -99,9 +99,11 @@ fn two_blocks_are_apart() {
     let first = x_mem_alloc_default(1, 0);
     let second = x_mem_alloc_default(1, 0);
     assert_ne!(first, second);
-    x_mem_free_default(first, 0);
+    // SAFETY: `first` is a block that `x_mem_alloc_default` gave above, and nothing has released it.
+    unsafe { x_mem_free_default(first, 0) };
     fill(second, 1);
-    x_mem_free_default(second, 0);
+    // SAFETY: `second` is a block that `x_mem_alloc_default` gave above, and nothing has released it.
+    unsafe { x_mem_free_default(second, 0) };
 }
 
 #[test]
@@ -111,7 +113,8 @@ fn a_size_that_windows_cannot_give_is_null() {
 
 #[test]
 fn freeing_null_does_nothing() {
-    x_mem_free_default(null_mut(), 0);
+    // SAFETY: null is within the contract, and `x_mem_free_default` ignores it, so nothing is read or released.
+    unsafe { x_mem_free_default(null_mut(), 0) };
     // SAFETY: no hook is installed in this process, so null goes only to `x_mem_free_default`, which ignores it.
     unsafe { x_mem_free(null_mut(), u64::MAX) };
 }
@@ -184,11 +187,16 @@ fn child() {
     };
     let unknown = with_exposed_provenance_mut::<c_void>(0x1234);
     match case.as_str() {
-        "unknown-before-install" => x_mem_free_default(unknown, 0),
+        "unknown-before-install" => {
+            // SAFETY: outside the contract on purpose. `unknown` is no block that `x_mem_alloc_default` gave, so the
+            // call stops the program before it releases anything, and nothing reads or writes `unknown`.
+            unsafe { x_mem_free_default(unknown, 0) };
+        }
         "unknown" => {
             // SAFETY: `install` gets no hooks, so it is given no address to call.
             unsafe { install(None, stop) }.expect("nothing is installed yet");
-            // SAFETY: `install` gave no hooks, so `unknown` goes only to `x_mem_free_default`, which stops at it.
+            // SAFETY: outside the contract on purpose. `install` gave no hooks, so `unknown` goes to
+            // `x_mem_free_default`, which stops at it before it reads or releases anything.
             unsafe { x_mem_free(unknown, 0) };
         }
         "released-twice" => {
@@ -199,7 +207,10 @@ fn child() {
             // `x_mem_free_default` one that Windows refuses.
             let released = unsafe { VirtualFree(block, 0, MEM_RELEASE) };
             assert_ne!(released, 0, "the block is released");
-            x_mem_free_default(block, 0);
+            // SAFETY: outside the contract on purpose. `block` was released by `VirtualFree` above, which retax does
+            // not see, so its record is still held. Nothing is at `block` now, so Windows refuses the second release,
+            // and the call stops the program.
+            unsafe { x_mem_free_default(block, 0) };
         }
         _ => panic!("unknown case {case}"),
     }
