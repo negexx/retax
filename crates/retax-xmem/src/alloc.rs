@@ -10,6 +10,8 @@ use std::mem::transmute;
 use std::ptr::with_exposed_provenance;
 use std::sync::{LazyLock, Mutex, OnceLock, PoisonError};
 
+use crate::os::WindowsOs;
+use crate::pages::Pages;
 use crate::{AllocationHooks, Stop, StopHandler, os};
 
 /// The program's allocate hook. It takes the arguments of `XMemAlloc`.
@@ -26,14 +28,26 @@ struct Installed {
 static INSTALLED: OnceLock<Installed> = OnceLock::new();
 
 /// The records of the memory that these functions gave out.
-#[derive(Default)]
-struct Memory {
+pub(crate) struct Memory {
     /// The start of each default block that has not been freed.
-    blocks: HashSet<usize>,
+    pub(crate) blocks: HashSet<usize>,
+    /// The physical pages and the mappable reservations.
+    pub(crate) pages: Pages<WindowsOs>,
 }
 
 /// The records, behind the one lock of this library. No code of the program is called while it is held.
-static STATE: LazyLock<Mutex<Memory>> = LazyLock::new(Mutex::default);
+static STATE: LazyLock<Mutex<Memory>> = LazyLock::new(|| {
+    Mutex::new(Memory {
+        blocks: HashSet::new(),
+        pages: Pages::new(WindowsOs::default()),
+    })
+});
+
+/// Runs `work` on the records, and releases their lock when it returns. So `work` must not make a stop or run code of
+/// the program.
+pub(crate) fn with_memory<T>(work: impl FnOnce(&mut Memory) -> T) -> T {
+    work(&mut STATE.lock().unwrap_or_else(PoisonError::into_inner))
+}
 
 /// Gives the functions the program's allocation hooks, if it has any, and the handler that a stop goes to. It is
 /// called once, before any code of the program runs.
@@ -54,7 +68,7 @@ pub unsafe fn install(hooks: Option<AllocationHooks>, stop: StopHandler) -> Resu
 }
 
 /// Ends the program with `message`, through the handler of `install`. Before `install`, prints it and aborts.
-fn stop(message: &str) -> ! {
+pub(crate) fn stop(message: &str) -> ! {
     if let Some(installed) = INSTALLED.get() {
         (installed.stop)(message);
     }
@@ -130,8 +144,8 @@ pub extern "system" fn x_mem_free_default(address: *mut c_void, _attributes: u64
         Ok(false) => {}
         Ok(true) => {
             // SAFETY: `take_block` found `address` in the records, so `allocate_block` returned it, and has now taken
-            // it out, so no other call releases it. A program that released the block itself with `VirtualFree`
-            // frees it twice, which is the program's error.
+            // it out, so no other call releases it. `virtual_free` takes out a block that the program releases through
+            // it. A program that released the block another way frees it twice, which is the program's error.
             if let Err(code) = unsafe { os::release_block(address) } {
                 stop(&format!(
                     "xmem.dll XMemFreeDefault: VirtualFree failed with error {code}"

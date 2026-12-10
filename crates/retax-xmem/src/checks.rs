@@ -13,12 +13,10 @@ use windows_sys::Win32::System::Memory::{
 use crate::{HOOKS_EXPORT, HOOKS_LEN};
 
 /// `MEM_TOP_DOWN`. `windows-sys` gives it only under `Win32_System_SystemServices`, which this crate does not enable.
-#[allow(dead_code, reason = "used from step 15")]
 pub(crate) const MEM_TOP_DOWN: u32 = 0x0010_0000;
 /// The console's `MEM_64K_PAGES`: `MEM_LARGE_PAGES` with `MEM_PHYSICAL` (`0x0040_0000`). A request has all of these
 /// bits or none of them.
-#[allow(dead_code, reason = "used from step 15")]
-const MEM_64K_PAGES: u32 = MEM_LARGE_PAGES | 0x0040_0000;
+pub(crate) const MEM_64K_PAGES: u32 = MEM_LARGE_PAGES | 0x0040_0000;
 
 /// A value this crate does not understand. The command prints it and ends the program.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,7 +97,6 @@ fn code_address(
 }
 
 /// What an `XMemVirtualAlloc` request becomes, once its arguments are checked.
-#[allow(dead_code, reason = "used from step 15")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Request {
     /// A reservation of 64 KB pages, without commit, that physical pages can be mapped into.
@@ -118,7 +115,6 @@ pub(crate) enum Request {
 
 /// Checks the arguments of an `XMemVirtualAlloc` call and says what the call becomes. The type is checked first,
 /// then the console flags, then the protection.
-#[allow(dead_code, reason = "used from step 15")]
 pub(crate) fn virtual_alloc_request(
     allocation_type: u32,
     console_flags: u32,
@@ -167,7 +163,6 @@ pub(crate) fn virtual_alloc_request(
 
 /// The protection that the pages mapped into a reservation get, from the protection that `XMemVirtualAlloc` was given.
 /// `PAGE_NOCACHE` and `PAGE_WRITECOMBINE` are removed. The `Stop` names `XMemVirtualAlloc`.
-#[allow(dead_code, reason = "used from step 15")]
 pub(crate) fn map_protection(protect: u32) -> Result<u32, Stop> {
     let base = protect & !(PAGE_NOCACHE | PAGE_WRITECOMBINE);
     match base {

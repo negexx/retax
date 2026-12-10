@@ -11,7 +11,6 @@ use crate::{PAGE, SECTION_PAGES, Stop};
 
 /// The Windows calls that the records make. Each gives the Windows error code when it fails. The Windows
 /// implementation makes them on the section and its placeholders.
-#[allow(dead_code, reason = "used from step 15")]
 pub(crate) trait Os {
     /// Commits `count` pages of the section from slot `first_slot`, through the section's one view.
     fn commit(&mut self, first_slot: u32, count: u32) -> Result<(), u32>;
@@ -35,7 +34,6 @@ pub(crate) trait Os {
 }
 
 /// Why a page call failed.
-#[allow(dead_code, reason = "used from step 15")]
 #[derive(Debug, PartialEq, Eq)]
 pub enum Failed {
     /// The request is refused, or Windows failed before anything changed. Nothing has changed, and the call reports
@@ -48,7 +46,6 @@ pub enum Failed {
 }
 
 /// The record of one page, by its slot.
-#[allow(dead_code, reason = "used from step 15")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
     /// Not allocated. Its number is on the free list.
@@ -60,7 +57,6 @@ enum Page {
 }
 
 /// A mappable reservation: placeholders that pages are mapped into.
-#[allow(dead_code, reason = "used from step 15")]
 #[derive(Debug, PartialEq, Eq)]
 struct Mappable {
     /// The number of pages in the reservation.
@@ -75,7 +71,6 @@ struct Mappable {
 }
 
 /// The page records and the mappable reservations, over the Windows calls in `os`.
-#[allow(dead_code, reason = "used from step 15")]
 #[allow(
     clippy::struct_field_names,
     reason = "`pages` is the name the plan gives the page records"
@@ -90,7 +85,6 @@ pub(crate) struct Pages<O: Os> {
     reservations: BTreeMap<usize, Mappable>,
 }
 
-#[allow(dead_code, reason = "used from step 15")]
 impl<O: Os> Pages<O> {
     /// Records with no page yet, over the Windows calls of `os`.
     pub(crate) fn new(os: O) -> Self {

@@ -1,5 +1,6 @@
-//! The Windows calls of the console memory functions: the default blocks, and `WindowsOs`, which makes the calls of
-//! the page records on the one section and its placeholders.
+//! The Windows calls of the console memory functions: the default blocks, the plain requests that go to `VirtualAlloc`
+//! and `VirtualFree` as they are, and `WindowsOs`, which makes the calls of the page records on the one section and its
+//! placeholders.
 
 use std::ffi::c_void;
 use std::ptr::{
@@ -8,6 +9,7 @@ use std::ptr::{
 
 use windows_sys::Win32::Foundation::{
     ERROR_INVALID_ADDRESS, ERROR_INVALID_PARAMETER, GetLastError, INVALID_HANDLE_VALUE,
+    SetLastError,
 };
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_WRITE, MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE,
@@ -50,6 +52,53 @@ pub(crate) unsafe fn release_block(address: usize) -> Result<(), u32> {
         return Err(last_error());
     }
     Ok(())
+}
+
+/// `VirtualAlloc` with the program's own arguments. The error is the Windows error code.
+///
+/// # Safety
+///
+/// `address` is 0 or a place whose memory the program may change: a commit of memory that is already committed can
+/// change its protection.
+pub(crate) unsafe fn virtual_alloc(
+    address: usize,
+    size: usize,
+    allocation_type: u32,
+    protect: u32,
+) -> Result<*mut c_void, u32> {
+    let at = with_exposed_provenance::<c_void>(address);
+    // SAFETY: the caller says that the program may change the memory at `address`. An address of 0 is null, which lets
+    // Windows choose memory that nothing uses. Windows judges the other arguments and returns null if it refuses.
+    let block = unsafe { VirtualAlloc(at, size, allocation_type, protect) };
+    if block.is_null() {
+        return Err(last_error());
+    }
+    Ok(block)
+}
+
+/// `VirtualFree` with the program's own arguments. The error is the Windows error code.
+///
+/// # Safety
+///
+/// What the call frees is memory that the program may free: nothing in retax uses it, and it is not in a mappable
+/// reservation.
+pub(crate) unsafe fn virtual_free(
+    address: *mut c_void,
+    size: usize,
+    free_type: u32,
+) -> Result<(), u32> {
+    // SAFETY: the caller says that the program may free this memory. Windows refuses arguments that fit no allocation.
+    let freed = unsafe { VirtualFree(address, size, free_type) };
+    if freed == 0 {
+        return Err(last_error());
+    }
+    Ok(())
+}
+
+/// Sets this thread's Windows error code, which the program reads with `GetLastError`.
+pub(crate) fn set_last_error(code: u32) {
+    // SAFETY: SetLastError writes only this thread's last-error value.
+    unsafe { SetLastError(code) };
 }
 
 /// The Windows error code of the call that just failed on this thread.
