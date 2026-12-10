@@ -33,3 +33,8 @@ Step 4: minor: nothing checks that the setup call leaves the structure unchanged
 Step 5: implementer sonnet at effort high — unsafe test code.
 Step 5: ctx7 (learn.microsoft.com Win32): CheckFeatureSupport and D3D12_FEATURE_DATA_EXISTING_HEAPS found (the page says such heaps are meant for diagnostics); MEMORYSTATUSEX needs dwLength set; IDXGIAdapter::CheckInterfaceSupport gave only a summary and GetPerformanceInfo no text, so the driver version split and CommitTotal-in-pages follow the plan. Signatures read in the windows 0.101 source.
 Ruling: the card test uses the first AMD adapter that is not a software one — the plan says so and the header names it, so a wrong one shows — cost if wrong: one rerun.
+Step 5: complete (commits bcaad4c..a68627a, check: cargo test -p retax-gpu --test existing_heaps, the feature case, workspace test, clippy, fmt -> pass; re-review: no blockers or majors).
+Step 5: to fix with the next card test fix: after a successful kill, wait a bounded time for the child to be gone before the next case; on a failed state read, try the kill too.
+Step 6: implementer sonnet at effort high — unsafe test code.
+Step 6: ctx7 (learn.microsoft.com Win32): OpenExistingHeapFromAddress makes a diagnostic heap in system memory over the whole VirtualAlloc region; nothing on whether the address must start the allocation; buffers are promoted from COMMON and decay after each submission. windows-rs: signatures read in the 0.101 source.
+Step 6: minor, to step 9: the 64 KB speeds measure submission latency, not bandwidth, and are not compared with the 256 MB ones.
