@@ -136,6 +136,11 @@ fn stub_offset(index: u32) -> Option<usize> {
         .checked_mul(STUB_LEN)
 }
 
+// `StubBlock::new` gets one count per missing import, and a load has at most `MAX_TOTAL_IMPORTS` imports. Below 2^27
+// stand-ins, every displacement fits in 32 bits and every block's size fits in a `u32`, so the refusals for those in
+// `StubBlock::new` and `stub_bytes` are never reached.
+const _: () = assert!(retax_pe::MAX_TOTAL_IMPORTS < 1 << 27);
+
 /// The imports that have stand-ins, in stub order, and the function that their messages go to.
 type Table = (Vec<MissingName>, fn(&str) -> !);
 
@@ -143,9 +148,11 @@ type Table = (Vec<MissingName>, fn(&str) -> !);
 static MISSING: OnceLock<Table> = OnceLock::new();
 
 /// Keeps what the stand-ins of the loaded program report: the message of `names[i]` goes to `stop` when stand-in `i` is
-/// called.
+/// called. A second table would leave the first one in place, so the process aborts instead.
 pub(crate) fn set_table(names: Vec<MissingName>, stop: fn(&str) -> !) {
-    MISSING.get_or_init(|| (names, stop));
+    if MISSING.set((names, stop)).is_err() {
+        std::process::abort();
+    }
 }
 
 /// What every stand-in jumps to, with its index in `ecx`, which is where the first argument goes. The stand-in changes

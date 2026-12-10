@@ -343,9 +343,11 @@ fn named_exports(pe: &PeFile) -> HashMap<String, Option<u32>> {
 ///
 /// # Errors
 ///
-/// Returns the refusal of Windows, with its module's name in front, and how many modules were protected when it came. A
-/// protected module stays in memory, because `protect` has kept it. The helper DLLs of the load are unloaded, because
-/// what was written drops, and the memory of the stand-ins is released.
+/// Returns the refusal of Windows. A refusal of a module's protection or exception table has the module's name in front,
+/// but a refusal of the stand-ins has none, since they belong to no module. The error comes with how many modules were
+/// protected when it came, which is all of them for a refusal of the stand-ins. A protected module stays in memory,
+/// because `protect` has kept it. The helper DLLs of the load are unloaded, because what was written drops, and the
+/// memory of the stand-ins is released.
 fn protect_and_register(
     modules: &[Module<'_>],
     checked: &[Checked],
@@ -368,7 +370,8 @@ fn protect_and_register(
                 .map_err(|error| (mapped.len(), in_module(&module.name, error)))?;
         }
     }
-    // The stand-ins are protected last, so that a load that fails before this releases their memory.
+    // The stand-ins are protected last. A load that fails before this drops `stubs`, which releases their memory, and a
+    // refusal here releases it too, because a failed `protect` releases the reservation that it was given.
     if let Some(stubs) = stubs {
         stubs.protect().map_err(|error| (mapped.len(), error))?;
     }
@@ -616,13 +619,17 @@ impl Loaded {
     ///
     /// # Errors
     ///
-    /// Returns `Refused` if the export is a forwarder, or if a byte of the range is in memory that cannot be read. Returns
-    /// `OutOfBounds("export")` if the range does not end inside the program's image.
+    /// Returns `Refused` if no program is loaded, if the export is a forwarder, or if a byte of the range is in memory
+    /// that cannot be read. Returns `OutOfBounds("export")` if the range does not end inside the program's image.
     pub fn read_program_export(
         &self,
         name: &str,
         len: usize,
     ) -> Result<Option<Vec<u8>>, LoadError> {
+        let program = self
+            .modules
+            .last()
+            .ok_or_else(|| LoadError::Refused("no program is loaded".to_string()))?;
         let Some(&found) = self.program_exports.get(name) else {
             return Ok(None);
         };
@@ -635,7 +642,6 @@ impl Loaded {
             .and_then(|len| start.checked_add(len))
             .filter(|&end| end <= u64::from(self.program_size))
             .ok_or_else(outside)?;
-        let program = self.modules.last().ok_or_else(outside)?;
         if !is_readable(&program.plan, start, end) {
             return Err(LoadError::Refused(format!(
                 "the export {name} is in memory that cannot be read"
@@ -884,7 +890,9 @@ mod tests {
     use windows_sys::Win32::System::Diagnostics::Debug::{
         RtlLookupFunctionEntry, UNWIND_HISTORY_TABLE,
     };
-    use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE};
+    use windows_sys::Win32::System::Memory::{
+        MEM_FREE, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, VirtualQuery,
+    };
 
     use super::*;
 
@@ -1169,5 +1177,74 @@ mod tests {
         }
         // Windows keeps the table registered, so the memory must outlive this test. It is kept, as a loaded program's is.
         std::mem::forget(reservation);
+    }
+
+    #[test]
+    fn a_loaded_set_with_no_program_refuses_an_export_read_instead_of_having_none() {
+        // `load_with_options` gives a `Loaded` only with the program as its last module, so this one is made by hand.
+        let loaded = Loaded {
+            modules: Vec::new(),
+            attach_order: Vec::new(),
+            program_exports: HashMap::new(),
+            program_size: 0,
+        };
+        assert_eq!(
+            loaded.read_program_export("__XMemAllocationHooks__", 16),
+            Err(LoadError::Refused("no program is loaded".to_string()))
+        );
+    }
+
+    /// The state that Windows gives the memory at `address`, which is `MEM_FREE` once it is released.
+    fn state_at(address: usize) -> u32 {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: `info` is the structure that `VirtualQuery` fills, and it lives until the call returns. The query reads
+        // none of the bytes at `address`, so the address may be free.
+        let written = unsafe {
+            VirtualQuery(
+                with_exposed_provenance(address),
+                &raw mut info,
+                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        assert_ne!(written, 0, "VirtualQuery describes the address");
+        info.State
+    }
+
+    #[test]
+    fn a_refused_protection_after_the_stand_ins_are_made_frees_them() {
+        let _reserving = crate::memory::RESERVING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stubs = StubBlock::new(1).expect("Windows reserves the block");
+        let stand_in = stubs.address(0).expect("the block has a stand-in");
+        let stand_in = usize::try_from(stand_in).expect("an address fits in usize");
+        // The range runs past the image, so `protect` refuses it before any protection changes, and drops the reservation.
+        let plan = vec![Protection {
+            rva: 0,
+            size: 0x2000,
+            flags: PAGE_READONLY,
+        }];
+        let refused = protect_and_register(
+            &[empty_module(0x1000)],
+            &[Checked { plan, entry: None }],
+            vec![Written {
+                exceptions: None,
+                routines: Vec::new(),
+                helper: None,
+            }],
+            vec![Reservation::new(0x1000).expect("Windows reserves a page")],
+            Some(stubs),
+        );
+        assert_eq!(
+            refused.err(),
+            Some((
+                0,
+                LoadError::InModule {
+                    module: "a.dll".to_string(),
+                    error: Box::new(LoadError::OutOfBounds("protection")),
+                }
+            ))
+        );
+        assert_eq!(state_at(stand_in), MEM_FREE, "the stand-ins are released");
     }
 }
