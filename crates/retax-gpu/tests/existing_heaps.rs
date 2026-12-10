@@ -421,8 +421,9 @@ impl Gpu {
     }
 
     /// Copies as `submit` does and looks, for up to `limit`, whether the card has done it. It never waits for longer.
-    /// `false` means the list is still in use, so no further copy may be made. An error means the hand-over failed, so the
-    /// caller treats the copy as unfinished. A removed device reads its fence as reached, so a caller asks the device
+    /// `false` means the list is still in use, so no further copy may be made. An error means the copy failed, and the
+    /// list may have run, so the card may still use the buffers: the caller treats the copy as unfinished. A removed
+    /// device reads its fence as reached, so a caller asks the device
     /// before it believes the fence. The page for `GetCompletedValue` says: "If the device has been removed, the return
     /// value will be `UINT64_MAX`."
     /// (learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12fence-getcompletedvalue)
@@ -897,8 +898,8 @@ fn readback_verdict(bytes: &[u8]) -> String {
     }
 }
 
-/// How a polled copy ended. `Unfinished` is a copy that timed out, or whose hand-over failed while the device was there: the
-/// card may still use the buffers after it. `Removed` is a device that is gone, which does no more work.
+/// How a polled copy ended. `Unfinished` is a copy that timed out, or that failed while the device was there: the card
+/// may still use the buffers after it. `Removed` is a device that is gone, which does no more work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ended {
     Finished,
@@ -908,12 +909,22 @@ enum Ended {
 
 /// How a polled copy ended. A removed device ends it as removed, whatever the copy gave, because its fence reads as
 /// reached (see `copy_polled`). Otherwise a copy is finished when its fence was reached, and unfinished when the wait
-/// ran out of time or the hand-over failed.
+/// ran out of time or the copy failed.
 fn copy_ended(removed: Option<HRESULT>, attempt: &windows::core::Result<bool>) -> Ended {
     match (removed, attempt) {
         (Some(_), _) => Ended::Removed,
         (None, Ok(true)) => Ended::Finished,
         (None, Ok(false) | Err(_)) => Ended::Unfinished,
+    }
+}
+
+/// What a copy is said to have done in the lines that keep the objects: it did not finish, or it failed. A copy that
+/// finished has no such state, so its text is empty.
+fn copy_state(attempt: &windows::core::Result<bool>) -> &'static str {
+    match attempt {
+        Ok(true) => "",
+        Ok(false) => "did not finish",
+        Err(_) => "failed",
     }
 }
 
@@ -933,7 +944,7 @@ struct Polled {
     device: String,
     /// What the readback buffer holds, when the copy finished.
     bytes: Option<String>,
-    /// Why a copy that did not finish is kept: it did not finish, or its hand-over failed.
+    /// What an unfinished copy is said to have done, in the lines that keep the objects (see `copy_state`).
     state: &'static str,
 }
 
@@ -967,11 +978,7 @@ unsafe fn poll_copy(
         None => "ok".to_owned(),
         Some(code) => format!("removed {:#010x}", code.0),
     };
-    let state = match &attempt {
-        Ok(false) => "did not finish",
-        Err(_) => "was not handed over",
-        Ok(true) => "",
-    };
+    let state = copy_state(&attempt);
     let bytes = (ended == Ended::Finished).then(|| {
         // SAFETY: as above, the copy finished, so the card has finished with the mapped buffer.
         readback_verdict(unsafe { slice::from_raw_parts(read, PAGE) })
@@ -1074,10 +1081,13 @@ fn page_unmap_open(case: &str, gpu: Gpu) {
         // SAFETY: the copy before it finished, so the card does not use the readback buffer now.
         let polled = unsafe { poll_copy(&mut held.gpu, &held.placed, &held.readback, read) };
         if still_in_use(&[Some(before.ended), Some(polled.ended)]) {
+            // Mapping again is CPU-side. No further copy is made, and the objects are kept.
+            let again = held.row.map_again();
             held.settle(true);
             report_polled(case, "after unmap", &polled);
+            report(case, "map again", map_verdict(again));
             print_line(format_args!(
-                "{case}: map again skipped, the copy after the unmap {}",
+                "{case}: copy after map again skipped, the copy after the unmap {}",
                 polled.state
             ));
             print_line(format_args!("{case}: {KEPT}"));
@@ -1630,6 +1640,14 @@ fn objects_are_released_after_a_removal_or_finished_copies() {
         None
     ]));
     assert!(!still_in_use(&[Some(Ended::Removed)]));
+}
+
+#[test]
+fn an_unfinished_copy_is_said_to_have_not_finished_or_failed() {
+    let failed = windows::core::Error::from_hresult(E_FAIL);
+    assert_eq!(copy_state(&Ok(false)), "did not finish");
+    assert_eq!(copy_state(&Err(failed)), "failed");
+    assert_eq!(copy_state(&Ok(true)), "");
 }
 
 /// The number of bytes that the gated copy moves.
