@@ -188,22 +188,81 @@ fn pattern(seed: u8, offset: usize) -> u8 {
 }
 
 fn fill(bytes: &mut [u8], seed: u8) {
+    fill_at(bytes, seed, 0);
+}
+
+/// Fills `bytes`, which start `start` bytes into a block, with the pattern of `seed` for those offsets.
+fn fill_at(bytes: &mut [u8], seed: u8, start: usize) {
     for (offset, byte) in bytes.iter_mut().enumerate() {
-        *byte = pattern(seed, offset);
+        *byte = pattern(seed, start + offset);
     }
 }
 
 /// The offset of the first byte that is not the one `fill` puts there for `seed`.
 fn first_wrong(bytes: &[u8], seed: u8) -> Option<usize> {
+    first_wrong_at(bytes, seed, 0)
+}
+
+/// The offset from the start of a block of the first byte of `bytes` that is not the pattern of `seed`, where `bytes`
+/// start `start` bytes into the block.
+fn first_wrong_at(bytes: &[u8], seed: u8, start: usize) -> Option<usize> {
     bytes
         .iter()
         .enumerate()
-        .position(|(offset, &byte)| byte != pattern(seed, offset))
+        .find(|&(offset, &byte)| byte != pattern(seed, start + offset))
+        .map(|(offset, _)| start + offset)
 }
 
 /// `ok`, or where the bytes first differ from the pattern of `seed`.
 fn verdict(bytes: &[u8], seed: u8) -> String {
     first_wrong(bytes, seed).map_or_else(|| "ok".to_owned(), |at| format!("wrong at {at}"))
+}
+
+/// Calls `visit` with each piece of the `bytes` bytes from `memory`, and the offset of its first byte from `memory`. A
+/// piece never runs across a page: each page of `retax-xmem` is a view of its own, so a slice over two pages would span
+/// two allocations. The first piece may start part way into a page, and the last may end part way into one.
+///
+/// # Safety
+///
+/// `memory` starts `bytes` bytes that the CPU can read and write, and nothing else uses them while `visit` runs.
+unsafe fn each_piece(memory: *mut u8, bytes: usize, mut visit: impl FnMut(usize, &mut [u8])) {
+    let mut start = 0;
+    while start < bytes {
+        // The piece ends at the next page boundary, or at the end of the bytes.
+        let len = (PAGE - memory.addr().wrapping_add(start) % PAGE).min(bytes - start);
+        // SAFETY: the `len` bytes from `start` lie within one page, which the caller says is writable, and no
+        // other slice covers them while `visit` runs.
+        let piece = unsafe { slice::from_raw_parts_mut(memory.wrapping_add(start), len) };
+        visit(start, piece);
+        start += len;
+    }
+}
+
+/// Fills the `bytes` bytes from `memory` with the pattern of `seed`, a page at a time. Each byte has the pattern of its
+/// offset from `memory`, as `fill` gives it in one slice, so a page that is in the wrong place is found.
+///
+/// # Safety
+///
+/// As `each_piece`.
+unsafe fn fill_memory(memory: *mut u8, bytes: usize, seed: u8) {
+    // SAFETY: the caller says what `each_piece` asks for.
+    unsafe { each_piece(memory, bytes, |start, piece| fill_at(piece, seed, start)) };
+}
+
+/// `ok`, or the offset from `memory` of the first byte that is not the pattern of `seed`, checked a page at a time.
+///
+/// # Safety
+///
+/// As `each_piece`, and nothing writes the bytes while this runs.
+unsafe fn verdict_memory(memory: *mut u8, bytes: usize, seed: u8) -> String {
+    let mut wrong = None;
+    // SAFETY: the caller says what `each_piece` asks for.
+    unsafe {
+        each_piece(memory, bytes, |start, piece| {
+            wrong = wrong.or_else(|| first_wrong_at(piece, seed, start));
+        });
+    }
+    wrong.map_or_else(|| "ok".to_owned(), |at| format!("wrong at {at}"))
 }
 
 /// The speed of `bytes` bytes in `time`, where a gigabyte is 1,000,000,000 bytes.
@@ -557,11 +616,11 @@ unsafe fn check_heap_with(
         store_fence();
         gpu.copy(&upload, &placed, size);
         // SAFETY: the caller's memory holds `bytes` bytes, and the card has finished writing them.
-        let back = verdict(unsafe { slice::from_raw_parts(memory, bytes) }, B);
+        let back = unsafe { verdict_memory(memory, bytes, B) };
         report(case, "bytes back", back);
 
         // SAFETY: the caller's memory holds `bytes` bytes, and the card is idle.
-        fill(unsafe { slice::from_raw_parts_mut(memory, bytes) }, C);
+        unsafe { fill_memory(memory, bytes, C) };
         store_fence();
         gpu.copy(&placed, &readback, size);
         // SAFETY: the mapped buffer holds `bytes` bytes, and the card has finished writing them.
@@ -739,7 +798,7 @@ fn pages_row(case: &str, gpu: &mut Gpu) {
     let memory = row.memory();
     let bytes = row.len();
     // SAFETY: the pages are mapped read-write, and only this function knows them.
-    fill(unsafe { slice::from_raw_parts_mut(memory, bytes) }, A);
+    unsafe { fill_memory(memory, bytes, A) };
     match gpu.open(memory.cast_const().cast()) {
         Ok(heap) => {
             // SAFETY: the heap is live.
@@ -1566,9 +1625,49 @@ fn pages_mapped_in_a_row_are_one_run_of_bytes() {
     let row = Row::new(2);
     assert_eq!(row.len(), 2 * PAGE);
     // SAFETY: the 2 pages are mapped read-write, and only this test knows them.
-    let bytes = unsafe { slice::from_raw_parts_mut(row.memory(), row.len()) };
-    fill(bytes, A);
-    assert_eq!(first_wrong(bytes, A), None);
+    unsafe { fill_memory(row.memory(), row.len(), A) };
+    // SAFETY: as above, and the pages hold pattern A.
+    assert_eq!(unsafe { verdict_memory(row.memory(), row.len(), A) }, "ok");
+    row.unmap();
+}
+
+#[test]
+fn a_piece_never_runs_across_a_page() {
+    let mut block = vec![0_u8; 4 * PAGE];
+    // The memory starts part way into a page, so the first piece is short.
+    let start = block.as_mut_ptr().wrapping_add(0x1234);
+    let bytes = 3 * PAGE;
+    let mut pieces = Vec::new();
+    let record = |offset: usize, piece: &mut [u8]| pieces.push((offset, piece.len()));
+    // SAFETY: the `bytes` bytes from `start` lie in `block`, which only this test uses, and the pieces are not kept.
+    unsafe { each_piece(start, bytes, record) };
+    let mut next = 0;
+    for (offset, len) in pieces {
+        assert_eq!(offset, next, "the pieces follow one another");
+        let first_byte = start.addr() + offset;
+        assert_eq!(
+            first_byte / PAGE,
+            (first_byte + len - 1) / PAGE,
+            "a piece of {len} bytes at {first_byte:#x} runs across a page"
+        );
+        next += len;
+    }
+    assert_eq!(next, bytes, "the pieces cover the bytes");
+}
+
+#[test]
+fn a_page_in_the_wrong_place_is_found_at_its_offset() {
+    let row = Row::new(2);
+    // SAFETY: the 2 pages are mapped read-write, and only this test knows them.
+    unsafe { fill_memory(row.memory(), row.len(), A) };
+    // SAFETY: as above, and the pages hold pattern A.
+    assert_eq!(unsafe { verdict_memory(row.memory(), row.len(), A) }, "ok");
+    // Page 1 gets the bytes of page 0, so its first byte has the pattern of offset 0, not that of offset PAGE.
+    // SAFETY: the copy stays within the two pages, each of which is mapped read-write, and only this test knows them.
+    unsafe { ptr::copy_nonoverlapping(row.memory(), row.memory().wrapping_add(PAGE), PAGE) };
+    // SAFETY: as above.
+    let wrong = unsafe { verdict_memory(row.memory(), row.len(), A) };
+    assert_eq!(wrong, format!("wrong at {PAGE}"));
     row.unmap();
 }
 
