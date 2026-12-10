@@ -4,6 +4,12 @@ edition.workspace = true
 version.workspace = true
 publish = false
 
+# The cdylib is retax_child.dll, which the host program loads. The rlib is what retax.exe links.
+[lib]
+name = "retax_child"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
 [lints]
 workspace = true
 

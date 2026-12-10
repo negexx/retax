@@ -33,6 +33,8 @@ pub enum LoadError {
     /// The start routine of the DLL named `module` reported failure. Display prints the name as given: the code that
     /// builds this value escapes it first.
     StartFailed(String),
+    /// The memory for the program's image could not be allocated. Unlike `Refused`, this says nothing about the program.
+    NoMemory,
 }
 
 impl fmt::Display for LoadError {
@@ -66,6 +68,9 @@ impl fmt::Display for LoadError {
             }
             Self::StartFailed(module) => {
                 write!(f, "the start routine of {module} reported failure")
+            }
+            Self::NoMemory => {
+                f.write_str("the memory for the program's image could not be allocated")
             }
         }
     }
@@ -156,6 +161,10 @@ mod tests {
             (
                 LoadError::StartFailed("fail.dll".to_string()),
                 "the start routine of fail.dll reported failure",
+            ),
+            (
+                LoadError::NoMemory,
+                "the memory for the program's image could not be allocated",
             ),
         ];
         for (error, text) in cases {

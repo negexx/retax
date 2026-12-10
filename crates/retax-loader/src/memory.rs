@@ -1,13 +1,14 @@
-//! The memory that a program is loaded into. `Reservation` takes committed, read-write, zeroed memory from Windows, the
-//! loader writes the image into it, and `protect` then gives each part of it its page protection. Once `protect` has
-//! succeeded, the memory is kept until the process ends, because the program's code may be called at any time. Until
-//! then, a reservation that is dropped gives its memory back, so a load that fails leaves nothing allocated.
+//! The memory that a program is loaded into. `Reservation` takes committed, read-write, zeroed memory from Windows, at an
+//! address that Windows picks or at one that the loader names. The loader writes the image into it, and `protect` then
+//! gives each part of it its page protection. Once `protect` has succeeded, the memory is kept until the process ends,
+//! because the program's code may be called at any time. Until then, a reservation that is dropped gives its memory back,
+//! so a load that fails leaves nothing allocated.
 
 use std::ffi::c_void;
-use std::ptr::null;
+use std::ptr::{null, with_exposed_provenance};
 use std::slice;
 
-use windows_sys::Win32::Foundation::GetLastError;
+use windows_sys::Win32::Foundation::{ERROR_INVALID_ADDRESS, GetLastError};
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
@@ -17,9 +18,12 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use crate::error::LoadError;
 use crate::image::Protection;
 
-/// A block of committed memory that holds one program image, or the stand-ins of a load. `new` returns it read-write and
-/// zeroed. `protect` consumes it, so no slice of it can be used after the page protections have changed. Dropping it
-/// releases the memory, unless `protect` has kept the memory for the program.
+/// The granularity of Windows' reservations. `VirtualAlloc` rounds an address that it is given down to a multiple of it.
+const RESERVATION_GRANULARITY: usize = 0x1_0000;
+
+/// A block of committed memory that holds one program image, or the stand-ins of a load. `new` and `at` return it
+/// read-write and zeroed. `protect` consumes it, so no slice of it can be used after the page protections have changed.
+/// Dropping it releases the memory, unless `protect` has kept the memory for the program.
 pub struct Reservation {
     base: *mut c_void,
     len: usize,
@@ -46,6 +50,70 @@ impl Reservation {
         Ok(Self { base, len })
     }
 
+    /// Reserves and commits `len` bytes of zeroed, read-write memory at `address`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Refused`, with the address in its text, if `address` is zero, which Windows would take as a request for
+    /// any place. Returns `Refused` if `address` is not a multiple of 64 KiB, which Windows would round down, or if the
+    /// memory at `address` is already in use, or if Windows gives a block at another address. Returns `Windows` with
+    /// `VirtualAlloc` and its error code if Windows refuses for any other reason. Nothing stays reserved.
+    pub fn at(address: usize, len: usize) -> Result<Self, LoadError> {
+        // Zero is the null address, which `VirtualAlloc` takes as a request for any place. It is refused before Windows
+        // is asked.
+        if address == 0 {
+            return Err(LoadError::Refused(
+                "the program's address 0x0 is null, so the image cannot be placed there"
+                    .to_string(),
+            ));
+        }
+        // Windows reserves on a multiple of 64 KiB and rounds any other address down. An address that is not one is
+        // refused before Windows is asked, so no block is reserved at the address that Windows would round it to.
+        if !address.is_multiple_of(RESERVATION_GRANULARITY) {
+            return Err(LoadError::Refused(format!(
+                "the program's address {address:#x} is not a multiple of 64 KiB"
+            )));
+        }
+        // SAFETY: MEM_RESERVE takes free address space only: if any part of the range is already reserved, the call
+        // fails and changes nothing. So no memory in use is touched, whatever `address` and `len` are. The memory it
+        // gives is committed, read-write and zeroed, which is what the loader writes into.
+        let base = unsafe {
+            VirtualAlloc(
+                with_exposed_provenance(address),
+                len,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        if base.is_null() {
+            let code = last_error();
+            // A range that is already reserved or committed fails with ERROR_INVALID_ADDRESS. Any other code is not about
+            // the address being in use.
+            return Err(if code == ERROR_INVALID_ADDRESS {
+                LoadError::Refused(format!("the program's address {address:#x} is not free"))
+            } else {
+                LoadError::Windows {
+                    call: "VirtualAlloc",
+                    code,
+                }
+            });
+        }
+        Self::placed_at(address, base, len)
+    }
+
+    /// Keeps the block that Windows gave at `base` for a request for `address`. If the block is at another address, the
+    /// value is dropped on the way out, which releases the block, and the refusal is given.
+    fn placed_at(address: usize, base: *mut c_void, len: usize) -> Result<Self, LoadError> {
+        let reservation = Self { base, len };
+        if reservation.address() == address {
+            Ok(reservation)
+        } else {
+            Err(LoadError::Refused(format!(
+                "the program's address {address:#x} is not free"
+            )))
+        }
+    }
+
     /// The address of the first byte, which is the program's base address.
     #[must_use]
     pub fn address(&self) -> usize {
@@ -54,10 +122,10 @@ impl Reservation {
 
     /// The whole memory as one slice, for writing the image in place.
     pub fn bytes_mut(&mut self) -> &mut [u8] {
-        // SAFETY: `base` starts `len` bytes that `new` committed as read-write and zeroed, and only this value owns
-        // them. The slice borrows `self` mutably, so no other reference to the memory exists while it lives. `protect`
-        // takes `self` by value, so no slice can outlive a change of protection. `self` releases the memory only when it
-        // is dropped, and the borrow ends before that, so the slice stays valid for as long as it lives.
+        // SAFETY: `base` starts `len` bytes that `new` or `at` committed as read-write and zeroed, and only this value
+        // owns them. The slice borrows `self` mutably, so no other reference to the memory exists while it lives.
+        // `protect` takes `self` by value, so no slice can outlive a change of protection. `self` releases the memory only
+        // when it is dropped, and the borrow ends before that, so the slice stays valid for as long as it lives.
         unsafe { slice::from_raw_parts_mut(self.base.cast::<u8>(), self.len) }
     }
 
@@ -144,7 +212,6 @@ pub(crate) static RESERVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(test)]
 mod tests {
     use std::mem::size_of;
-    use std::ptr::with_exposed_provenance;
     use std::sync::{MutexGuard, PoisonError};
 
     use windows_sys::Win32::System::Memory::{
@@ -184,6 +251,102 @@ mod tests {
         assert!(
             bytes.iter().all(|&byte| byte == 0),
             "the memory starts zeroed"
+        );
+    }
+
+    /// The refusal of `at` for `address`.
+    fn not_free(address: usize) -> LoadError {
+        LoadError::Refused(format!("the program's address {address:#x} is not free"))
+    }
+
+    #[test]
+    fn an_address_that_another_reservation_holds_is_refused_by_name() {
+        let _reserving = reserving();
+        let held = Reservation::new(0x1000).expect("Windows reserves a page");
+        let address = held.address();
+        assert_eq!(
+            Reservation::at(address, 0x1000).err(),
+            Some(not_free(address))
+        );
+    }
+
+    #[test]
+    fn a_free_address_is_the_address_of_the_reservation() {
+        let _reserving = reserving();
+        let first = Reservation::new(0x2000).expect("Windows reserves two pages");
+        let address = first.address();
+        drop(first);
+        let again = Reservation::at(address, 0x2000).expect("the address is free again");
+        assert_eq!(again.address(), address);
+    }
+
+    #[test]
+    fn an_address_that_is_not_a_multiple_of_64_kib_is_refused_by_name_and_nothing_stays_reserved() {
+        let _reserving = reserving();
+        // Windows reserves on a multiple of 64 KiB, so it would round this address down to 0x1_4000_0000. The address is
+        // refused before Windows is asked, so that block is not reserved either.
+        assert_eq!(
+            Reservation::at(0x1_4000_8000, 0x1000).err(),
+            Some(LoadError::Refused(
+                "the program's address 0x140008000 is not a multiple of 64 KiB".to_string()
+            ))
+        );
+        assert_eq!(
+            region_at(0x1_4000_0000).State,
+            MEM_FREE,
+            "the rounded block is not reserved"
+        );
+    }
+
+    #[test]
+    fn an_address_of_zero_is_refused_by_name_before_windows_is_asked() {
+        let _reserving = reserving();
+        // Windows would take a null address as a request for any place, so the address is refused here.
+        assert_eq!(
+            Reservation::at(0, 0x1000).err(),
+            Some(LoadError::Refused(
+                "the program's address 0x0 is null, so the image cannot be placed there"
+                    .to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn a_block_that_windows_gives_at_another_address_is_released_and_refused() {
+        let _reserving = reserving();
+        // A block that Windows reserved at `base`, which a request for another address must not keep.
+        // SAFETY: MEM_RESERVE with MEM_COMMIT takes free address space, and a null address lets Windows choose it.
+        // The block is committed and read-write, and this test owns it until it is handed to `placed_at`.
+        let base =
+            unsafe { VirtualAlloc(null(), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!base.is_null(), "Windows reserves a page");
+        let asked = base.addr() + RESERVATION_GRANULARITY;
+        assert_eq!(
+            Reservation::placed_at(asked, base, 0x1000).err(),
+            Some(not_free(asked))
+        );
+        assert_eq!(
+            region_at(base.addr()).State,
+            MEM_FREE,
+            "the block at the other address is released"
+        );
+    }
+
+    #[test]
+    fn an_address_that_windows_cannot_reserve_is_a_windows_error_and_not_a_refusal() {
+        let _reserving = reserving();
+        // 0x8000_0000_0000 is past the user address space, so Windows refuses the address itself. No range is in use there,
+        // so the failure is not that the address is taken.
+        let error = Reservation::at(0x8000_0000_0000, 0x1000).err();
+        assert!(
+            matches!(
+                error,
+                Some(LoadError::Windows {
+                    call: "VirtualAlloc",
+                    ..
+                })
+            ),
+            "{error:?} is a VirtualAlloc error"
         );
     }
 

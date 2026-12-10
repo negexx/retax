@@ -12,7 +12,7 @@ mod common;
 use std::fs;
 use std::process::{Command, Output};
 
-use common::{file_bytes, fresh_dir, stderr, titles};
+use common::{file_bytes, fresh_dir, retax, stderr, titles};
 use retax_pe::ImportEntry;
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS,
@@ -29,7 +29,7 @@ fn run_graphics(name: &str, options: &[&str]) -> Output {
     fs::create_dir_all(&tmp).expect("create the temp folder");
     let program = root.join("graphics.exe");
     fs::copy(titles::built_graphics().join("graphics.exe"), &program).expect("copy the program");
-    Command::new(env!("CARGO_BIN_EXE_retax"))
+    Command::new(retax())
         .arg("run")
         .args(options)
         .arg(&program)
@@ -132,7 +132,7 @@ fn an_unimplemented_method_stops_the_graphics_program() {
     fs::copy(titles::built_graphics().join("graphics.exe"), &program).expect("copy the program");
     let before = file_bytes(&title);
 
-    let output = Command::new(env!("CARGO_BIN_EXE_retax"))
+    let output = Command::new(retax())
         .args(["run", "--software-device"])
         .arg(&program)
         .current_dir(&root)

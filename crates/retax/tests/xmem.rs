@@ -14,8 +14,8 @@ use std::process::{Command, Output};
 
 use common::titles::copy_xmem_title;
 use common::{
-    assert_errors_then, assert_not_started, entries, file_bytes, fresh_dir, run_title, stderr,
-    temp_folder, title_folder,
+    assert_errors_then, assert_not_started, entries, file_bytes, fresh_dir, retax, run_title,
+    stderr, temp_folder, title_folder,
 };
 
 /// What `retax run` prints for a program that returned `PASS`, which is 0x600D.
@@ -45,7 +45,7 @@ fn run_xmem(name: &str, program: &str) -> Output {
 fn run_program_case(name: &str, program: &str, case: &str) -> Output {
     let (root, title, tmp) = xmem_title(name, program);
     let before = file_bytes(&title);
-    let output = Command::new(env!("CARGO_BIN_EXE_retax"))
+    let output = Command::new(retax())
         .arg("run")
         .arg(title.join(program))
         .current_dir(&root)

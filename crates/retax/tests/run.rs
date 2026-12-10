@@ -12,6 +12,7 @@
 mod common;
 
 use std::fs;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::Command;
 
@@ -19,7 +20,8 @@ use common::library::{EntrySpec, ExportSpec, ImportSpec, LibrarySpec, library, o
 use common::program::{put, put_directory};
 use common::{
     Import, assert_not_started, dll_spec, entries, export, file_bytes, fresh_dir, names, path_str,
-    program, run, run_title, stderr, temp_folder, test_program, title_folder, titles, write_file,
+    program, retax, run, run_title, stderr, temp_folder, test_program, title_folder, titles,
+    write_file,
 };
 use retax_pe::PeFile;
 
@@ -111,7 +113,7 @@ fn run_without_a_program_is_a_usage_error() {
     let root = fresh_dir("run", "no_program");
     let tmp = temp_folder(&root);
 
-    let output = Command::new(env!("CARGO_BIN_EXE_retax"))
+    let output = Command::new(retax())
         .arg("run")
         .current_dir(&root)
         .env("TMP", &tmp)
@@ -133,7 +135,7 @@ fn run_without_a_program_is_a_usage_error() {
 fn run_with_two_programs_is_a_usage_error() {
     let root = fresh_dir("run", "two_programs");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_retax"))
+    let output = Command::new(retax())
         .args(["run", "a.exe", "b.exe"])
         .current_dir(&root)
         .output()
@@ -678,6 +680,37 @@ fn a_dll_file_over_1_gib_is_refused() {
     assert_eq!(files, 2, "the program's folder changed");
     let program = fs::read(&path).expect("read the program");
     assert_eq!(program, bytes, "the program changed");
+}
+
+#[test]
+fn a_program_that_cannot_be_opened_is_reported_with_its_reason_and_not_started() {
+    // Another handle holds the program with no sharing, so neither the parent nor the child can open it. The reason is
+    // the one that the child gave before the parent read the program itself.
+    let root = fresh_dir("run", "program_held");
+    let tmp = temp_folder(&root);
+    let bytes = b"held by another handle";
+    let path = write_file(&root, "held.exe", bytes);
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(&path)
+        .expect("hold the program");
+    let reason = format!(
+        "cannot read the program: {}",
+        fs::File::open(&path).expect_err("the program is held")
+    );
+
+    let output = run(&root, &path, &tmp);
+
+    drop(held);
+    assert_not_started(&output, &[reason.as_str()]);
+    assert_eq!(entries(&tmp), 0, "a run folder was left behind");
+    assert_eq!(
+        fs::read(&path).expect("read the program"),
+        bytes,
+        "the program changed"
+    );
 }
 
 #[test]

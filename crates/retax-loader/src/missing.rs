@@ -44,13 +44,23 @@ impl MissingName {
     }
 }
 
-/// How a load treats an import that nothing answers. With `stop_on_missing`, the import gets a stand-in, and a call to it
-/// passes the stand-in's message to that function, which does not return. Without it, a program with such an import is
-/// refused, as before.
+/// How a load differs from `load_with_libraries`, which is the default.
+///
+/// With `stop_on_missing`, an import that nothing answers gets a stand-in, and a call to it passes the stand-in's message
+/// to that function, which does not return. Without it, a program with such an import is refused.
+///
+/// With `program_in_slot_zero`, the program's per-thread data is in slot 0, where an executable's is. That needs this
+/// process's executable to be a host program that holds that data.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LoadOptions {
     /// The function that a stand-in passes its message to when the program calls it. It does not return.
     pub stop_on_missing: Option<fn(&str) -> !>,
+    /// Whether the program is loaded at its preferred base, with 0 as its per-thread index and no helper DLL. The load
+    /// is refused if the program's preferred base is not a multiple of 64 KiB or is not free. It is also refused if this
+    /// process's executable does not hold the program's per-thread data in slot 0: the executable's headers cannot be
+    /// read, it has no per-thread data, its per-thread data has a zero fill, Windows did not give it slot 0, or slot 0
+    /// does not hold the program's data. DLLs beside the program keep their helper DLLs.
+    pub program_in_slot_zero: bool,
 }
 
 /// The 16 bytes of the stand-in at `stub_offset` in its block, for the import `index`: `mov ecx, index`, which gives

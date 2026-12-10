@@ -121,7 +121,8 @@ static mut TLS_ATTACHED: u32 = 0;
 #[unsafe(link_section = ".tls$ZZZ")]
 #[used]
 static mut TLS_END: u8 = 0;
-// The slot that Windows gives the helper DLL. The loader writes it here before the program runs.
+// The slot of the per-thread data. Under `retax run` the loader writes 0 here before the program runs, since the data is
+// in slot 0 and the program has no helper DLL.
 #[used]
 static mut TLS_INDEX: u32 = 0;
 
@@ -221,9 +222,11 @@ pub extern "system" fn start() -> u32 {
     if pointer != &raw const TARGET || unsafe { *pointer } != 0x5EED_5EED {
         return 6;
     }
-    // Check 7: the image is not at its preferred base, so the checks above ran on relocated addresses.
+    // Check 7: under `retax run`, the host loads retax_child.dll, and the image is at its preferred base, which its
+    // data in slot 0 was made for. Loaded in any other way, the image is not at that base, so the checks above ran on
+    // relocated addresses.
     let base = own_base();
-    if base as u64 == preferred_base(base) {
+    if (base as u64 == preferred_base(base)) == child_dll().is_null() {
         return 7;
     }
     // Check 8: the loader called the thread-event routine for the process start, with this image's base.
@@ -233,8 +236,8 @@ pub extern "system" fn start() -> u32 {
     // Check 9: the main thread has its own copies of the data, at their initial values, and it was never attached. Its
     // TLS_VALUE is then changed, so that check 11 can see whether the second thread shares it.
     let main_value = tls(&raw const TLS_VALUE);
-    // SAFETY: the copies belong to this thread, which Windows set up when the helper DLL was loaded. Each read is of an
-    // aligned field inside those copies, and the write is to this thread's TLS_VALUE.
+    // SAFETY: the copies belong to this thread. Windows set them up from the host's TLS directory when the thread
+    // started. Each read is of an aligned field inside those copies, and the write is to this thread's TLS_VALUE.
     unsafe {
         if read_volatile(main_value) != 0x0123_4567_89AB_CDEF
             || read_volatile(tls(&raw const TLS_ZERO)) != 0
@@ -387,8 +390,8 @@ fn tls<T>(template: *const T) -> *mut T {
             options(nostack, readonly, preserves_flags),
         );
     }
-    // SAFETY: the loader wrote the helper DLL's slot into TLS_INDEX, and Windows gave this thread a block for that slot,
-    // so the array has an entry for it.
+    // SAFETY: the loader wrote 0 into TLS_INDEX, since the program's data is in slot 0. Windows gave this thread a block
+    // for slot 0, so the array has an entry for it.
     let block = unsafe { *array.add(index) };
     block
         .wrapping_add((template as usize).wrapping_sub(&raw const TLS_START as usize))
@@ -477,8 +480,7 @@ fn walk_inner() -> bool {
     unsafe { RtlCaptureContext(captured.as_mut_ptr()) };
     let context = captured.as_mut_ptr();
     let program = image_range(own_base());
-    // SAFETY: a null name asks for the module handle of the executable, which is retax. Nothing is read from a buffer.
-    let retax = image_range(unsafe { GetModuleHandleW(null()) } as usize);
+    let retax = image_range(retax_module());
     // The frames in the program before the first frame outside it, and that first frame.
     let mut inside: u32 = 0;
     let mut outside: Option<u64> = None;
@@ -517,8 +519,7 @@ fn walk_through_dll() -> bool {
     unsafe { RtlCaptureContext(captured.as_mut_ptr()) };
     let context = captured.as_mut_ptr();
     let program = image_range(own_base());
-    // SAFETY: as in `walk_inner`.
-    let retax = image_range(unsafe { GetModuleHandleW(null()) } as usize);
+    let retax = image_range(retax_module());
     // The address of a function of `upper`, as the import table gives it. It tells a frame of `upper` from any other.
     let upper_function = upper_call as *const () as u64;
     let mut seen_upper = false;
@@ -584,6 +585,27 @@ unsafe fn unwind(context: *mut Context) -> Option<u64> {
         )
     };
     Some(image_base)
+}
+
+/// The module of `retax_child.dll`, or null when it is not loaded.
+fn child_dll() -> *mut c_void {
+    // "retax_child.dll" in UTF-16, with its NUL.
+    static NAME: [u16; 16] = [
+        0x72, 0x65, 0x74, 0x61, 0x78, 0x5F, 0x63, 0x68, 0x69, 0x6C, 0x64, 0x2E, 0x64, 0x6C, 0x6C, 0,
+    ];
+    // SAFETY: the name is a NUL-terminated string that lives as long as the program.
+    unsafe { GetModuleHandleW(NAME.as_ptr()) }
+}
+
+/// The module whose code called the program: `retax_child.dll` under the host, and the executable otherwise.
+fn retax_module() -> usize {
+    let dll = child_dll();
+    if dll.is_null() {
+        // SAFETY: a null name asks for the module handle of the executable. Nothing is read from a buffer.
+        unsafe { GetModuleHandleW(null()) as usize }
+    } else {
+        dll as usize
+    }
 }
 
 /// The address where Windows loaded this image.

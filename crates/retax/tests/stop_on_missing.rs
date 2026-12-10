@@ -12,7 +12,7 @@ use std::process::{Command, Output, Stdio};
 use common::library::{EntrySpec, ExportSpec, TlsSpec, library};
 use common::{
     Import, assert_errors_then, assert_not_started, dll_spec, export, fresh_dir, names, program,
-    run_title, run_title_with, stderr, temp_folder, title_folder, write_file,
+    retax, run_title, run_title_with, stderr, temp_folder, title_folder, write_file,
 };
 
 /// The option that starts a program with missing functions and stops it at the first one it calls.
@@ -219,7 +219,7 @@ fn a_stop_is_recorded_when_stderr_cannot_be_written() {
     fs::create_dir(&run_folder).expect("create the run folder");
     let unwritable = File::open(&game).expect("open the program for reading");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_retax"))
+    let output = Command::new(retax())
         .arg("run-child")
         .arg(&run_folder)
         .arg(&game)

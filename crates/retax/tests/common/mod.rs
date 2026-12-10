@@ -9,9 +9,11 @@
 )]
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::OnceLock;
 
 use self::program::{put, put_directory, put_section};
 use library::{EntrySpec, ExportSpec, ImportSpec, LibrarySpec};
@@ -192,6 +194,44 @@ pub fn temp_folder(root: &Path) -> PathBuf {
     tmp
 }
 
+/// The path of `retax.exe`, with `retax_child.dll` built beside it. `cargo test` leaves a library's DLL in a folder
+/// of its own, so this builds the library into the folder of the exe, once per test program. The build has the
+/// profile of that folder, so a release test gets a release DLL. A DLL from an earlier build is rebuilt if its
+/// source changed.
+pub fn retax() -> &'static Path {
+    static RETAX: OnceLock<PathBuf> = OnceLock::new();
+    RETAX
+        .get_or_init(|| {
+            let exe = Path::new(env!("CARGO_BIN_EXE_retax"));
+            let folder = exe.parent().expect("retax.exe is in a folder");
+            let target = folder
+                .parent()
+                .expect("the folder of retax.exe is in a target folder");
+            let mut cargo = Command::new(env!("CARGO"));
+            cargo
+                .args(["build", "--locked", "-p", "retax", "--lib", "--target-dir"])
+                .arg(target);
+            if folder.file_name() == Some(OsStr::new("release")) {
+                cargo.arg("--release");
+            }
+            let output = cargo
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .output()
+                .expect("run cargo to build retax_child.dll");
+            assert!(
+                output.status.success(),
+                "building retax_child.dll failed:\n{}",
+                stderr(&output)
+            );
+            assert!(
+                folder.join("retax_child.dll").is_file(),
+                "retax_child.dll is not beside retax.exe"
+            );
+            exe.to_path_buf()
+        })
+        .as_path()
+}
+
 /// Runs `retax run <program>` from `current_dir`, with the temp folder set to `tmp`.
 pub fn run(current_dir: &Path, program: &Path, tmp: &Path) -> Output {
     run_with(current_dir, &[], program, tmp)
@@ -199,7 +239,7 @@ pub fn run(current_dir: &Path, program: &Path, tmp: &Path) -> Output {
 
 /// Runs `retax run` with `options` before `program`, from `current_dir`, with the temp folder set to `tmp`.
 pub fn run_with(current_dir: &Path, options: &[&str], program: &Path, tmp: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_retax"))
+    Command::new(retax())
         .arg("run")
         .args(options)
         .arg(program)

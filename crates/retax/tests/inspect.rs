@@ -26,7 +26,7 @@ fn mklink_path(path: &Path) -> String {
 }
 
 fn inspect(current_dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_retax"))
+    Command::new(common::retax())
         .arg("inspect")
         .args(args)
         .current_dir(current_dir)

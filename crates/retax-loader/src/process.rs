@@ -34,8 +34,8 @@ use crate::memory::Reservation;
 use crate::missing::{self, LoadOptions, StubBlock};
 use crate::modules::{FindLibrary, MAX_TOTAL_BYTES, Module, find_modules};
 use crate::threads::{
-    DllEntry, HelperTls, ModuleRoutines, TlsRoutine, forward_modules, load_helper, mark_started,
-    run_stop_routines, thread_events_open,
+    DllEntry, HelperTls, ModuleRoutines, TlsRoutine, check_slot_zero, forward_modules, load_helper,
+    mark_started, run_stop_routines, thread_events_open,
 };
 use crate::tls::tls_plan;
 
@@ -208,12 +208,15 @@ pub fn load_with_libraries(
 /// `load_with_libraries`, with `options`. With `stop_on_missing`, an import that nothing answers, of the program or of a
 /// DLL, from a library that is not beside the program, does not refuse the load: its slot gets a stand-in, which passes
 /// the message that `missing_stand_ins` gives for it to that function when the program calls it. An import that a DLL
-/// beside the program lacks is still refused.
+/// beside the program lacks is still refused. With `program_in_slot_zero`, the program is reserved at its preferred
+/// base, and a program with per-thread data gets 0 as its index and no helper DLL, once `check_slot_zero` has found its
+/// data in slot 0.
 ///
 /// # Errors
 ///
 /// The same as `load_with_libraries`, except that with `stop_on_missing` the imports that get a stand-in are not
-/// `MissingImports`.
+/// `MissingImports`. With `program_in_slot_zero`, also returns `Refused` if the program's preferred base is not a multiple
+/// of 64 KiB or is not free, and the refusals of `check_slot_zero`.
 pub fn load_with_options(
     program: &[u8],
     stand_ins: &[StandIn],
@@ -245,18 +248,23 @@ pub fn load_with_options(
         ));
     }
 
+    // The program is last in start order. In slot-zero mode it alone must be at its preferred base, so it is reserved
+    // before the stand-ins and the DLLs, which could otherwise take that address.
+    let in_slot_zero = options
+        .program_in_slot_zero
+        .then(|| set.modules.len().saturating_sub(1));
+    let program = in_slot_zero
+        .and(set.modules.last())
+        .map(reserve_at_preferred_base)
+        .transpose()?;
+
     // The list of stand-ins is complete only when no problem was found, so their block is made from here on.
     let stubs = (!names.is_empty())
         .then(|| StubBlock::new(names.len()))
         .transpose()?;
 
     // Every module is reserved before any is written, so each one's address is known when the import slots are made.
-    let mut reservations = Vec::with_capacity(set.modules.len());
-    for module in &set.modules {
-        let size = usize::try_from(module.pe.size_of_image)
-            .map_err(|_| in_module(&module.name, LoadError::OutOfBounds("image")))?;
-        reservations.push(Reservation::new(size).map_err(|error| in_module(&module.name, error))?);
-    }
+    let mut reservations = reserve_modules(&set.modules, program)?;
     let bases: Vec<usize> = reservations.iter().map(Reservation::address).collect();
 
     // Each module is laid out, whatever happened to the ones before it, so that every problem of every image is reported.
@@ -267,18 +275,19 @@ pub fn load_with_options(
         .iter()
         .zip(&checked)
         .zip(&pending)
-        .zip(&mut reservations);
-    for (((module, check), pending), reservation) in work {
+        .zip(&mut reservations)
+        .enumerate();
+    for (index, (((module, check), pending), reservation)) in work {
         let base = reservation.address();
         let outcome = make_slots(pending, &set.modules, &bases, stubs.as_ref()).and_then(|slots| {
             write_image(
-                &module.pe,
-                &module.bytes,
+                module,
                 &slots,
                 helper_folder,
                 &check.plan,
                 base,
                 reservation.bytes_mut(),
+                in_slot_zero == Some(index),
             )
         });
         match outcome {
@@ -465,6 +474,52 @@ fn images_over_total(sizes: impl IntoIterator<Item = u32>) -> bool {
         .into_iter()
         .try_fold(0u64, |total, size| total.checked_add(u64::from(size)));
     total.is_none_or(|total| total > MAX_TOTAL_BYTES)
+}
+
+/// Reserves the memory of `module` at its preferred base, which its image is laid out for.
+///
+/// # Errors
+///
+/// Returns the refusal, with the module's name in front, for a size or a base that is not an address, or for the refusals
+/// of `Reservation::at`.
+fn reserve_at_preferred_base(module: &Module<'_>) -> Result<Reservation, LoadError> {
+    let outside = |_| LoadError::OutOfBounds("image");
+    let size = usize::try_from(module.pe.size_of_image).map_err(outside);
+    let address = usize::try_from(module.pe.image_base).map_err(outside);
+    size.and_then(|size| Reservation::at(address?, size))
+        .map_err(|error| in_module(&module.name, error))
+}
+
+/// Reserves the memory of the modules in start order, each where Windows picks. `program` is the reservation of the last
+/// module, made by `reserve_at_preferred_base` before the stand-ins, or `None` if no module is at its preferred base. The
+/// last module is then not reserved again.
+///
+/// # Errors
+///
+/// Returns the first refusal, with a DLL's name in front: `OutOfBounds("image")` for a size that is not an address, and the
+/// refusals of `Reservation::new`. The reservations made before it are released.
+fn reserve_modules(
+    modules: &[Module<'_>],
+    program: Option<Reservation>,
+) -> Result<Vec<Reservation>, LoadError> {
+    let outside = |_| LoadError::OutOfBounds("image");
+    let others = if program.is_some() {
+        modules.len().saturating_sub(1)
+    } else {
+        modules.len()
+    };
+    let mut reservations = modules
+        .iter()
+        .take(others)
+        .map(|module| {
+            usize::try_from(module.pe.size_of_image)
+                .map_err(outside)
+                .and_then(Reservation::new)
+                .map_err(|error| in_module(&module.name, error))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    reservations.extend(program);
+    Ok(reservations)
 }
 
 /// Turns the targets of one module's imports into slots, now that every module has a base. The address of an export is its
@@ -816,19 +871,21 @@ pub fn quiet_crash_dialogs() {
     let _previous = unsafe { SetErrorMode(mode) };
 }
 
-/// The image steps of `load_with_libraries` for one module: it lays the module out from `file`, applies its relocations
-/// for `base`, writes its import `slots` and sets up its per-thread data. The exception table is read last, after the final
-/// write, so that it is checked against the bytes that Windows will read.
+/// The image steps of `load_with_libraries` for one module: it lays the module out from its file, applies its relocations
+/// for `base`, writes its import `slots` and sets up its per-thread data. With `slot_zero`, that data is in slot 0, so the
+/// module gets 0 as its index and no helper DLL. The exception table is read last, after the final write, so that it is
+/// checked against the bytes that Windows will read.
 fn write_image(
-    pe: &PeFile,
-    file: &[u8],
+    module: &Module<'_>,
     slots: &[Slot],
     helper_folder: &Path,
     plan: &[Protection],
     base: usize,
     image: &mut [u8],
+    slot_zero: bool,
 ) -> Result<Written, LoadError> {
-    layout(pe, file, image)?;
+    let pe = &module.pe;
+    layout(pe, &module.bytes, image)?;
     relocate(pe, image, base as u64)?;
     write_slots(image, slots)?;
     let mut routines = Vec::new();
@@ -844,9 +901,14 @@ fn write_image(
         for &rva in &tls.callback_rvas {
             check_executable(plan, rva, "the thread routine")?;
         }
-        let loaded = load_helper(helper_folder, &tls.template, tls.characteristics)?;
-        write_u32(image, tls.index_rva, loaded.slot())?;
-        helper = Some(loaded);
+        if slot_zero {
+            check_slot_zero(&tls.template)?;
+            write_u32(image, tls.index_rva, 0)?;
+        } else {
+            let loaded = load_helper(helper_folder, &tls.template, tls.characteristics)?;
+            write_u32(image, tls.index_rva, loaded.slot())?;
+            helper = Some(loaded);
+        }
         routines = tls.callback_rvas;
     }
     let exceptions = exception_table(pe, image, plan)?;

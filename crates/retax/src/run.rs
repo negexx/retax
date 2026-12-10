@@ -15,16 +15,20 @@ use std::time::Duration;
 
 use retax_gpu::DeviceChoice;
 use retax_loader::{
-    LoadError, LoadOptions, Loaded, end_now, load_with_options, quiet_crash_dialogs,
+    HOST_LOAD_FAILED, LoadError, LoadOptions, Loaded, TlsPlan, end_now, host_exe,
+    load_with_options, program_tls, quiet_crash_dialogs,
 };
 use retax_xmem::{AllocationHooks, HOOKS_EXPORT, HOOKS_LEN};
 
 use crate::inspect::{MAX_FILE_LEN, TOO_LARGE};
 use crate::stand_ins;
-use crate::{RunOptions, SOFTWARE_DEVICE, STOP_ON_MISSING};
+use crate::{CHILD_DLL, RunOptions, SOFTWARE_DEVICE, STOP_ON_MISSING};
 
 /// The file in the run folder where the child records what it did.
 const STATUS_FILE: &str = "status";
+
+/// The host program in the run folder, which the child runs in.
+const HOST_FILE: &str = "retax-host.exe";
 
 /// The most of the status file that is read. The child writes two short lines, so a longer file is cut here.
 const STATUS_LIMIT: u64 = 4096;
@@ -153,6 +157,14 @@ fn is_crash_code(code: u32) -> bool {
     code >= 0xC000_0000 || (0x8000_0001..=0x8000_0004).contains(&code)
 }
 
+/// Why `retax run` ends before the child reports a result. `NotStarted` is a reason that the parent finds for the program.
+/// It is printed, and then the program is reported as not started. `Error` is a failure of the run, printed as it is.
+#[derive(Debug, PartialEq, Eq)]
+enum Early {
+    NotStarted(String),
+    Error(String),
+}
+
 /// Runs `program` in a child process and reports how it ended. A program that is not a file, or that is in the temp
 /// folder, is reported before any child starts.
 pub fn run_parent(program: &Path, options: RunOptions) -> ExitCode {
@@ -166,9 +178,17 @@ pub fn run_parent(program: &Path, options: RunOptions) -> ExitCode {
         );
         return ExitCode::from(1);
     }
-    match run_in_folder(program, options) {
+    // The DLL is looked for before the run folder is made.
+    match child_dll()
+        .map_err(Early::Error)
+        .and_then(|dll| run_in_folder(program, &dll, options))
+    {
         Ok(outcome) => report(&outcome),
-        Err(message) => {
+        Err(Early::NotStarted(reason)) => {
+            eprintln!("error: {reason}");
+            report(&Outcome::NotLoaded)
+        }
+        Err(Early::Error(message)) => {
             eprintln!("error: {message}");
             ExitCode::from(1)
         }
@@ -194,16 +214,42 @@ fn in_temp_folder(program: &Path) -> bool {
     }
 }
 
+/// The DLL that holds the child's code, which is beside `retax.exe`. The path is not canonicalized, so it has no
+/// `\\?\` prefix.
+fn child_dll() -> Result<PathBuf, String> {
+    let exe = env::current_exe().map_err(|err| format!("cannot start the program: {err}"))?;
+    child_dll_beside(&exe)
+}
+
+/// The DLL beside `exe`, which is `retax.exe`. A DLL that is not there, or is not a file, is reported as missing. Any
+/// other error of the check is reported with its cause.
+fn child_dll_beside(exe: &Path) -> Result<PathBuf, String> {
+    let dll = exe.with_file_name(CHILD_DLL);
+    match fs::metadata(&dll) {
+        Ok(metadata) if metadata.is_file() => Ok(dll),
+        Err(err) if err.kind() != io::ErrorKind::NotFound => {
+            Err(format!("cannot read {CHILD_DLL}: {err}"))
+        }
+        _ => Err(format!("{CHILD_DLL} is missing beside retax.exe")),
+    }
+}
+
 /// Creates a run folder, runs the child in it, reads what the child recorded and removes the folder. The folder is
 /// removed even when the child cannot start, so no run leaves one behind.
-fn run_in_folder(program: &Path, options: RunOptions) -> Result<Outcome, String> {
-    let folder = create_run_folder()?;
-    let child = run_child_process(&folder, program, options);
+fn run_in_folder(program: &Path, dll: &Path, options: RunOptions) -> Result<Outcome, Early> {
+    let folder = create_run_folder().map_err(Early::Error)?;
+    let child = run_child_process(&folder, program, dll, options);
     let status = File::open(folder.join(STATUS_FILE)).map_or_default(read_status);
     let removed = remove_run_folder(&folder);
-    let code = child.map_err(|err| format!("cannot start the program: {err}"))?;
+    let code = child?;
     if !removed {
-        return Err("cannot remove the run folder".to_string());
+        return Err(Early::Error("cannot remove the run folder".to_string()));
+    }
+    // A host that could not load the DLL ends before the child's code runs, so nothing says that the program loaded.
+    if !status.lines().any(|line| line == "loaded")
+        && code.map(i32::cast_unsigned) == Some(HOST_LOAD_FAILED)
+    {
+        return Err(Early::Error(format!("cannot load {CHILD_DLL}")));
     }
     Ok(classify(&status, code))
 }
@@ -240,17 +286,58 @@ fn child_args(folder: &Path, program: &Path, options: RunOptions) -> Vec<OsStrin
     args
 }
 
-/// Starts `retax run-child` on `program` with `folder` as its run folder, and waits for it. Returns its exit code. A
-/// child with no exit code gives `None`, which `classify` reads as a crash.
+/// Writes the host program for `program` into `folder`, starts it with the `run-child` arguments and `folder` as the run
+/// folder, and waits for it. Returns its exit code. A child with no exit code gives `None`, which `classify` reads as a
+/// crash.
 fn run_child_process(
     folder: &Path,
     program: &Path,
+    dll: &Path,
     options: RunOptions,
-) -> io::Result<Option<i32>> {
-    let status = Command::new(env::current_exe()?)
+) -> Result<Option<i32>, Early> {
+    let host = write_host(folder, program, dll)?;
+    // The host inherits the error mode, so that a DLL that Windows cannot load raises no box.
+    quiet_crash_dialogs();
+    let status = Command::new(host)
         .args(child_args(folder, program, options))
-        .status()?;
+        .status()
+        .map_err(|err| Early::Error(format!("cannot start the program: {err}")))?;
     Ok(status.code())
+}
+
+/// Writes the host program into `folder` and returns its path. The host holds the per-thread data of `program` and loads
+/// `dll`. A program that cannot be read, or whose image cannot be allocated, is not started, and the error gives the
+/// reason. A program that fails any other check gets a host without per-thread data, and the child then reports why the
+/// program is refused.
+fn write_host(folder: &Path, program: &Path, dll: &Path) -> Result<PathBuf, Early> {
+    let plan = host_plan(program)?;
+    let cannot_write =
+        |err: &dyn Display| Early::Error(format!("cannot write the host program: {err}"));
+    let bytes = host_exe(plan.as_ref(), dll).map_err(|err| cannot_write(&err))?;
+    let host = folder.join(HOST_FILE);
+    // The file is closed at the end of this statement. Windows does not start a file that is open for writing.
+    File::create_new(&host)
+        .and_then(|mut file| file.write_all(&bytes))
+        .map_err(|err| cannot_write(&err))?;
+    Ok(host)
+}
+
+/// The per-thread data of `program` for its host, as `program_tls` gives it. The parent reads the program as the child
+/// does, so a program that cannot be read gives the same reason.
+fn host_plan(program: &Path) -> Result<Option<TlsPlan>, Early> {
+    let bytes = read_program(program).map_err(Early::NotStarted)?;
+    plan_for_host(program_tls(&bytes))
+}
+
+/// What the parent does with the result of `program_tls`. A failed allocation is the parent's own failure, so the parent
+/// reports it. Every other error is left to the child, which reports it as before, and the host then has no per-thread
+/// data.
+fn plan_for_host(planned: Result<Option<TlsPlan>, LoadError>) -> Result<Option<TlsPlan>, Early> {
+    match planned {
+        Ok(plan) => Ok(plan),
+        Err(LoadError::NoMemory) => Err(Early::NotStarted(LoadError::NoMemory.to_string())),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Removes the run folder, trying up to `REMOVE_TRIES` times. Returns false if it is still there after the last try.
@@ -308,19 +395,20 @@ fn report(outcome: &Outcome) -> ExitCode {
 /// point, such as a DLL's start routine that reports failure; in the second case it first writes `not started`. It exits
 /// with 1 for any other failure, with `STOP_EXIT` when `stop_program` stops the program and writes its line, and with
 /// `UNRECORDED_STOP` when it stops the program and cannot write that line. With the software device option, the
-/// graphics device is Windows' software device.
-pub fn run_child(folder: &Path, program: &Path, options: RunOptions) -> ExitCode {
+/// graphics device is Windows' software device. With `in_slot_zero`, the program's per-thread data is in slot 0, which
+/// needs this process's executable to be the host program that holds that data.
+pub fn run_child(folder: &Path, program: &Path, options: RunOptions, in_slot_zero: bool) -> u8 {
     quiet_crash_dialogs();
     if options.software_device {
         retax_gpu::set_device_choice(DeviceChoice::Software);
     }
-    match child_steps(folder, program, options) {
-        Ok(()) => ExitCode::SUCCESS,
+    match child_steps(folder, program, options, in_slot_zero) {
+        Ok(()) => 0,
         Err(stop) => {
             for line in stop.text.lines() {
                 eprintln!("error: {line}");
             }
-            ExitCode::from(stop.code)
+            stop.code
         }
     }
 }
@@ -333,7 +421,12 @@ struct Stop {
 
 /// The child's steps, in order. The status file is created before the program is read, and `loaded` is written before the
 /// program runs. So a program runs only when the parent can see that it loaded.
-fn child_steps(folder: &Path, program: &Path, options: RunOptions) -> Result<(), Stop> {
+fn child_steps(
+    folder: &Path,
+    program: &Path,
+    options: RunOptions,
+    in_slot_zero: bool,
+) -> Result<(), Stop> {
     let mut status = File::create_new(folder.join(STATUS_FILE)).map_err(|err| Stop {
         code: 1,
         text: format!("cannot create the status file: {err}"),
@@ -350,7 +443,8 @@ fn child_steps(folder: &Path, program: &Path, options: RunOptions) -> Result<(),
     // The graphics stops end the run in the same way, so they call `stop_program` too. The hook is set before the
     // program loads.
     retax_gpu::set_stop_hook(stop_program);
-    let loaded = load_program(program, folder, options).map_err(|text| Stop { code: 3, text })?;
+    let loaded = load_program(program, folder, options, in_slot_zero)
+        .map_err(|text| Stop { code: 3, text })?;
     record(&mut status, "loaded")?;
     let returned = returned_or_not_started(&mut status, run_program(loaded))?;
     record(&mut status, format!("returned {returned}"))?;
@@ -389,20 +483,34 @@ fn run_program(loaded: Loaded) -> Result<u32, LoadError> {
     unsafe { loaded.run() }
 }
 
+/// The bytes of `program`, which the parent and the child both read. The error is the reason for the refusal, with one
+/// line.
+fn read_program(program: &Path) -> Result<Vec<u8>, String> {
+    let file = File::open(program).map_err(|err| format!("cannot read the program: {err}"))?;
+    read_limited(file, 0, MAX_FILE_LEN, "program")
+}
+
 /// Reads the program and loads it with the stand-ins and the DLLs beside it. The helper DLLs of the modules that need
 /// one go into `folder`. With `--stop-on-missing`, each import that nothing answers gets a stand-in, which calls
 /// `stop_program` when the program calls it. The loaded program's allocation hooks are then given to `xmem.dll`. The
 /// error is the text to print, which has one line for each problem.
-fn load_program(program: &Path, folder: &Path, options: RunOptions) -> Result<Loaded, String> {
-    let file = File::open(program).map_err(|err| format!("cannot read the program: {err}"))?;
-    let bytes = read_limited(file, 0, MAX_FILE_LEN, "program")?;
+fn load_program(
+    program: &Path,
+    folder: &Path,
+    options: RunOptions,
+    in_slot_zero: bool,
+) -> Result<Loaded, String> {
+    let bytes = read_program(program)?;
     // A name that is not Unicode can equal no import name, so the empty name serves for it.
     let name = program.file_name().and_then(OsStr::to_str);
     let mut find = beside_finder(program_folder(program), name.unwrap_or_default());
     let stop_on_missing = options
         .stop_on_missing
         .then_some(stop_program as fn(&str) -> !);
-    let load = LoadOptions { stop_on_missing };
+    let load = LoadOptions {
+        stop_on_missing,
+        program_in_slot_zero: in_slot_zero,
+    };
     let loaded = load_with_options(&bytes, &stand_ins::table(), &mut find, folder, load)
         .map_err(|err| err.to_string())?;
     install_xmem(&loaded)?;
@@ -1530,5 +1638,70 @@ mod tests {
             "{bad:?}"
         );
         assert_eq!(good, Ok(Some(b"a".to_vec())));
+    }
+
+    #[test]
+    fn a_missing_child_dll_keeps_its_message() {
+        let folder = scratch_dir("child_dll_missing");
+
+        assert_eq!(
+            child_dll_beside(&folder.join("retax.exe")),
+            Err("retax_child.dll is missing beside retax.exe".to_string())
+        );
+    }
+
+    #[test]
+    fn a_child_dll_that_cannot_be_checked_is_reported_with_its_cause() {
+        // A NUL in the path makes the check fail with a reason other than "not found".
+        let bad = child_dll_beside(Path::new("bad\0folder/retax.exe"));
+
+        assert!(
+            matches!(&bad, Err(reason) if reason.starts_with("cannot read retax_child.dll: ")),
+            "{bad:?}"
+        );
+    }
+
+    #[test]
+    fn a_program_that_cannot_be_opened_gets_no_host_and_its_reason() {
+        // The parent gives the reason, so no host is written and the child is not started.
+        let folder = scratch_dir("host_unopened");
+        let missing = folder.join("missing.exe");
+        let reason = format!(
+            "cannot read the program: {}",
+            File::open(&missing).expect_err("the program is missing")
+        );
+
+        let host = write_host(&folder, &missing, &folder.join(CHILD_DLL));
+
+        assert_eq!(host, Err(Early::NotStarted(reason)));
+        assert!(!folder.join(HOST_FILE).exists(), "a host was written");
+    }
+
+    #[test]
+    fn a_program_that_is_not_a_program_gets_a_host_for_the_child_to_refuse() {
+        // A parse error is left to the child, which reports it. The host is written without per-thread data.
+        let folder = scratch_dir("host_unparsed");
+        let program = folder.join("program.exe");
+        fs::write(&program, b"not a program").expect("write the program");
+
+        let host = write_host(&folder, &program, &folder.join(CHILD_DLL));
+
+        assert_eq!(host, Ok(folder.join(HOST_FILE)));
+    }
+
+    #[test]
+    fn only_a_failed_allocation_stops_the_parent_among_the_program_errors() {
+        // The parent stops for the memory, and leaves every other error to the child, which reports it as before.
+        assert_eq!(
+            plan_for_host(Err(LoadError::NoMemory)),
+            Err(Early::NotStarted(LoadError::NoMemory.to_string()))
+        );
+        let others = [
+            LoadError::Refused("the program is a DLL".to_string()),
+            LoadError::OutOfBounds("headers"),
+        ];
+        for error in others {
+            assert_eq!(plan_for_host(Err(error)), Ok(None));
+        }
     }
 }

@@ -8,6 +8,7 @@
 
 mod checks;
 mod error;
+mod host;
 mod image;
 mod imports;
 mod memory;
@@ -20,6 +21,9 @@ mod tls;
 
 pub use checks::{MAX_IMAGE_SIZE, check_library, check_supported, entry_rva, library_entry_rva};
 pub use error::LoadError;
+pub use host::{
+    HOST_EXPORT, HOST_IMAGE_BASE, HOST_LOAD_FAILED, HOST_STACK_RESERVE, host_exe, program_tls,
+};
 pub use image::{Protection, exception_table, layout, protection_plan, relocate};
 pub use imports::{
     Slot, StandIn, Symbol, missing_stand_ins, resolve_imports, resolve_libraries, system_resolver,
