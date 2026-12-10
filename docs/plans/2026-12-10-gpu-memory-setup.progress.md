@@ -59,4 +59,8 @@ Step 9: the card test was run whole on 2026-12-10, with the owner's go-ahead; ev
 Step 9: ruling 8 gives "copy": pages-row did not pass either way. ADR 0007 is proposed until the owner approves it in the pull request.
 Step 9: in page-unmap-open Windows refused the unmap while the heap was open (error 87), so the card never read an unmapped page. No extra run was added: page-remap makes the same steps with the heap released first and unmaps.
 Step 9: review skipped — documents only; the branch review reads them.
-Step 9: open: the owner runs their own program with --stop-on-missing.
+Step 9: the owner check is closed; nothing about it is recorded here.
+Extra step: complete (commits 7b5d8e1 and 8f40cbc, check: bash .github/scripts/test-check-roadmap.sh -> 12 cases pass). Review: no blockers; two majors. No committed test for the check: fixed in 8f40cbc and re-reviewed. Slice 6 listed as done: ruled below.
+Ruling: the roadmap lists slice 6 as done before it merges — the slice's own pull request is what marks it done, and the number is added once the pull request exists — if wrong, one line changes.
+Extra step: ci.yml was not parsed by a YAML tool and has not run; the first run on the pull request is its first check.
+Extra step: minor, no case pins the three-dot range (a spec removed on the base after the branch point). Minor, the roadmap commit mixes a docs and a CI change; split by type before the first push.
