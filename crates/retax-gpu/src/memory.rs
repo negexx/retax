@@ -44,7 +44,7 @@ pub(crate) unsafe extern "system" fn configure_virtual_memory(settings: *const c
 
 #[cfg(test)]
 mod tests {
-    use super::{SETTINGS_LEN, check_settings};
+    use super::{S_OK, SETTINGS_LEN, check_settings, configure_virtual_memory};
 
     #[test]
     fn zero_settings_are_accepted() {
@@ -70,5 +70,19 @@ mod tests {
                 ))
             );
         }
+    }
+
+    #[test]
+    fn a_successful_call_changes_no_byte() {
+        // Bytes 4 to 7 hold a value, and the 8 bytes after the structure hold another. The call must leave all of them.
+        let mut memory = [0_u8; SETTINGS_LEN + 8];
+        memory[4..8].fill(0xAB);
+        memory[SETTINGS_LEN..].fill(0xCD);
+        let before = memory;
+        // SAFETY: `memory` holds the 32-byte structure and the 8 bytes after it, all initialized, and nothing writes them
+        // during the call.
+        let result = unsafe { configure_virtual_memory(memory.as_ptr().cast()) };
+        assert_eq!(result, S_OK);
+        assert_eq!(memory, before);
     }
 }
