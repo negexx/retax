@@ -225,8 +225,14 @@ pub(crate) unsafe fn check_interface(riid: *const GUID, accepted: &[GUID], metho
 pub(crate) unsafe extern "system" fn add_ref(this: *mut Header) -> u32 {
     // SAFETY: the caller gives a live object. Only the counter is borrowed, and it is atomic.
     let refs = unsafe { &(*this).refs };
-    // Relaxed is enough: the caller already holds a reference, so nothing can free the block meanwhile.
-    refs.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+    // Relaxed is enough: the caller already holds a reference, so nothing can free the block meanwhile. The count
+    // stops at `u32::MAX` instead of wrapping, so a wrapped count cannot free the block while references remain.
+    match refs.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+        count.checked_add(1)
+    }) {
+        Ok(before) => before.wrapping_add(1),
+        Err(saturated) => saturated,
+    }
 }
 
 /// Position 2 of every kind: gives a reference back, frees the object with the last one and gives the new count.
@@ -239,17 +245,25 @@ pub(crate) unsafe extern "system" fn add_ref(this: *mut Header) -> u32 {
 pub(crate) unsafe extern "system" fn release(this: *mut Header) -> u32 {
     // SAFETY: the caller gives a live object. Only the counter is borrowed, and it is atomic.
     let refs = unsafe { &(*this).refs };
-    // Release, so that what this thread did with the object is visible to the thread that frees it.
-    let before = refs.fetch_sub(1, Ordering::Release);
-    if before == 1 {
-        // Acquire, to see what every other thread did before giving its reference back.
-        fence(Ordering::Acquire);
-        // SAFETY: this was the last reference, so no other thread uses the block, and it is still allocated.
-        let free = unsafe { (*this).free };
-        // SAFETY: `free` is the function `wrap` stored for this block's type, and nothing uses `this` afterwards.
-        unsafe { free(this) };
+    // Release, so that what this thread did with the object is visible to the thread that frees it. A count at
+    // `u32::MAX` is not taken down, so an object whose count saturated is never freed.
+    match refs.try_update(Ordering::Release, Ordering::Relaxed, |count| {
+        (count != u32::MAX).then_some(count.wrapping_sub(1))
+    }) {
+        Ok(before) => {
+            if before == 1 {
+                // Acquire, to see what every other thread did before giving its reference back.
+                fence(Ordering::Acquire);
+                // SAFETY: this was the last reference, so no other thread uses the block, and it is still allocated.
+                let free = unsafe { (*this).free };
+                // SAFETY: `free` is the function `wrap` stored for this block's type, and nothing uses `this` afterwards.
+                unsafe { free(this) };
+            }
+            before.wrapping_sub(1)
+        }
+        // The count was at `u32::MAX`, so nothing was given back and nothing is freed.
+        Err(saturated) => saturated,
     }
-    before.wrapping_sub(1)
 }
 
 /// The kind of `object` if it is a live object that `wrap` made, and `None` otherwise. Any pointer may be given: one
@@ -305,5 +319,37 @@ mod tests {
         // SAFETY: the test holds the only reference, and does not use `object` after giving it back.
         assert_eq!(unsafe { release(object) }, 0);
         assert!(!live().contains(&address));
+    }
+
+    /// Sets the count of `object`, which the test holds alone.
+    fn set_count(object: *mut Header, count: u32) {
+        // SAFETY: the test holds the only reference, so nothing else reads or writes the count while this runs.
+        unsafe { &*object }.refs.store(count, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_reference_taken_at_the_largest_count_leaves_it_there() {
+        if in_child("object::tests::a_reference_taken_at_the_largest_count_leaves_it_there") {
+            return;
+        }
+        let object = wrap(Kind::Fence, ()).cast::<Header>();
+        set_count(object, u32::MAX);
+        // SAFETY: the test holds a reference, so `object` is live.
+        assert_eq!(unsafe { add_ref(object) }, u32::MAX);
+        // SAFETY: the test holds a reference, so `object` is live.
+        assert_eq!(unsafe { &*object }.refs.load(Ordering::Relaxed), u32::MAX);
+    }
+
+    #[test]
+    fn a_release_at_the_largest_count_keeps_it_and_never_frees() {
+        if in_child("object::tests::a_release_at_the_largest_count_keeps_it_and_never_frees") {
+            return;
+        }
+        let object = wrap(Kind::Fence, ()).cast::<Header>();
+        let address = object.addr();
+        set_count(object, u32::MAX);
+        // SAFETY: the test holds a reference, so `object` is live; at the largest count the release does not free it.
+        assert_eq!(unsafe { release(object) }, u32::MAX);
+        assert!(live().contains(&address));
     }
 }

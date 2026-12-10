@@ -272,6 +272,10 @@ fn print_and_exit_with_5(message: &str) -> ! {
     process::exit(5);
 }
 
+fn panic_in_hook(message: &str) -> ! {
+    panic!("the hook panics on: {message}");
+}
+
 #[test]
 #[allow(
     clippy::too_many_lines,
@@ -454,6 +458,12 @@ fn child() {
                 )
             };
         }
+        "position 17 with a panicking hook" => {
+            set_stop_hook(panic_in_hook);
+            let device = create(&ID3D12Device::IID);
+            // SAFETY: `device` is the live object.
+            unsafe { method(device, 17)(device) };
+        }
         other => panic!("unknown case {other}"),
     }
 }
@@ -521,6 +531,14 @@ fn a_stop_calls_the_hook_when_one_is_set() {
     let (code, stderr) = run_child("position 17 with a hook");
     assert_eq!(code, Some(5), "{stderr}");
     assert_eq!(stderr, "hook: device method 17 is not implemented\n");
+}
+
+#[test]
+fn a_stop_whose_hook_panics_still_prints_and_exits_with_4() {
+    assert_stops(
+        "position 17 with a panicking hook",
+        "error: device method 17 is not implemented\n",
+    );
 }
 
 #[test]
