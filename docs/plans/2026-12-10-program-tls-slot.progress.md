@@ -11,3 +11,8 @@ Step 2: ctx7 /rust-lang/rust, for `catch_unwind` and a panic leaving an `extern`
 Step 2: complete (commits 5ab0c49..3d79349, check: cargo test -p retax after cargo clean -p retax -> pass; review: no blockers or majors)
 Step 2 minors, folded into step 5: `tests/inspect.rs` should use `retax()`; `retax_child_main` should keep its `eprintln!` arms inside `catch_unwind`; `main.rs` should have `#![deny(unsafe_code)]`.
 Step 3: implementer sonnet — unsafe code
+Ruling: `check_slot_zero` refuses a host whose zero fill is not 0 — the host retax writes folds the fill into the data, so every byte read is then data Windows copied — a host with a fill would be refused, and retax writes none.
+Ruling: the program's address is reserved before the stub block and the DLLs — retax's own allocations cannot then take it — none known.
+Step 3: review found two majors (untested refusals; untested success path); the fix goes to a Haiku implementer.
+Step 3: complete (commits 22fa031..2508003, check: cargo test -p retax-loader and workspace clippy -> pass; review: no blockers, both majors answered)
+Step 3 M2 deferred to step 5: no test process can pass the slot-0 comparison, because a Rust program's own per-thread data changes as it runs. The host runs no code that uses slot 0. Step 5 proves the success branch end to end under `retax run`, and its implementer must break the branch once to see that test fail.
