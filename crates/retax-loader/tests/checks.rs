@@ -64,6 +64,7 @@ fn export_at(rva: u32) -> Exports {
             rva,
             names: Vec::new(),
         }],
+        empty_names: Vec::new(),
     }
 }
 

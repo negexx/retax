@@ -1,5 +1,5 @@
-//! `Loaded::read_program_export` reads an export of the loaded program from its memory, and `Loaded::is_program_code`
-//! tells whether an address is in the program's own code.
+//! `Loaded::read_program_export` reads an export of the loaded program from its memory, and refuses a name that points
+//! nowhere. `Loaded::is_program_code` tells whether an address is in the program's own code.
 //!
 //! A process holds one loaded program, so this file loads once, and its one test makes every check on that load. None of
 //! the program's code is run.
@@ -41,6 +41,15 @@ fn program() -> Vec<u8> {
                 ordinal: 2,
                 target: "x.Func".to_string(),
             },
+            // Two slots at RVA 0. The name `zq` becomes `f` below, so `f` has a second export after the real one.
+            ExportSpec::Empty {
+                name: "zq".to_string(),
+                ordinal: 3,
+            },
+            ExportSpec::Empty {
+                name: "h".to_string(),
+                ordinal: 4,
+            },
         ],
         imports: vec![(
             "mid.dll".to_string(),
@@ -51,6 +60,17 @@ fn program() -> Vec<u8> {
         exceptions: false,
     };
     let mut bytes = library(&spec);
+    // The name `zq` is in the file once, in the export name table. Changing it to `f` gives `f` a second export, as
+    // duplicate_export.rs does with `g`. The NUL that ends `zq` also ends `f`.
+    let places: Vec<usize> = bytes
+        .windows(3)
+        .enumerate()
+        .filter(|(_, window)| *window == b"zq\0")
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(places.len(), 1, "the name zq is in the file once");
+    let at = *places.first().expect("the name zq is in the file");
+    put(&mut bytes, at, b"f\0");
     // The same file with the DLL flag cleared is a program.
     put(
         &mut bytes,
@@ -118,6 +138,12 @@ fn a_loaded_programs_export_is_read_and_only_its_own_code_is_code() {
         read("g", 6),
         Err(LoadError::Refused(
             "the export g is a forwarder".to_string()
+        ))
+    );
+    assert_eq!(
+        read("h", F_CODE.len()),
+        Err(LoadError::Refused(
+            "the export h points nowhere".to_string()
         ))
     );
 

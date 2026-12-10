@@ -19,6 +19,8 @@ pub struct Exports {
     pub name: String,
     pub ordinal_base: u32,
     pub functions: Vec<Export>,
+    /// The names that select a function slot whose RVA is 0. Such a slot points nowhere, so it is not in `functions`.
+    pub empty_names: Vec<String>,
 }
 
 /// One exported function. `names` lists every name that selects it, in name-table order. It is empty
@@ -86,6 +88,7 @@ pub(crate) fn read_exports(pe: &PeFile, view: &mut View<'_>) -> Result<Option<Ex
             "export function",
         )?;
         let rva = view.u32_at(at, "export function")?;
+        // A slot at RVA 0 is not a function. Its names stay in `names`, and are kept below.
         if rva == 0 {
             continue;
         }
@@ -98,10 +101,12 @@ pub(crate) fn read_exports(pe: &PeFile, view: &mut View<'_>) -> Result<Option<Ex
             names: names.remove(&index).unwrap_or_default(),
         });
     }
+    let empty_names = names.into_values().flatten().collect();
     Ok(Some(Exports {
         name,
         ordinal_base,
         functions,
+        empty_names,
     }))
 }
 

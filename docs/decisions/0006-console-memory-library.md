@@ -26,7 +26,7 @@ A real program imports console libraries that a PC does not have, so `retax run`
 ### Hooks
 
 - After loading, and before the `loaded` line, the command reads the program's `__XMemAllocationHooks__` export. It is 16 bytes: the allocate address, then the free address, each a little-endian 64-bit value. The read happens once for every program, whether or not the program imports `xmem.dll`.
-- The export must be named and must not be a forwarder. Its bytes must lie in readable memory of the program's own image, inside `SizeOfImage`. An export at RVA 0 is dropped by the PE parser, so it reads as no export: the program has no hooks, and it is not refused.
+- The export must be named and must not be a forwarder. Its bytes must lie in readable memory of the program's own image, inside `SizeOfImage`. An export at RVA 0 points nowhere, so the load is refused, as a forwarder is. A real export of the same name still wins.
 - Both addresses zero means no hooks. Exactly one zero is refused. A non-zero address must be executable code of the program's own image. Code of a DLL does not count.
 - If two exports share the name, the first one counts.
 - A refusal is load text, with exit code 3 and no `loaded` line.

@@ -107,8 +107,8 @@ pub struct Loaded {
     /// The indices into `modules` of the DLLs, in the order they were found, which is the order in which Windows was seen
     /// to give a new thread's attach event.
     attach_order: Vec<usize>,
-    /// The program's named exports: each name's RVA, or `None` for a forwarder.
-    program_exports: HashMap<String, Option<u32>>,
+    /// The program's named exports, with what each name selects.
+    program_exports: HashMap<String, NamedExport>,
     /// The program's `SizeOfImage`.
     program_size: u32,
 }
@@ -326,14 +326,33 @@ pub fn load_with_options(
     })
 }
 
-/// The named exports of `pe`: each name's RVA, or `None` for a forwarder. If two exports share a name, the first counts.
-fn named_exports(pe: &PeFile) -> HashMap<String, Option<u32>> {
+/// What a name of the program's exports selects.
+#[derive(Clone, Copy, Debug)]
+enum NamedExport {
+    /// A function at this RVA.
+    Code(u32),
+    /// A forwarder.
+    Forwarder,
+    /// A function slot whose RVA is 0, which points nowhere.
+    Nowhere,
+}
+
+/// The named exports of `pe`. If two exports share a name, the first counts, and a real export wins over a name that
+/// points nowhere.
+fn named_exports(pe: &PeFile) -> HashMap<String, NamedExport> {
     let mut named = HashMap::new();
     for function in pe.exports.iter().flat_map(|table| &table.functions) {
-        let rva = (!is_forwarder(pe, function.rva)).then_some(function.rva);
+        let export = if is_forwarder(pe, function.rva) {
+            NamedExport::Forwarder
+        } else {
+            NamedExport::Code(function.rva)
+        };
         for name in &function.names {
-            named.entry(name.clone()).or_insert(rva);
+            named.entry(name.clone()).or_insert(export);
         }
+    }
+    for name in pe.exports.iter().flat_map(|table| &table.empty_names) {
+        named.entry(name.clone()).or_insert(NamedExport::Nowhere);
     }
     named
 }
@@ -619,8 +638,9 @@ impl Loaded {
     ///
     /// # Errors
     ///
-    /// Returns `Refused` if no program is loaded, if the export is a forwarder, or if a byte of the range is in memory
-    /// that cannot be read. Returns `OutOfBounds("export")` if the range does not end inside the program's image.
+    /// Returns `Refused` if no program is loaded, if the export is a forwarder or points nowhere, or if a byte of the range
+    /// is in memory that cannot be read. Returns `OutOfBounds("export")` if the range does not end inside the program's
+    /// image.
     pub fn read_program_export(
         &self,
         name: &str,
@@ -633,8 +653,19 @@ impl Loaded {
         let Some(&found) = self.program_exports.get(name) else {
             return Ok(None);
         };
-        let rva =
-            found.ok_or_else(|| LoadError::Refused(format!("the export {name} is a forwarder")))?;
+        let rva = match found {
+            NamedExport::Code(rva) => rva,
+            NamedExport::Forwarder => {
+                return Err(LoadError::Refused(format!(
+                    "the export {name} is a forwarder"
+                )));
+            }
+            NamedExport::Nowhere => {
+                return Err(LoadError::Refused(format!(
+                    "the export {name} points nowhere"
+                )));
+            }
+        };
         let outside = || LoadError::OutOfBounds("export");
         let start = u64::from(rva);
         let end = u64::try_from(len)
