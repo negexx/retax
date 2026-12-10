@@ -51,3 +51,7 @@ Step 8: re-review of the fixes: both blockers fixed; two majors left (a map call
 Ruling: the pages-row output names the call in each line, one more control opens a single page of the row, and copy_polled returns a Result — these differ from the wording of plan steps 7 and 8; the reviews asked for them — cost if wrong: labels only.
 Step 8: recorded beyond the plan: an "unmap" line and a skipped second pass in page-remap, store fences after every CPU write the card then reads, a device line in pages-row.
 Step 8: minor, to step 9: ADR 0007 notes that releasing after "device removed" assumes the card has stopped using the objects.
+Found, not from this branch: a_program_without_hooks_passes_all_its_checks sometimes returns 13 (the two-thread check) when its test group runs in parallel — 12 of 300 group runs on main at 0b5c9eb, 20 of 300 here (more tests in the group). Proposed as its own task.
+Step 8: complete (commits 9fc9117..55ff0cc with the card test fixes, check: workspace test, clippy, fmt, pages-row and page-remap -> pass; page-unmap-open not run before step 9).
+Step 8: the last fix (30 lines, 55ff0cc) was re-reviewed by the orchestrator reading the diff, not by the reviewer agent.
+Steps 7 and 8: complete.
