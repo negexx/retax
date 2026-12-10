@@ -2,7 +2,7 @@
 //! message that its stand-in prints when the program calls it, and `stub_bytes` gives the 16 bytes of the stand-in.
 //! `StubBlock` holds the stand-ins of one load in memory, and each of them jumps to `missing_called`.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use windows_sys::Win32::System::Memory::PAGE_EXECUTE_READ;
 
@@ -18,21 +18,26 @@ pub(crate) const STUB_LEN: usize = 16;
 const JUMP_END: usize = 11;
 
 /// An import that nothing answers, and that gets a stand-in: its library and symbol, and the module that imports it.
+/// Imports from one library share its name, and imports from one module share its name. Each keeps only its symbol.
 pub(crate) struct MissingName {
     /// The import name of the module that imports the function, escaped, or empty for the program.
-    pub(crate) importer: String,
-    /// The library and symbol, as `missing_line` writes them, such as `xmem.dll XMemVirtualQuery` or `k.dll ordinal 3`.
-    pub(crate) line: String,
+    pub(crate) importer: Arc<str>,
+    /// The library's name, escaped, such as `xmem.dll` or `k.dll`.
+    pub(crate) library: Arc<str>,
+    /// The symbol: the name, escaped, or `ordinal {n}`.
+    pub(crate) symbol: String,
 }
 
 impl MissingName {
     /// The message that the stand-in prints when it is called: `the program called a missing function: {line}` for the
-    /// program, and `{importer} called a missing function: {line}` for a DLL.
+    /// program, and `{importer} called a missing function: {line}` for a DLL. The line is the library and the symbol,
+    /// as `missing_line` writes them, such as `xmem.dll XMemVirtualQuery` or `k.dll ordinal 3`.
     pub(crate) fn message(&self) -> String {
+        let line = format!("{} {}", self.library, self.symbol);
         if self.importer.is_empty() {
-            format!("the program called a missing function: {}", self.line)
+            format!("the program called a missing function: {line}")
         } else {
-            format!("{} called a missing function: {}", self.importer, self.line)
+            format!("{} called a missing function: {line}", self.importer)
         }
     }
 }
@@ -169,7 +174,7 @@ extern "system" fn missing_called(index: u32) -> ! {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::PoisonError;
+    use std::sync::{Arc, PoisonError};
 
     use super::{MissingName, STUB_LEN, StubBlock, missing_called, stub_bytes};
     use crate::memory::RESERVING;
@@ -244,16 +249,18 @@ mod tests {
     #[test]
     fn a_message_names_the_program_or_the_dll_that_imports_the_function() {
         let program = MissingName {
-            importer: String::new(),
-            line: "xmem.dll XMemVirtualQuery".to_string(),
+            importer: Arc::from(""),
+            library: Arc::from("xmem.dll"),
+            symbol: "XMemVirtualQuery".to_string(),
         };
         assert_eq!(
             program.message(),
             "the program called a missing function: xmem.dll XMemVirtualQuery"
         );
         let dll = MissingName {
-            importer: "mid.dll".to_string(),
-            line: "x.dll ordinal 3".to_string(),
+            importer: Arc::from("mid.dll"),
+            library: Arc::from("x.dll"),
+            symbol: "ordinal 3".to_string(),
         };
         assert_eq!(
             dll.message(),

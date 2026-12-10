@@ -13,6 +13,7 @@ use std::ops::Range;
 use std::ptr::{
     null_mut, with_exposed_provenance, with_exposed_provenance_mut, without_provenance,
 };
+use std::sync::Arc;
 
 use retax_pe::{ImportEntry, ImportLibrary, PeFile, parse};
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
@@ -201,8 +202,8 @@ enum Answer {
 /// `exports` holds the `ExportMap` of each module of `set`, in the same order. `importer` is the escaped name of the
 /// module with the parse `pe`, or empty for the program. With `missing` as `None`, an import that a stand-in and `system`
 /// both leave unanswered is missing, as above. With `Some(list)`, it is not: it gets `Target::Missing`, with the index
-/// that its `MissingName` has in `list`, which is pushed with its line and `importer`. A beside library's missing import
-/// is missing either way.
+/// that its `MissingName` has in `list`, which is pushed with its library, its symbol and `importer`. A beside
+/// library's missing import is missing either way.
 pub(crate) fn resolve_module(
     pe: &PeFile,
     set: &ModuleSet<'_>,
@@ -212,6 +213,8 @@ pub(crate) fn resolve_module(
     mut missing: Option<&mut Vec<MissingName>>,
     importer: &str,
 ) -> Result<Vec<PendingSlot>, LoadError> {
+    // The stand-ins of this module all name it, so they share one copy of its name.
+    let importer: Arc<str> = Arc::from(importer);
     let mut slots = Vec::new();
     let mut unanswered = Vec::new();
     for library in &pe.imports {
@@ -224,6 +227,8 @@ pub(crate) fn resolve_module(
         } else {
             None
         };
+        // The library's name is escaped once, and the stand-ins of its imports share the copy.
+        let library_name: Arc<str> = Arc::from(escape_control(&library.name));
         for (index, entry) in library.entries.iter().enumerate() {
             let rva = slot_rva(pe, library, index).ok_or(LoadError::OutOfBounds("import slot"))?;
             let answer = match known {
@@ -254,8 +259,9 @@ pub(crate) fn resolve_module(
                                 )
                             })?;
                             stubs.push(MissingName {
-                                importer: importer.to_string(),
-                                line: missing_line(&library.name, entry),
+                                importer: Arc::clone(&importer),
+                                library: Arc::clone(&library_name),
+                                symbol: symbol_text(entry),
                             });
                             Answer::Found(Target::Missing(number))
                         }
@@ -494,15 +500,19 @@ fn stand_in_address(stand_ins: &[StandIn], library: &str, entry: &ImportEntry) -
         .map(|stand_in| stand_in.address as u64)
 }
 
+/// The symbol of an import, as a missing line names it: its name, escaped, or `ordinal {n}`.
+fn symbol_text(entry: &ImportEntry) -> String {
+    match entry {
+        ImportEntry::Name { name, .. } => escape_control(name),
+        ImportEntry::Ordinal(ordinal) => format!("ordinal {ordinal}"),
+    }
+}
+
 /// The line that names an import that nothing resolved: `"{library} {name}"`, or `"{library} ordinal {n}"`. The
 /// names come from the file, so `escape_control` writes each character that could split or hide the line as an
 /// escape, and no name can start a new line.
 fn missing_line(library: &str, entry: &ImportEntry) -> String {
-    let library = escape_control(library);
-    match entry {
-        ImportEntry::Name { name, .. } => format!("{library} {}", escape_control(name)),
-        ImportEntry::Ordinal(ordinal) => format!("{library} ordinal {ordinal}"),
-    }
+    format!("{} {}", escape_control(library), symbol_text(entry))
 }
 
 /// `text` with each character that `char::escape_debug` changes written as its escape, such as `\n`, `\0`, `\\`
