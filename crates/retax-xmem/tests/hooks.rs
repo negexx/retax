@@ -53,11 +53,12 @@ fn x_mem_alloc_and_x_mem_free_reach_the_hooks_with_the_same_arguments() {
         allocate: allocate as *const () as usize,
         free: free as *const () as usize,
     };
-    install(Some(hooks), no_stop).expect("nothing is installed yet");
-    assert!(
-        install(None, no_stop).is_err(),
-        "the functions are installed once"
-    );
+    // SAFETY: `hooks` holds the addresses of `allocate` and `free`, which have the signatures of `XMemAlloc` and
+    // `XMemFree` and are part of this test binary.
+    unsafe { install(Some(hooks), no_stop) }.expect("nothing is installed yet");
+    // SAFETY: `install` gets no hooks, so it is given no address to call.
+    let again = unsafe { install(None, no_stop) };
+    assert!(again.is_err(), "the functions are installed once");
 
     let attributes = 0x5678_0000_0000_0042;
     let block = x_mem_alloc(0x1234, attributes);

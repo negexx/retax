@@ -186,12 +186,14 @@ fn child() {
     match case.as_str() {
         "unknown-before-install" => x_mem_free_default(unknown, 0),
         "unknown" => {
-            install(None, stop).expect("nothing is installed yet");
+            // SAFETY: `install` gets no hooks, so it is given no address to call.
+            unsafe { install(None, stop) }.expect("nothing is installed yet");
             // SAFETY: `install` gave no hooks, so `unknown` goes only to `x_mem_free_default`, which stops at it.
             unsafe { x_mem_free(unknown, 0) };
         }
         "released-twice" => {
-            install(None, stop).expect("nothing is installed yet");
+            // SAFETY: `install` gets no hooks, so it is given no address to call.
+            unsafe { install(None, stop) }.expect("nothing is installed yet");
             let block = x_mem_alloc_default(1, 0);
             // SAFETY: `block` is a whole allocation that nothing uses. Releasing it here makes the release by
             // `x_mem_free_default` one that Windows refuses.

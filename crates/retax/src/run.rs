@@ -16,6 +16,7 @@ use std::time::Duration;
 use retax_loader::{
     LoadError, LoadOptions, Loaded, end_now, load_with_options, quiet_crash_dialogs,
 };
+use retax_xmem::{AllocationHooks, HOOKS_EXPORT, HOOKS_LEN};
 
 use crate::inspect::{MAX_FILE_LEN, TOO_LARGE};
 use crate::stand_ins;
@@ -380,7 +381,8 @@ fn run_program(loaded: Loaded) -> Result<u32, LoadError> {
 
 /// Reads the program and loads it with the stand-ins and the DLLs beside it. The helper DLLs of the modules that need
 /// one go into `folder`. With `--stop-on-missing`, each import that nothing answers gets a stand-in, which calls
-/// `stop_program` when the program calls it. The error is the text to print, which has one line for each problem.
+/// `stop_program` when the program calls it. The loaded program's allocation hooks are then given to `xmem.dll`. The
+/// error is the text to print, which has one line for each problem.
 fn load_program(program: &Path, folder: &Path, options: RunOptions) -> Result<Loaded, String> {
     let file = File::open(program).map_err(|err| format!("cannot read the program: {err}"))?;
     let bytes = read_limited(file, 0, MAX_FILE_LEN, "program")?;
@@ -391,8 +393,34 @@ fn load_program(program: &Path, folder: &Path, options: RunOptions) -> Result<Lo
         .stop_on_missing
         .then_some(stop_program as fn(&str) -> !);
     let load = LoadOptions { stop_on_missing };
-    load_with_options(&bytes, &stand_ins::table(), &mut find, folder, load)
-        .map_err(|err| err.to_string())
+    let loaded = load_with_options(&bytes, &stand_ins::table(), &mut find, folder, load)
+        .map_err(|err| err.to_string())?;
+    install_xmem(&loaded)?;
+    Ok(loaded)
+}
+
+/// Gives the functions of `xmem.dll` the allocation hooks that the program of `loaded` exports, if it exports them, and
+/// `stop_program`. It is called before `Loaded::run`, so none of the code of the program or of its DLLs has run: their
+/// thread routines, entry points and the program's entry point are all called there. The error is the reason the
+/// program is refused.
+#[allow(
+    unsafe_code,
+    reason = "xmem.dll calls the addresses that it is given here"
+)]
+fn install_xmem(loaded: &Loaded) -> Result<(), String> {
+    let export = loaded
+        .read_program_export(HOOKS_EXPORT, HOOKS_LEN)
+        .map_err(|err| err.to_string())?;
+    let hooks = match export {
+        Some(bytes) => {
+            AllocationHooks::from_export(&bytes, |address| loaded.is_program_code(address))?
+        }
+        None => None,
+    };
+    // SAFETY: `from_export` found each address of `hooks` in the executable code of this program's image, which is never
+    // unmapped. That they are functions with the signatures of `XMemAlloc` and `XMemFree` is what the program says by
+    // exporting the table. retax cannot check that, and accepts it as it does the entry point in `run_program`.
+    unsafe { retax_xmem::install(hooks, stop_program) }
 }
 
 /// The library finder for the program with the file name `program` in `folder`. The folder is listed once, at the first

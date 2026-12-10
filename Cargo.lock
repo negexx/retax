@@ -38,6 +38,7 @@ version = "0.1.0"
 dependencies = [
  "retax-loader",
  "retax-pe",
+ "retax-xmem",
  "serde",
  "serde_json",
 ]

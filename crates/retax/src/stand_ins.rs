@@ -1,7 +1,12 @@
 //! The stand-ins that answer a test program's imports. Each one returns a fixed value, so a program that calls it shows
-//! that the call reached retax. They stand in for the real console libraries, which are not written yet.
+//! that the call reached retax. They stand in for the real console libraries, which are not written yet. The rows of
+//! `xmem.dll` are the exception: they are the functions of `retax-xmem`, which do the real work.
 
 use retax_loader::{StandIn, Symbol};
+use retax_xmem::{
+    x_mem_alloc, x_mem_alloc_default, x_mem_free, x_mem_free_default, x_mem_is_tools_mem_available,
+    x_mem_transfer_memory,
+};
 
 /// The stand-in for `XGameRuntimeInitialize`. It returns 0, the success value.
 extern "system" fn game_runtime_initialize() -> u32 {
@@ -47,6 +52,36 @@ pub fn table() -> Vec<StandIn> {
             symbol: Symbol::Ordinal(7),
             address: ordinal_seven as *const () as usize,
         },
+        StandIn {
+            library: "xmem.dll",
+            symbol: Symbol::Name("XMemAlloc"),
+            address: x_mem_alloc as *const () as usize,
+        },
+        StandIn {
+            library: "xmem.dll",
+            symbol: Symbol::Name("XMemFree"),
+            address: x_mem_free as *const () as usize,
+        },
+        StandIn {
+            library: "xmem.dll",
+            symbol: Symbol::Name("XMemAllocDefault"),
+            address: x_mem_alloc_default as *const () as usize,
+        },
+        StandIn {
+            library: "xmem.dll",
+            symbol: Symbol::Name("XMemFreeDefault"),
+            address: x_mem_free_default as *const () as usize,
+        },
+        StandIn {
+            library: "xmem.dll",
+            symbol: Symbol::Name("XMemTransferMemory"),
+            address: x_mem_transfer_memory as *const () as usize,
+        },
+        StandIn {
+            library: "xmem.dll",
+            symbol: Symbol::Name("XMemIsToolsMemAvailable"),
+            address: x_mem_is_tools_mem_available as *const () as usize,
+        },
     ]
 }
 
@@ -84,6 +119,36 @@ mod tests {
                 library: "retax_synthetic_ordinals.dll",
                 symbol: Symbol::Ordinal(7),
                 address: ordinal_seven as *const () as usize,
+            },
+            StandIn {
+                library: "xmem.dll",
+                symbol: Symbol::Name("XMemAlloc"),
+                address: x_mem_alloc as *const () as usize,
+            },
+            StandIn {
+                library: "xmem.dll",
+                symbol: Symbol::Name("XMemFree"),
+                address: x_mem_free as *const () as usize,
+            },
+            StandIn {
+                library: "xmem.dll",
+                symbol: Symbol::Name("XMemAllocDefault"),
+                address: x_mem_alloc_default as *const () as usize,
+            },
+            StandIn {
+                library: "xmem.dll",
+                symbol: Symbol::Name("XMemFreeDefault"),
+                address: x_mem_free_default as *const () as usize,
+            },
+            StandIn {
+                library: "xmem.dll",
+                symbol: Symbol::Name("XMemTransferMemory"),
+                address: x_mem_transfer_memory as *const () as usize,
+            },
+            StandIn {
+                library: "xmem.dll",
+                symbol: Symbol::Name("XMemIsToolsMemAvailable"),
+                address: x_mem_is_tools_mem_available as *const () as usize,
             },
         ];
         assert_eq!(table(), expected);

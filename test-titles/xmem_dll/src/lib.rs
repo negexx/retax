@@ -5,6 +5,7 @@
 
 use core::ffi::c_void;
 use core::panic::PanicInfo;
+use core::ptr::read_volatile;
 
 // The console memory library, `xmem.dll`. Each signature is the one in the public documentation of the function.
 #[link(name = "xmem", kind = "raw-dylib")]
@@ -20,11 +21,17 @@ extern "system" fn dll_start(_module: *mut c_void, _reason: u32, _reserved: *mut
     1
 }
 
+/// `XMemAlloc`, as a pointer in a static. `xmem_dll_alloc` reads it with a volatile load, so that the pointer stays in
+/// the image and the linker emits a base relocation. The loader refuses an image with none.
+static ALLOCATE: unsafe extern "system" fn(usize, u64) -> *mut c_void = XMemAlloc;
+
 /// Allocates a block with `XMemAlloc`, with the same size and attributes, and returns what it returns.
 #[unsafe(no_mangle)]
 pub extern "system" fn xmem_dll_alloc(size: usize, attributes: u64) -> *mut c_void {
+    // SAFETY: `ALLOCATE` is an initialised static that nothing writes.
+    let allocate = unsafe { read_volatile(&raw const ALLOCATE) };
     // SAFETY: XMemAlloc takes a size and attributes, and this function passes its own.
-    unsafe { XMemAlloc(size, attributes) }
+    unsafe { allocate(size, attributes) }
 }
 
 /// Frees a block with `XMemFree`, with the same address and attributes.

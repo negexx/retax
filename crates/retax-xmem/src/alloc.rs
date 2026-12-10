@@ -38,14 +38,16 @@ static STATE: LazyLock<Mutex<Memory>> = LazyLock::new(Mutex::default);
 /// Gives the functions the program's allocation hooks, if it has any, and the handler that a stop goes to. It is
 /// called once, before any code of the program runs.
 ///
-/// The addresses in `hooks` must be functions of the program with the signatures of `XMemAlloc` and `XMemFree`, which
-/// stay loaded: `XMemAlloc` and `XMemFree` call them. [`AllocationHooks::from_export`] checks that they are in the
-/// program's code. What that code does cannot be checked.
-///
 /// # Errors
 ///
 /// Returns the reason when the functions are already installed. Nothing changes then.
-pub fn install(hooks: Option<AllocationHooks>, stop: StopHandler) -> Result<(), String> {
+///
+/// # Safety
+///
+/// The addresses in `hooks` must be functions of the program with the signatures of `XMemAlloc` and `XMemFree`, which
+/// stay loaded: `XMemAlloc` and `XMemFree` call them. [`AllocationHooks::from_export`] checks that they are in the
+/// program's code. What that code does cannot be checked.
+pub unsafe fn install(hooks: Option<AllocationHooks>, stop: StopHandler) -> Result<(), String> {
     INSTALLED
         .set(Installed { hooks, stop })
         .map_err(|_| "the xmem.dll functions are already installed".to_string())
