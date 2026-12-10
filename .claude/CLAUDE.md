@@ -48,3 +48,4 @@ Tracker: github. GitHub Issues through gh when this is a GitHub repo, docs/backl
 - retax is written from scratch. Never copy code from emax or any other project.
 - No decryption, copy-protection bypass, keys, SDK headers or game data in the repository.
 - Before writing code that uses a library, crate, CLI or CI action API that the repository does not already use, look it up with ctx7: `npx ctx7@latest library <name> "<question>"`, then `npx ctx7@latest docs <id> "<question>"`. Name what you checked in your report, or say that ctx7 failed. Keep project names and code out of queries.
+- Each slice's pull request updates `docs/roadmap.md`, marking the slice done and saying what comes next.
