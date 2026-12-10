@@ -153,7 +153,7 @@ No public page states these. Each may turn out wrong.
 - No test covers a second stand-in table. It aborts the process.
 - Windows error codes are lost on the reserve, commit and zeroing paths. Those calls report `ERROR_INVALID_PARAMETER`. A refusal (`Failed::Refused`) carries no code.
 - `view_added` and `view_gone` ignore a broken record without a message.
-- A release whose last `VirtualFree` fails after the placeholders are merged leaves stale placeholder starts in the record. Windows can refuse that call, as well as the test seam, and a refusal stops the program. The stop is made after the lock is released, so another thread can still take the lock and see the stale record before the process ends. Nothing retries the release. The page tests make a release fail through the fake `Os`, but none of them does so after a merge.
+- A release whose final `VirtualFree` fails keeps the reservation, and its record holds one placeholder after the merge, as Windows does. A refusal stops the program. The stop is made after the lock is released, so another thread can still take the lock and see the kept reservation before the process ends. Nothing retries the release. The page tests make a release fail through the fake `Os`, and one of them does so after a merge.
 - `PageTester` keeps its section, its view and its reservations until the process ends.
 - The code says that stand-in memory is released after a late refusal. It does not say why no call can reach that memory.
 - No end-to-end case covers a program that imports `VirtualFree` without `xmem.dll` or a hooks export. The test program imports `VirtualFree` from `kernel32.dll` only, so the API-set name is covered only by the stand-in table and the loader's import tests.

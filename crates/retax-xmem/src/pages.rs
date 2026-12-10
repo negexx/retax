@@ -40,9 +40,13 @@ pub(crate) trait Os {
     /// Unmaps the view at `address`, which `map` mapped over a placeholder, and which becomes a placeholder again. The
     /// records still hold the view, or `map` placed it elsewhere and unmaps it at once. Nothing uses its memory.
     fn unmap(&mut self, address: usize) -> Result<(), u32>;
-    /// Releases the reservation of `len` bytes at `base`. The records hold the reservation, with its whole length, and
-    /// they have unmapped its views. When `coalesce` is set, its placeholders are merged first.
-    fn release_placeholders(&mut self, base: usize, len: usize, coalesce: bool) -> Result<(), u32>;
+    /// Merges the placeholders of the `len` bytes at `base` into one placeholder. The records hold the reservation there,
+    /// and they have unmapped its views. Only a reservation that was split is merged, since Windows refuses to merge a
+    /// single placeholder.
+    fn merge(&mut self, base: usize, len: usize) -> Result<(), u32>;
+    /// Releases the reservation at `base`, with its whole length. The records hold it and have unmapped its views, and
+    /// it is one placeholder: `merge` made it one first, if it was split.
+    fn release_placeholders(&mut self, base: usize) -> Result<(), u32>;
 }
 
 /// Why a page call failed.
@@ -352,25 +356,36 @@ impl<O: Os> Pages<O> {
 
     /// Releases the mappable reservation at `address`, as `VirtualFree` with `MEM_RELEASE` asks: `address` is its base
     /// and `size` is 0. Every page mapped there is unmapped first, so a page freed while mapped is free from then on.
-    /// Its placeholders are merged first when the reservation was split.
+    /// When the reservation was split, its placeholders are merged next, and the record then holds one placeholder, as
+    /// Windows does. So a release that Windows refuses after the merge keeps the reservation with that record.
     ///
     /// # Errors
     ///
     /// `Failed::Refused` when `address` is not the base of a reservation, or `size` is not 0. Nothing changes then.
-    /// `Failed::Windows` when Windows refuses an unmapping or the release; the unmappings before it stay.
+    /// `Failed::Windows` when Windows refuses an unmapping, the merge or the release; the unmappings before it stay, and a
+    /// refused release keeps the reservation.
     pub(crate) fn release(&mut self, address: usize, size: usize) -> Result<(), Failed> {
         if size != 0 {
             return Err(Failed::Refused);
         }
         let reservation = self.reservations.get(&address).ok_or(Failed::Refused)?;
         let len = Self::page_bytes(reservation.pages).ok_or(Failed::Refused)?;
-        let coalesce = reservation.starts.len() > 1;
+        let split = reservation.starts.len() > 1;
         let mapped: Vec<u32> = reservation.mapped.keys().copied().collect();
         for index in mapped {
             self.unmap_at(address, index)?;
         }
+        if split {
+            self.os
+                .merge(address, len)
+                .map_err(|code| Failed::Windows("VirtualFree", code))?;
+            // Windows holds one placeholder now, so the record does too. A merge that is refused changes nothing here.
+            if let Some(reservation) = self.reservations.get_mut(&address) {
+                reservation.starts = BTreeSet::from([0]);
+            }
+        }
         self.os
-            .release_placeholders(address, len, coalesce)
+            .release_placeholders(address)
             .map_err(|code| Failed::Windows("VirtualFree", code))?;
         self.reservations.remove(&address);
         Ok(())
@@ -629,11 +644,11 @@ mod tests {
             protect: u32,
         },
         Unmap(usize),
-        Release {
+        Merge {
             base: usize,
             len: usize,
-            coalesce: bool,
         },
+        Release(usize),
     }
 
     /// The kinds of call, for choosing the one that fails.
@@ -645,6 +660,7 @@ mod tests {
         Split,
         Map,
         Unmap,
+        Merge,
         Release,
     }
 
@@ -657,7 +673,8 @@ mod tests {
                 Self::Split { .. } => Op::Split,
                 Self::Map { .. } => Op::Map,
                 Self::Unmap(_) => Op::Unmap,
-                Self::Release { .. } => Op::Release,
+                Self::Merge { .. } => Op::Merge,
+                Self::Release(_) => Op::Release,
             }
         }
     }
@@ -729,17 +746,12 @@ mod tests {
             self.note(Call::Unmap(address))
         }
 
-        fn release_placeholders(
-            &mut self,
-            base: usize,
-            len: usize,
-            coalesce: bool,
-        ) -> Result<(), u32> {
-            self.note(Call::Release {
-                base,
-                len,
-                coalesce,
-            })
+        fn merge(&mut self, base: usize, len: usize) -> Result<(), u32> {
+            self.note(Call::Merge { base, len })
+        }
+
+        fn release_placeholders(&mut self, base: usize) -> Result<(), u32> {
+            self.note(Call::Release(base))
         }
     }
 
@@ -1434,11 +1446,11 @@ mod tests {
             [
                 Call::Unmap(base),
                 Call::Unmap(base + PAGE),
-                Call::Release {
+                Call::Merge {
                     base,
-                    len: 4 * PAGE,
-                    coalesce: true
+                    len: 4 * PAGE
                 },
+                Call::Release(base),
             ]
         );
         assert_eq!(pages.pages, [Page::Free, Page::Held { views: 0 }]);
@@ -1452,14 +1464,7 @@ mod tests {
         let base = reserve_pages(&mut pages, 4);
         pages.os.calls.clear();
         assert_eq!(pages.release(base, 0), Ok(()));
-        assert_eq!(
-            pages.os.calls,
-            [Call::Release {
-                base,
-                len: 4 * PAGE,
-                coalesce: false
-            }]
-        );
+        assert_eq!(pages.os.calls, [Call::Release(base)]);
         let base = reserve_pages(&mut pages, 4);
         assert_eq!(pages.allocate(1), Ok(vec![1]));
         assert_eq!(pages.map_row(base + 2 * PAGE, 1, Some(&[1])), Ok(()));
@@ -1469,11 +1474,11 @@ mod tests {
             pages.os.calls,
             [
                 Call::Unmap(base + 2 * PAGE),
-                Call::Release {
+                Call::Merge {
                     base,
-                    len: 4 * PAGE,
-                    coalesce: true
+                    len: 4 * PAGE
                 },
+                Call::Release(base),
             ]
         );
     }
@@ -1524,6 +1529,25 @@ mod tests {
             pages.release(base, 0),
             Err(Failed::Windows("VirtualFree", ACCESS_DENIED))
         );
+        assert!(pages.reservations[&base].mapped.is_empty());
+        assert!(pages.reservations.contains_key(&base));
+    }
+
+    #[test]
+    fn a_release_refused_after_the_merge_leaves_one_placeholder_on_record() {
+        let mut pages = new_pages();
+        let base = reserve_pages(&mut pages, 4);
+        assert_eq!(pages.allocate(1), Ok(vec![1]));
+        // Mapping the third page splits the reservation into placeholders that start at pages 0, 2 and 3.
+        assert_eq!(pages.map_row(base + 2 * PAGE, 1, Some(&[1])), Ok(()));
+        assert_eq!(pages.reservations[&base].starts, BTreeSet::from([0, 2, 3]));
+        pages.os.fail = Some((Op::Release, 0, ACCESS_DENIED));
+        assert_eq!(
+            pages.release(base, 0),
+            Err(Failed::Windows("VirtualFree", ACCESS_DENIED))
+        );
+        // The merge worked, so Windows holds one placeholder, and the record holds one too. The reservation is kept.
+        assert_eq!(pages.reservations[&base].starts, BTreeSet::from([0]));
         assert!(pages.reservations[&base].mapped.is_empty());
         assert!(pages.reservations.contains_key(&base));
     }

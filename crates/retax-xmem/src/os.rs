@@ -321,14 +321,15 @@ impl Os for WindowsOs {
         Ok(())
     }
 
-    fn release_placeholders(&mut self, base: usize, len: usize, coalesce: bool) -> Result<(), u32> {
-        if coalesce {
-            // SAFETY: `Pages` passes the base and the whole length of a reservation whose views it has unmapped, so
-            // the range is its placeholders and nothing else.
-            unsafe { free_placeholders(base, len, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) }?;
-        }
-        // SAFETY: `base` is a reservation that `Pages` made and has unmapped, and it is one placeholder, merged above
-        // if it was split.
+    fn merge(&mut self, base: usize, len: usize) -> Result<(), u32> {
+        // SAFETY: `Pages` passes the base and the whole length of a reservation whose views it has unmapped, so the range
+        // is its placeholders and nothing else.
+        unsafe { free_placeholders(base, len, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) }
+    }
+
+    fn release_placeholders(&mut self, base: usize) -> Result<(), u32> {
+        // SAFETY: `base` is a reservation that `Pages` made and has unmapped, and it is one placeholder: `merge` made it
+        // one first, if it was split.
         unsafe { free_placeholders(base, 0, MEM_RELEASE) }
     }
 }
