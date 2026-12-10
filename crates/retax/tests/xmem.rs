@@ -40,14 +40,14 @@ fn run_xmem(name: &str, program: &str) -> Output {
     run_title(&root, &title, program, &tmp)
 }
 
-/// Runs `retax run` on `xmem_plain.exe` in a new folder `name`, with `case` as its case. Checks that the run left
-/// nothing in the temp folder and did not change the title folder.
-fn run_case(name: &str, case: &str) -> Output {
-    let (root, title, tmp) = xmem_title(name, "xmem_plain.exe");
+/// Runs `retax run` on `program` in a new folder `name`, with `case` as its case. Checks that the run left nothing in
+/// the temp folder and did not change the title folder.
+fn run_program_case(name: &str, program: &str, case: &str) -> Output {
+    let (root, title, tmp) = xmem_title(name, program);
     let before = file_bytes(&title);
     let output = Command::new(env!("CARGO_BIN_EXE_retax"))
         .arg("run")
-        .arg(title.join("xmem_plain.exe"))
+        .arg(title.join(program))
         .current_dir(&root)
         .env("TMP", &tmp)
         .env("TEMP", &tmp)
@@ -57,6 +57,11 @@ fn run_case(name: &str, case: &str) -> Output {
     assert_eq!(entries(&tmp), 0, "a run folder was left behind");
     assert_eq!(file_bytes(&title), before, "the program's folder changed");
     output
+}
+
+/// Runs `retax run` on `xmem_plain.exe` in a new folder `name`, with `case` as its case.
+fn run_case(name: &str, case: &str) -> Output {
+    run_program_case(name, "xmem_plain.exe", case)
 }
 
 /// Checks that the program returned `PASS` and that `retax run` printed no error.
@@ -178,4 +183,105 @@ fn committing_inside_a_mappable_reservation_stops_the_program() {
     let output = run_case("commit_inside", "commit-inside");
 
     assert_stopped_at_an_address(&output, "error: xmem.dll XMemVirtualAlloc: address 0x");
+}
+
+#[test]
+fn the_gpu_memory_program_passes_its_checks() {
+    assert_passed(&run_xmem("gpu_memory", "gpu_memory.exe"));
+}
+
+#[test]
+fn a_null_address_to_the_memory_setup_function_stops_the_program() {
+    let output = run_program_case("gpu_memory_null", "gpu_memory.exe", "configure-null");
+
+    assert_errors_then(
+        &output,
+        &["D3D12ConfigureVirtualMemoryX was passed a null address"],
+        "program was stopped",
+    );
+}
+
+#[test]
+fn a_stray_byte_in_the_memory_setup_settings_stops_the_program() {
+    let output = run_program_case("gpu_memory_byte", "gpu_memory.exe", "configure-byte");
+
+    assert_errors_then(
+        &output,
+        &["D3D12ConfigureVirtualMemoryX: settings byte 8 is 0x1, which retax does not understand"],
+        "program was stopped",
+    );
+}
+
+#[test]
+fn a_console_flag_that_is_not_listed_stops_the_program() {
+    let output = run_program_case("gpu_memory_flags", "gpu_memory.exe", "unlisted-flags");
+
+    assert_errors_then(
+        &output,
+        &["xmem.dll XMemVirtualAlloc: flags 0x2 is not understood"],
+        "program was stopped",
+    );
+}
+
+#[test]
+fn a_large_page_type_without_commit_stops_the_program() {
+    let output = run_program_case(
+        "gpu_memory_large_reserve",
+        "gpu_memory.exe",
+        "large-reserve",
+    );
+
+    assert_errors_then(
+        &output,
+        &["xmem.dll XMemVirtualAlloc: type 0x20002000 is not understood"],
+        "program was stopped",
+    );
+}
+
+#[test]
+fn a_large_page_type_without_reserve_stops_the_program() {
+    let output = run_program_case("gpu_memory_large_commit", "gpu_memory.exe", "large-commit");
+
+    assert_errors_then(
+        &output,
+        &["xmem.dll XMemVirtualAlloc: type 0x20001000 is not understood"],
+        "program was stopped",
+    );
+}
+
+#[test]
+fn a_placeholder_type_stops_the_program() {
+    let output = run_program_case("gpu_memory_placeholder", "gpu_memory.exe", "placeholder");
+
+    assert_errors_then(
+        &output,
+        &["xmem.dll XMemVirtualAlloc: type 0x42000 is not understood"],
+        "program was stopped",
+    );
+}
+
+#[test]
+fn graphics_access_bits_alone_stop_the_program() {
+    let output = run_program_case("gpu_memory_graphics", "gpu_memory.exe", "graphics-only");
+
+    assert_errors_then(
+        &output,
+        &["xmem.dll XMemVirtualAlloc: protect 0x2000 is not understood"],
+        "program was stopped",
+    );
+}
+
+#[test]
+fn a_physical_page_flag_that_is_not_listed_stops_the_program() {
+    let output = run_program_case(
+        "gpu_memory_page_flags",
+        "gpu_memory.exe",
+        "unlisted-page-flags",
+    );
+
+    assert_errors_then(
+        &output,
+        &["xmem.dll XMemAllocatePhysicalPages: flags 0x480 is not understood"],
+        "program was stopped",
+    );
 }
