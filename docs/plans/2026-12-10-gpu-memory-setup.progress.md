@@ -55,3 +55,8 @@ Found, not from this branch: a_program_without_hooks_passes_all_its_checks somet
 Step 8: complete (commits 9fc9117..55ff0cc with the card test fixes, check: workspace test, clippy, fmt, pages-row and page-remap -> pass; page-unmap-open not run before step 9).
 Step 8: the last fix (30 lines, 55ff0cc) was re-reviewed by the orchestrator reading the diff, not by the reviewer agent.
 Steps 7 and 8: complete.
+Step 9: the card test was run whole on 2026-12-10, with the owner's go-ahead; every case exited 0, no driver reset. Output kept outside the repository.
+Step 9: ruling 8 gives "copy": pages-row did not pass either way. ADR 0007 is proposed until the owner approves it in the pull request.
+Step 9: in page-unmap-open Windows refused the unmap while the heap was open (error 87), so the card never read an unmapped page. No extra run was added: page-remap makes the same steps with the heap released first and unmaps.
+Step 9: review skipped — documents only; the branch review reads them.
+Step 9: open: the owner runs their own program with --stop-on-missing.
