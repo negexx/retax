@@ -13,3 +13,7 @@ retax-loader = { path = "../retax-loader" }
 retax-pe = { path = "../retax-pe" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+# The graphics test lists the adapters itself, so that the code under test does not decide what it expects.
+[dev-dependencies]
+windows = { workspace = true }

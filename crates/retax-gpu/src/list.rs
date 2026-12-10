@@ -5,13 +5,14 @@ use std::mem::ManuallyDrop;
 use std::ptr::{self, null};
 
 use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_BOX, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_RESOURCE_BARRIER,
     D3D12_RESOURCE_BARRIER_TYPE_ALIASING, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-    D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_TEXTURE_COPY_LOCATION, ID3D12GraphicsCommandList,
-    ID3D12Resource,
+    D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_TEXTURE_COPY_LOCATION, D3D12_VIEWPORT,
+    ID3D12GraphicsCommandList, ID3D12RootSignature,
 };
-use windows::core::{HRESULT, Interface};
+use windows::core::{BOOL, HRESULT, Interface};
 
 use crate::kind::Kind;
 use crate::object::{self, Table};
@@ -21,8 +22,14 @@ pub(crate) static COMMAND_LIST_TABLE: Table = object::table(&[
     (1, object::add_ref as *const ()),
     (2, object::release as *const ()),
     (9, close as *const ()),
+    (12, draw_instanced as *const ()),
     (16, copy_texture_region as *const ()),
+    (20, ia_set_primitive_topology as *const ()),
+    (21, rs_set_viewports as *const ()),
+    (22, rs_set_scissor_rects as *const ()),
     (26, resource_barrier as *const ()),
+    (30, set_graphics_root_signature as *const ()),
+    (46, om_set_render_targets as *const ()),
     (48, clear_render_target_view as *const ()),
 ]);
 
@@ -36,25 +43,25 @@ unsafe fn pc_of_list<'a>(this: *mut c_void, method: &str) -> &'a ID3D12GraphicsC
     unsafe { object::this_of(this, Kind::CommandList, method) }
 }
 
-// `swap_resource` reads and writes the whole field as one pointer, so the field must be exactly one pointer wide.
-const _: () = assert!(
-    std::mem::size_of::<ManuallyDrop<Option<ID3D12Resource>>>()
-        == std::mem::size_of::<*mut c_void>()
-);
-
-/// Replaces the retax resource that `field` of a copied structure holds with the PC resource it stands for. A null stays
-/// null.
+/// Replaces the retax object of `kind` that `field` of a copied structure, or an argument, holds with the PC object it
+/// stands for. A null stays null.
 ///
 /// # Safety
 ///
-/// `field` must hold null or a pointer that the program passed as a resource.
-unsafe fn swap_resource(field: &mut ManuallyDrop<Option<ID3D12Resource>>, method: &str) {
-    // The field is one pointer wide, and null is its `None`.
+/// `field` must hold null or a pointer that the program passed as an object of `kind`, and `T` must be the type retax
+/// wraps for `kind`.
+pub(crate) unsafe fn swap<T: Interface>(
+    field: &mut ManuallyDrop<Option<T>>,
+    kind: Kind,
+    method: &str,
+) {
+    // The field is read and written as one pointer, so it must be exactly one pointer wide. Null is its `None`.
+    const { assert!(size_of::<ManuallyDrop<Option<T>>>() == size_of::<*mut c_void>()) };
     let field = ptr::from_mut(field).cast::<*mut c_void>();
     // SAFETY: `field` is borrowed here, so it can be read.
-    let resource = unsafe { field.read() };
+    let object = unsafe { field.read() };
     // SAFETY: the caller says what the field holds.
-    let pc = unsafe { object::pc_pointer::<ID3D12Resource>(resource, Kind::Resource, method) };
+    let pc = unsafe { object::pc_pointer::<T>(object, kind, method) };
     // SAFETY: `field` is borrowed here, so it can be written. The value is never dropped, so the pointer in it needs
     // no reference of its own.
     unsafe { field.write(pc) };
@@ -75,7 +82,7 @@ unsafe fn copy_location(
     // SAFETY: `location` is not null, so it can be read. The copy owns nothing, and the read does not assume alignment.
     let mut copy = unsafe { location.read_unaligned() };
     // SAFETY: the program filled in the resource of its location.
-    unsafe { swap_resource(&mut copy.pResource, method) };
+    unsafe { swap(&mut copy.pResource, Kind::Resource, method) };
     Some(copy)
 }
 
@@ -150,21 +157,21 @@ unsafe extern "system" fn resource_barrier(
                 // SAFETY: the type says that the union holds a transition.
                 let transition = unsafe { &mut barrier.Anonymous.Transition };
                 // SAFETY: the program filled in the transition's resource.
-                unsafe { swap_resource(&mut transition.pResource, METHOD) };
+                unsafe { swap(&mut transition.pResource, Kind::Resource, METHOD) };
             }
             D3D12_RESOURCE_BARRIER_TYPE_ALIASING => {
                 // SAFETY: the type says that the union holds an aliasing barrier.
                 let aliasing = unsafe { &mut barrier.Anonymous.Aliasing };
                 // SAFETY: the program filled in the resource before.
-                unsafe { swap_resource(&mut aliasing.pResourceBefore, METHOD) };
+                unsafe { swap(&mut aliasing.pResourceBefore, Kind::Resource, METHOD) };
                 // SAFETY: the program filled in the resource after.
-                unsafe { swap_resource(&mut aliasing.pResourceAfter, METHOD) };
+                unsafe { swap(&mut aliasing.pResourceAfter, Kind::Resource, METHOD) };
             }
             D3D12_RESOURCE_BARRIER_TYPE_UAV => {
                 // SAFETY: the type says that the union holds an unordered access barrier.
                 let uav = unsafe { &mut barrier.Anonymous.UAV };
                 // SAFETY: the program filled in the barrier's resource.
-                unsafe { swap_resource(&mut uav.pResource, METHOD) };
+                unsafe { swap(&mut uav.pResource, Kind::Resource, METHOD) };
             }
             // What the union holds is not known, so no object in it could be swapped.
             other => stop(&format!(
@@ -197,4 +204,116 @@ unsafe extern "system" fn clear_render_target_view(
     let call = Interface::vtable(list).ClearRenderTargetView;
     // SAFETY: `list` is live, and the other arguments hold no objects, so they are as the program passed them.
     unsafe { call(list.as_raw(), view, color, count, rects) };
+}
+
+/// Source: assumed from PC `ID3D12GraphicsCommandList::DrawInstanced`, position 12.
+///
+/// # Safety
+///
+/// `this` is an object retax made.
+unsafe extern "system" fn draw_instanced(
+    this: *mut c_void,
+    vertices: u32,
+    instances: u32,
+    first_vertex: u32,
+    first_instance: u32,
+) {
+    // SAFETY: the program passes the object it calls the method on.
+    let list = unsafe { pc_of_list(this, "command list method 12") };
+    let call = Interface::vtable(list).DrawInstanced;
+    // SAFETY: `list` is live, and the other arguments are numbers.
+    unsafe {
+        call(
+            list.as_raw(),
+            vertices,
+            instances,
+            first_vertex,
+            first_instance,
+        );
+    }
+}
+
+/// Source: assumed from PC `ID3D12GraphicsCommandList::IASetPrimitiveTopology`, position 20.
+///
+/// # Safety
+///
+/// `this` is an object retax made.
+unsafe extern "system" fn ia_set_primitive_topology(
+    this: *mut c_void,
+    topology: D3D_PRIMITIVE_TOPOLOGY,
+) {
+    // SAFETY: the program passes the object it calls the method on.
+    let list = unsafe { pc_of_list(this, "command list method 20") };
+    let call = Interface::vtable(list).IASetPrimitiveTopology;
+    // SAFETY: `list` is live, and the topology is a number.
+    unsafe { call(list.as_raw(), topology) };
+}
+
+/// Source: assumed from PC `ID3D12GraphicsCommandList::RSSetViewports`, position 21.
+///
+/// # Safety
+///
+/// `this` is an object retax made, and the other arguments are as the PC method asks.
+unsafe extern "system" fn rs_set_viewports(
+    this: *mut c_void,
+    count: u32,
+    viewports: *const D3D12_VIEWPORT,
+) {
+    // SAFETY: the program passes the object it calls the method on.
+    let list = unsafe { pc_of_list(this, "command list method 21") };
+    let call = Interface::vtable(list).RSSetViewports;
+    // SAFETY: `list` is live, and the viewports hold no objects, so they are as the program passed them.
+    unsafe { call(list.as_raw(), count, viewports) };
+}
+
+/// Source: assumed from PC `ID3D12GraphicsCommandList::RSSetScissorRects`, position 22.
+///
+/// # Safety
+///
+/// As `rs_set_viewports`.
+unsafe extern "system" fn rs_set_scissor_rects(this: *mut c_void, count: u32, rects: *const RECT) {
+    // SAFETY: the program passes the object it calls the method on.
+    let list = unsafe { pc_of_list(this, "command list method 22") };
+    let call = Interface::vtable(list).RSSetScissorRects;
+    // SAFETY: `list` is live, and the rectangles hold no objects, so they are as the program passed them.
+    unsafe { call(list.as_raw(), count, rects) };
+}
+
+/// Source: assumed from PC `ID3D12GraphicsCommandList::SetGraphicsRootSignature`, position 30.
+///
+/// # Safety
+///
+/// `this` is an object retax made, and `signature` one or null.
+unsafe extern "system" fn set_graphics_root_signature(this: *mut c_void, signature: *mut c_void) {
+    const METHOD: &str = "command list method 30";
+    // SAFETY: the program passes the object it calls the method on.
+    let list = unsafe { pc_of_list(this, METHOD) };
+    // SAFETY: the program passes a root signature it got from retax, or null.
+    let signature = unsafe {
+        object::pc_pointer::<ID3D12RootSignature>(signature, Kind::RootSignature, METHOD)
+    };
+    let call = Interface::vtable(list).SetGraphicsRootSignature;
+    // SAFETY: `list` is live, and `signature` is a PC root signature or null.
+    unsafe { call(list.as_raw(), signature) };
+}
+
+/// The handles are the PC's own, which `GetCPUDescriptorHandleForHeapStart` gave, so they are passed as they are.
+///
+/// Source: assumed from PC `ID3D12GraphicsCommandList::OMSetRenderTargets`, position 46.
+///
+/// # Safety
+///
+/// `this` is an object retax made, and the other arguments are as the PC method asks.
+unsafe extern "system" fn om_set_render_targets(
+    this: *mut c_void,
+    count: u32,
+    views: *const D3D12_CPU_DESCRIPTOR_HANDLE,
+    single_range: BOOL,
+    depth_view: *const D3D12_CPU_DESCRIPTOR_HANDLE,
+) {
+    // SAFETY: the program passes the object it calls the method on.
+    let list = unsafe { pc_of_list(this, "command list method 46") };
+    let call = Interface::vtable(list).OMSetRenderTargets;
+    // SAFETY: `list` is live, and the other arguments hold no objects, so they are as the program passed them.
+    unsafe { call(list.as_raw(), count, views, single_range, depth_view) };
 }

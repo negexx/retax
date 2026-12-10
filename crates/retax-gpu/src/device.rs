@@ -2,18 +2,19 @@
 
 use std::ffi::c_void;
 use std::io::{self, Write};
-use std::ptr::null_mut;
+use std::ptr::{self, null, null_mut};
 use std::sync::OnceLock;
 
 use windows::Win32::Foundation::{S_FALSE, S_OK};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_CLEAR_VALUE, D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_QUEUE_DESC,
-    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_FENCE_FLAGS, D3D12_HEAP_FLAGS,
-    D3D12_HEAP_PROPERTIES, D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RESOURCE_DESC,
-    D3D12_RESOURCE_STATES, D3D12CreateDevice, ID3D12CommandAllocator, ID3D12CommandQueue,
-    ID3D12DescriptorHeap, ID3D12Device, ID3D12Device11, ID3D12Fence, ID3D12GraphicsCommandList,
-    ID3D12Resource,
+    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_FENCE_FLAGS,
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES,
+    D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, D3D12CreateDevice,
+    ID3D12CommandAllocator, ID3D12CommandQueue, ID3D12DescriptorHeap, ID3D12Device, ID3D12Device11,
+    ID3D12Fence, ID3D12GraphicsCommandList, ID3D12PipelineState, ID3D12Resource,
+    ID3D12RootSignature,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS,
@@ -22,8 +23,9 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::core::{GUID, HRESULT, Interface};
 
 use crate::kind::Kind;
+use crate::list;
 use crate::object::{self, Table};
-use crate::stop::stop;
+use crate::pipeline::d3d12_serialize_versioned_root_signature;
 use crate::{AdapterInfo, DeviceChoice, NO_AMD_CARD, pick_amd};
 
 /// The DLL the console's graphics functions are imported from.
@@ -37,8 +39,10 @@ pub(crate) static DEVICE_TABLE: Table = object::table(&[
     (2, object::release as *const ()),
     (8, create_command_queue as *const ()),
     (9, create_command_allocator as *const ()),
+    (10, create_graphics_pipeline_state as *const ()),
     (12, create_command_list as *const ()),
     (14, create_descriptor_heap as *const ()),
+    (16, create_root_signature as *const ()),
     (20, create_render_target_view as *const ()),
     (27, create_committed_resource as *const ()),
     (36, create_fence as *const ()),
@@ -89,13 +93,6 @@ unsafe extern "system" fn d3d12_xbox_create_device(
     let choice = CHOICE.get().copied().unwrap_or(DeviceChoice::Amd);
     // SAFETY: the program passes the pointers its own call to the console function would take.
     unsafe { create_device(choice, riid, device) }
-}
-
-/// Registered so that a program which imports it loads. It stops the run, and so reads none of its arguments.
-///
-/// Source: assumed to be the PC function of the same name.
-extern "system" fn d3d12_serialize_versioned_root_signature() -> ! {
-    stop("D3D12SerializeVersionedRootSignature is not implemented")
 }
 
 /// A DXGI factory, which lists the graphics adapters.
@@ -274,6 +271,67 @@ unsafe extern "system" fn create_command_allocator(
     }
 }
 
+/// The description is copied, so the program's own keeps retax's root signature, and the copy gets the PC's. A null
+/// description is passed to the PC as it is.
+///
+/// Source: assumed from PC `ID3D12Device::CreateGraphicsPipelineState`, position 10.
+///
+/// # Safety
+///
+/// `this` is an object retax made, and the other arguments are as the PC method asks, with retax's root signature in
+/// the description.
+unsafe extern "system" fn create_graphics_pipeline_state(
+    this: *mut c_void,
+    desc: *const D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+    riid: *const GUID,
+    pipeline: *mut *mut c_void,
+) -> HRESULT {
+    const METHOD: &str = "device method 10";
+    // SAFETY: the program passes the object it calls the method on.
+    let device = unsafe { pc_of_device(this, METHOD) };
+    let mut copy = (!desc.is_null()).then(|| {
+        // SAFETY: `desc` is not null, so it can be read. The copy owns nothing, and the read does not assume alignment.
+        unsafe { desc.read_unaligned() }
+    });
+    if let Some(copy) = &mut copy {
+        // SAFETY: the program filled in the root signature of its description.
+        unsafe { list::swap(&mut copy.pRootSignature, Kind::RootSignature, METHOD) };
+    }
+    let desc = copy.as_ref().map_or(null(), ptr::from_ref);
+    let create = |riid: *const GUID, out: *mut *mut c_void| {
+        let call = Interface::vtable(device).CreateGraphicsPipelineState;
+        // SAFETY: `device` is live, `desc` is the live copy or null, and the other pointers are `make`'s own.
+        unsafe { call(device.as_raw(), desc, riid, out) }
+    };
+    // SAFETY: `riid` and `pipeline` are as the PC method asks, and `create` asks the PC for that interface.
+    unsafe { make::<ID3D12PipelineState>(Kind::PipelineState, METHOD, riid, pipeline, create) }
+}
+
+/// Source: assumed from PC `ID3D12Device::CreateRootSignature`, position 16.
+///
+/// # Safety
+///
+/// As `create_command_queue`.
+unsafe extern "system" fn create_root_signature(
+    this: *mut c_void,
+    node_mask: u32,
+    bytes: *const c_void,
+    length: usize,
+    riid: *const GUID,
+    signature: *mut *mut c_void,
+) -> HRESULT {
+    const METHOD: &str = "device method 16";
+    // SAFETY: the program passes the object it calls the method on.
+    let device = unsafe { pc_of_device(this, METHOD) };
+    let create = |riid: *const GUID, out: *mut *mut c_void| {
+        let call = Interface::vtable(device).CreateRootSignature;
+        // SAFETY: `device` is live, and the other pointers are the program's or `make`'s own.
+        unsafe { call(device.as_raw(), node_mask, bytes, length, riid, out) }
+    };
+    // SAFETY: `riid` and `signature` are as the PC method asks, and `create` asks the PC for that interface.
+    unsafe { make::<ID3D12RootSignature>(Kind::RootSignature, METHOD, riid, signature, create) }
+}
+
 /// Source: assumed from PC `ID3D12Device::CreateCommandList`, position 12.
 ///
 /// # Safety
@@ -295,20 +353,21 @@ unsafe extern "system" fn create_command_list(
     let allocator = unsafe {
         object::pc_pointer::<ID3D12CommandAllocator>(allocator, Kind::CommandAllocator, METHOD)
     };
-    // retax makes no pipeline state objects yet, so one that is given is not its own.
-    if !initial_state.is_null() {
-        stop(&object::not_made_message(METHOD, "pipeline state"));
-    }
+    // SAFETY: the program passes a pipeline state it got from retax, or null.
+    let initial_state = unsafe {
+        object::pc_pointer::<ID3D12PipelineState>(initial_state, Kind::PipelineState, METHOD)
+    };
     let create = |riid: *const GUID, out: *mut *mut c_void| {
         let call = Interface::vtable(device).CreateCommandList;
-        // SAFETY: `device` is live, `allocator` is a PC allocator or null, and a null pipeline state is allowed.
+        // SAFETY: `device` is live, `allocator` is a PC allocator or null, and `initial_state` a PC pipeline state or
+        // null, which is allowed.
         unsafe {
             call(
                 device.as_raw(),
                 node_mask,
                 kind,
                 allocator,
-                null_mut(),
+                initial_state,
                 riid,
                 out,
             )

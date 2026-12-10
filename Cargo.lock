@@ -41,6 +41,7 @@ dependencies = [
  "retax-pe",
  "serde",
  "serde_json",
+ "windows",
 ]
 
 [[package]]

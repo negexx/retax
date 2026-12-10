@@ -23,11 +23,11 @@ use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC,
     D3D12_COMMAND_QUEUE_FLAG_NONE, D3D12_FENCE_FLAG_NONE, D3D12_FENCE_FLAGS,
-    D3D12_RESOURCE_ALIASING_BARRIER, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
-    D3D12_RESOURCE_BARRIER_TYPE, D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_RESOURCE_ALIASING_BARRIER, D3D12_RESOURCE_BARRIER,
+    D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_TYPE, D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
     D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_UAV_BARRIER, ID3D12CommandAllocator,
     ID3D12CommandQueue, ID3D12Device, ID3D12Device11, ID3D12Fence, ID3D12GraphicsCommandList,
-    ID3D12Resource,
+    ID3D12PipelineState, ID3D12Resource, ID3D12RootSignature,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS,
@@ -175,6 +175,12 @@ fn as_resource(object: *mut c_void) -> ManuallyDrop<Option<ID3D12Resource>> {
     unsafe { std::mem::transmute(object) }
 }
 
+/// A retax object in the place where a PC structure holds a root signature, as a program fills it in.
+fn as_root_signature(object: *mut c_void) -> ManuallyDrop<Option<ID3D12RootSignature>> {
+    // SAFETY: both are one pointer wide, and the value is never used as an interface nor dropped.
+    unsafe { std::mem::transmute(object) }
+}
+
 /// Records `barrier` in `list`.
 fn record(list: *mut c_void, barrier: &D3D12_RESOURCE_BARRIER) {
     // SAFETY: position 26 of a command list is `ResourceBarrier`.
@@ -299,13 +305,40 @@ fn child() {
         }
         "accepts ID3D12Device" => accept(&ID3D12Device::IID),
         "accepts ID3D12Device11" => accept(&ID3D12Device11::IID),
-        "serialize" => {
-            let address = stand_in("D3D12SerializeVersionedRootSignature");
-            // SAFETY: the stand-in stops without reading any argument, so it can be called without them.
-            let serialize = unsafe {
-                std::mem::transmute::<*const (), extern "system" fn() -> HRESULT>(address)
+        "fence as a pipeline's root signature" => {
+            let device = create(&ID3D12Device::IID);
+            let fence = create_fence(device, &ID3D12Fence::IID);
+            let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: as_root_signature(fence),
+                ..Default::default()
             };
-            let _ = serialize();
+            let mut pipeline = null_mut();
+            // SAFETY: position 10 of a device is `CreateGraphicsPipelineState`.
+            let create: unsafe extern "system" fn(
+                *mut c_void,
+                *const D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+                *const GUID,
+                *mut *mut c_void,
+            ) -> HRESULT = unsafe { method_as(device, 10) };
+            // SAFETY: the device is live, and the pointers live across the call.
+            let _ = unsafe {
+                create(
+                    device,
+                    &raw const desc,
+                    &ID3D12PipelineState::IID,
+                    &raw mut pipeline,
+                )
+            };
+        }
+        "fence as a list's root signature" => {
+            let device = create(&ID3D12Device::IID);
+            let fence = create_fence(device, &ID3D12Fence::IID);
+            let list = create_list(device, null_mut());
+            // SAFETY: position 30 of a command list is `SetGraphicsRootSignature`.
+            let set: unsafe extern "system" fn(*mut c_void, *mut c_void) =
+                unsafe { method_as(list, 30) };
+            // SAFETY: the list is open, and the object passed is checked before it is used.
+            unsafe { set(list, fence) };
         }
         "fence as a barrier's resource" => {
             let device = create(&ID3D12Device::IID);
@@ -490,11 +523,18 @@ fn both_device_interfaces_are_accepted() {
 }
 
 #[test]
-fn serializing_a_root_signature_stops_for_now() {
+fn a_pipeline_whose_root_signature_retax_did_not_make_stops() {
     assert_stops(
-        "serialize",
-        "error: D3D12SerializeVersionedRootSignature is not implemented
-",
+        "fence as a pipeline's root signature",
+        "error: device method 10 was passed an object that retax did not make as a root signature\n",
+    );
+}
+
+#[test]
+fn a_list_given_a_root_signature_retax_did_not_make_stops() {
+    assert_stops(
+        "fence as a list's root signature",
+        "error: command list method 30 was passed an object that retax did not make as a root signature\n",
     );
 }
 

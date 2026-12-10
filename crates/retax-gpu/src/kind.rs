@@ -5,6 +5,7 @@ use std::ptr;
 use crate::device::DEVICE_TABLE;
 use crate::list::COMMAND_LIST_TABLE;
 use crate::object::Table;
+use crate::pipeline::{PIPELINE_STATE_TABLE, ROOT_SIGNATURE_TABLE};
 use crate::queue::COMMAND_QUEUE_TABLE;
 use crate::resource::{
     COMMAND_ALLOCATOR_TABLE, DESCRIPTOR_HEAP_TABLE, FENCE_TABLE, RESOURCE_TABLE,
@@ -20,10 +21,12 @@ pub(crate) enum Kind {
     DescriptorHeap,
     Resource,
     Fence,
+    RootSignature,
+    PipelineState,
 }
 
 impl Kind {
-    const ALL: [Kind; 7] = [
+    const ALL: [Kind; 9] = [
         Kind::Device,
         Kind::CommandQueue,
         Kind::CommandAllocator,
@@ -31,6 +34,8 @@ impl Kind {
         Kind::DescriptorHeap,
         Kind::Resource,
         Kind::Fence,
+        Kind::RootSignature,
+        Kind::PipelineState,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -42,6 +47,8 @@ impl Kind {
             Kind::DescriptorHeap => "descriptor heap",
             Kind::Resource => "resource",
             Kind::Fence => "fence",
+            Kind::RootSignature => "root signature",
+            Kind::PipelineState => "pipeline state",
         }
     }
 }
@@ -56,6 +63,8 @@ pub(crate) fn table_of(kind: Kind) -> *const Table {
         Kind::DescriptorHeap => &raw const DESCRIPTOR_HEAP_TABLE,
         Kind::Resource => &raw const RESOURCE_TABLE,
         Kind::Fence => &raw const FENCE_TABLE,
+        Kind::RootSignature => &raw const ROOT_SIGNATURE_TABLE,
+        Kind::PipelineState => &raw const PIPELINE_STATE_TABLE,
     }
 }
 

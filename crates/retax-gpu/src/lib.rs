@@ -12,6 +12,7 @@ mod device;
 mod kind;
 mod list;
 mod object;
+mod pipeline;
 mod queue;
 mod resource;
 mod stop;
