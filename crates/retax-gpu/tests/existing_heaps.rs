@@ -1094,6 +1094,12 @@ impl Held {
     }
 }
 
+/// Ends a case's child with `CARD_BUSY_EXIT`, after its lines are printed, because the card may still use what it kept.
+/// A normal end would exit 0, and the parent would count the child as gone.
+fn end_with_kept_objects() -> ! {
+    std::process::exit(CARD_BUSY_EXIT)
+}
+
 /// Measures what happens when a page is unmapped while a heap is open over it. This may remove the device or reset the
 /// display driver, so it runs last, and every line is printed as soon as it is known. A heap, buffer or page that the card
 /// may still use when the case ends is kept, not released.
@@ -1133,12 +1139,12 @@ fn page_unmap_open(case: &str, gpu: Gpu) {
                 before.state
             ));
             print_line(format_args!("{case}: {KEPT}"));
-        } else {
-            print_line(format_args!(
-                "{case}: stopped, the device was removed before the unmap"
-            ));
-            print_line(format_args!("{case}: released"));
+            end_with_kept_objects();
         }
+        print_line(format_args!(
+            "{case}: stopped, the device was removed before the unmap"
+        ));
+        print_line(format_args!("{case}: released"));
         return;
     }
     report_polled(case, "before unmap", &before);
@@ -1161,7 +1167,7 @@ fn page_unmap_open(case: &str, gpu: Gpu) {
                 polled.state
             ));
             print_line(format_args!("{case}: {KEPT}"));
-            return;
+            end_with_kept_objects();
         }
         report_polled(case, "after unmap", &polled);
         Some(polled.ended)
@@ -1197,7 +1203,7 @@ fn page_unmap_open(case: &str, gpu: Gpu) {
             held.settle(true);
             report_polled(case, "after map again", &polled);
             print_line(format_args!("{case}: {KEPT}"));
-            return;
+            end_with_kept_objects();
         }
         report_polled(case, "after map again", &polled);
         Some(polled.ended)
@@ -1207,9 +1213,9 @@ fn page_unmap_open(case: &str, gpu: Gpu) {
     held.settle(in_use);
     if in_use {
         print_line(format_args!("{case}: {KEPT}"));
-    } else {
-        print_line(format_args!("{case}: released"));
+        end_with_kept_objects();
     }
+    print_line(format_args!("{case}: released"));
 }
 
 /// Runs one case in this process. A name that is not a case fails here, before the card is asked.
@@ -1519,8 +1525,8 @@ fn existing_heaps_on_this_pc() {
 }
 
 /// The stand-in that the tests of `run_child` run as a child: this test binary, which ends with code 7, ends as a child
-/// whose card may still be busy does, or sleeps past any limit, as `STAND_IN` says. Unset, it does nothing, so a normal run
-/// passes it.
+/// with a busy card or with kept objects does, or sleeps past any limit, as `STAND_IN` says. Unset, it does nothing, so a
+/// normal run passes it.
 #[test]
 fn stand_in_child() {
     match env::var(STAND_IN).as_deref() {
@@ -1529,6 +1535,7 @@ fn stand_in_child() {
         Ok("card_busy") => {
             exit_card_busy("the stand-in", &windows::core::Error::from_hresult(E_FAIL))
         }
+        Ok("kept") => end_with_kept_objects(),
         _ => {}
     }
 }
@@ -1552,6 +1559,12 @@ fn a_child_that_ends_is_reported_with_its_code() {
 #[test]
 fn a_child_that_ends_for_a_busy_card_exits_with_the_card_busy_code() {
     let outcome = run_child(&mut stand_in_command("card_busy"), Duration::from_secs(60));
+    assert_eq!(outcome, Outcome::Exited(CARD_BUSY_EXIT));
+}
+
+#[test]
+fn a_case_that_keeps_objects_ends_with_the_card_busy_code() {
+    let outcome = run_child(&mut stand_in_command("kept"), Duration::from_secs(60));
     assert_eq!(outcome, Outcome::Exited(CARD_BUSY_EXIT));
 }
 
