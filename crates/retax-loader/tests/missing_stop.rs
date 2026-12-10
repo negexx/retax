@@ -230,6 +230,7 @@ fn child() {
         Path::new(env!("CARGO_TARGET_TMPDIR")),
         LoadOptions {
             stop_on_missing: Some(stop),
+            ..LoadOptions::default()
         },
     )
     .expect("the program loads with stand-ins");

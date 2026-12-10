@@ -30,8 +30,8 @@ pub use modules::{FindLibrary, MAX_MODULES, discovery_names, module_names};
 pub use process::{Loaded, load, load_with_libraries, load_with_options, quiet_crash_dialogs};
 pub use stop::end_now;
 pub use threads::{
-    DllEntry, HelperTls, TlsRoutine, forward_thread_events, load_helper, run_stop_routines,
-    thread_events_open,
+    DllEntry, HelperTls, TlsRoutine, check_slot_zero, forward_thread_events, load_helper,
+    run_stop_routines, thread_events_open,
 };
 pub use tls::{
     HELPER_IMAGE_BASE, HELPER_INDEX_RVA, MAX_TLS_TEMPLATE, TlsPlan, helper_dll, tls_plan,

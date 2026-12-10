@@ -402,7 +402,10 @@ fn load_program(program: &Path, folder: &Path, options: RunOptions) -> Result<Lo
     let stop_on_missing = options
         .stop_on_missing
         .then_some(stop_program as fn(&str) -> !);
-    let load = LoadOptions { stop_on_missing };
+    let load = LoadOptions {
+        stop_on_missing,
+        program_in_slot_zero: false,
+    };
     let loaded = load_with_options(&bytes, &stand_ins::table(), &mut find, folder, load)
         .map_err(|err| err.to_string())?;
     install_xmem(&loaded)?;
