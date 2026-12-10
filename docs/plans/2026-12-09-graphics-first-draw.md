@@ -125,13 +125,13 @@ Interface:
 - `run_parent(&Path, RunOptions)`, `run_child(&Path, &Path, RunOptions)`.
 - `run_child` calls `retax_gpu::set_device_choice(Software)` when asked, and always `retax_gpu::set_stop_hook(stop_program)` before `load_program`.
 - `fn stop_program(message: &str) -> !`: writes `stopped` to the status file, prints `error: {message}`, `process::exit(4)`. The file is reached through `static STATUS: OnceLock<File>` holding a `try_clone` made in `child_steps`.
-- `Outcome::Stopped`: a complete `stopped` line, exit code 4, no `returned` line, with or without a `loaded` line (the child writes `loaded` before any program or DLL code runs, so a real stop always has one). If the line cannot be written, the child aborts, so a stop is never read as the program ending itself. The report prints `error: program was stopped` and exits 1.
+- `Outcome::Stopped`: a complete `stopped` line, whatever the exit code and the other lines (changed after the branch review: a stop can race the entry thread's return, and one raised on thread detach ends with a crash code). The report prints `error: program was stopped` and exits 1.
 - `stand_ins.rs`: `table()` builds the same `vec!`, then `table.extend(graphics())`; `fn graphics() -> impl Iterator<Item = StandIn>` maps `retax_gpu::functions()` to entries under `retax_gpu::LIBRARY`. The existing table test compares `table()[..expected.len()]`; a new test checks `D3D12XboxCreateDevice` is answered from `d3d12_xs.dll`.
 - `system_dlls.rs`: add `d3d12.dll`, `dxgi.dll` and any other System32 DLL the built `retax.exe` now imports.
 
 Reuse: `record`, `classify`, `report` and the `not started` pattern in `run.rs`.
 
-Check: `cargo test -p retax` passes, with new unit tests for: the option cases above; `classify("loaded\nstopped\n", Some(4)) == Stopped`; `stopped` with exit 0, 1 or 3, a crash code, or after a `returned` line keeps today's outcome; a cut-short `stopped` line does not count.
+Check: `cargo test -p retax` passes, with new unit tests for: the option cases above; a complete `stopped` line is `Stopped` with any exit code and beside a `returned` line; a cut-short `stopped` line does not count.
 
 ### 4. The graphics test program and the end-to-end stop test
 

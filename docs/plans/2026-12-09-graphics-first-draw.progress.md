@@ -28,3 +28,12 @@ Step 6: the pull request cites the adapter LUID tests for "never a non-AMD devic
 Step 7: complete (commits f676cd5..09e6afd, check: cargo test --workspace (580 passed), clippy, fmt -> pass)
 Step 7: review skipped — documentation only
 Verify: on 09e6afd, cargo test --workspace (580 passed, 0 failed), clippy, fmt, the four test titles' fmt and clippy, and the release run of the run and graphics tests -> pass. CI has not run: nothing is pushed.
+Branch review: gpt-6.2-sol on a77ee83 (not refused): 1 blocker, 2 majors, 3 minors. Blocker and majors fixed in 8528236 and bcfab98, each with a test that failed first. Implementer Haiku.
+Ruling: review fixes went to Haiku although they change unsafe code. — The owner's rule sends review fixes to Haiku. — If wrong: an unsafe fix was written by the weaker model; it was read by the orchestrator, not re-reviewed.
+Ruling: a complete stopped line is a stop whatever the exit code, replacing the plan's "exit code 4 and no returned line". — Two real paths gave success or a crash for a stopped run. — If wrong: a program that writes the line turns its own success into a failure.
+Verify: on bcfab98, cargo test --workspace (582 passed, 0 failed), release tests of retax-gpu and of run and graphics, clippy, fmt -> pass; retax run prints "program returned 15634" with and without --software-device on the RX 6650 XT. CI has not run: nothing is pushed.
+Minor (open): a null result pointer on D3D12XboxCreateDevice still creates a PC device and drops it.
+Minor (open): a stop hook that panics would abort; only retax sets the hook.
+Minor (open): AddRef wraps at u32::MAX.
+Minor (open): removing a freed object from the live set has no test, and the thread-detach stop has only classify unit tests.
+Minor (open): a real title's command list asks for a non-PC interface ID, which retax stops on; the test program asks with the PC ID.
