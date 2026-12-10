@@ -47,7 +47,7 @@ A real program imports console libraries that a PC does not have, so `retax run`
 - The type must include commit or reserve. Its bits are limited to commit, reserve, top-down and 64 KB pages. `MEM_64K_PAGES` must appear as the whole value `0x20400000`, or not at all. Besides these, the large page bit `0x20000000` is accepted with exactly commit and reserve; the memory then has normal pages on a 2 MB boundary (ADR 0007). Any other type stops the program.
 - Console flags must be 0, `0x3`, `0x21`, `0x23`, `0x181`, `0x183` or `0x283`. They are ignored. Any other value stops the program.
 - The protection must be one of the eight base values, with optional guard, no-cache or write-combine. The graphics access bits `PAGE_GRAPHICS_*` (`0x800` to `0x40000`) may be added; they are removed before Windows is asked. Windows judges the rest of the combination. This is narrower than the spec's wording.
-- Reserve with 64 KB pages and no commit makes a mappable reservation. Its protection must be no access, read-only or read-write, with optional no-cache or write-combine, which are removed. This is narrower than the spec's wording. Any other protection stops the program, and the message names `protect`. The stop comes here, not at the map call, because the map functions take no protection. Mapped pages get the reservation's protection.
+- Reserve with 64 KB pages and no commit makes a mappable reservation. Its protection must be no access, read-only or read-write, with optional no-cache, write-combine or graphics access bits, which are removed. This is narrower than the spec's wording. Any other protection stops the program, and the message names `protect`. The stop comes here, not at the map call, because the map functions take no protection. Mapped pages get the reservation's protection.
 - A commit at an address that overlaps a mappable reservation stops the program, and the message names `address`.
 - Every other request is a normal `VirtualAlloc` with the program's protection. A Windows failure gives null with Windows' error code.
 - A mappable request rounds its address down to 64 KB and its end up. Size 0 fails.
@@ -140,7 +140,7 @@ No public page states these. Each may turn out wrong.
 - All physical pages together are at most 16 GiB. More fails, and nothing changes.
 - Freed physical pages are never decommitted. A default block goes back to Windows when it is freed.
 - Mapped pages are Windows views, so `VirtualQuery` and `VirtualProtect` report them differently from a console. This is the spec's accepted risk.
-- A program that uses a console-only flag, type or protection stops at its first such call. The values that are listed above and ignored were seen in public samples or in observation; a value that is not listed still stops the program. This is by design.
+- A program that uses a console-only flag, type or protection that is not listed above stops at its first such call. The listed ones were seen in public samples or in observation. This is by design.
 
 ## Accepted gaps
 

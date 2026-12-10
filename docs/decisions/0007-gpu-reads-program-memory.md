@@ -53,11 +53,11 @@ Baselines, 256 MB: the card read video memory at 116.44 GB/s, and a copy into vi
 
 ### A page unmapped under an open heap
 
-A page was opened, and the card copied it out with the bytes unchanged. Then the program tried to unmap it with the heap, and a buffer placed in it, still open. Windows refused: `UnmapViewOfFile2` failed with error 87, and the page stayed mapped. Mapping it again failed with the same error, because it unmaps first. The same steps with the heap released before the unmap succeed (the "mapped again" row).
+A page was opened, a buffer was placed in the heap, and the card copied the page out with the bytes unchanged. Then the program tried to unmap it with the heap and the buffer still open. Windows refused: `UnmapViewOfFile2` failed with error 87, and the page stayed mapped. Mapping it again failed with the same error, because it unmaps first. The same steps with the heap released before the unmap succeed (the "mapped again" row).
 
-So Windows itself keeps a page mapped while a heap is open on it. What the card reads from an unmapped page was not measured, because the state could not be made. If retax ever uses memory in place, it must release the heap before it unmaps the page. Today `retax-xmem` stops the program when Windows refuses an unmap.
+So on this PC Windows kept the page mapped while a heap with a placed buffer was open on it. Whether the heap alone does so was not measured. What the card reads from an unmapped page was not measured either, because the state could not be made. If retax ever uses memory in place, it must release the buffer and the heap before it unmaps the page. Today `retax-xmem` stops the program when Windows refuses an unmap.
 
-This case never wrote through the card, which is an exception to the spec's "the card copies the bytes out and writes bytes back" for each case.
+The spec asks that for each case that opens, the card copies the bytes out and writes bytes back. Three did not do all of it: this case never wrote through the card; the 10,000 heaps were opened and released with no bytes copied; and the one-page heap that `OpenExistingHeapFromAddress` made over the row of 4 pages was only asked for its size (the same call over one page passed all the checks).
 
 ### The code that goes with this record
 
