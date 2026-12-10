@@ -233,8 +233,10 @@ fn buffer_desc(bytes: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
 /// The address of the bytes of `buffer`, an upload or readback buffer. It stays mapped until the buffer is released.
 fn map(buffer: &ID3D12Resource) -> *mut u8 {
     let mut data = ptr::null_mut();
-    // SAFETY: the buffer is an upload or readback buffer, which the CPU may map, and `data` is a local that receives the
-    // address. A null read range (`None`) says that the CPU may read all of the subresource.
+    // SAFETY: the buffer is an upload or readback buffer, which the CPU may map, and `data` is a local that receives
+    // the address. For a null read range (`None`), the `Map` page says: "A null pointer indicates the entire
+    // subresource might be read by the CPU."
+    // (learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12resource-map)
     unsafe { buffer.Map(0, None, Some(&raw mut data)) }.expect("the buffer is mapped");
     data.cast()
 }
@@ -406,9 +408,9 @@ impl Gpu {
         let start = self
             .submit(from, to, bytes)
             .expect("the copy is handed to the queue");
-        // The wait is for `self.next`, with a null event. The Fences section of the Direct3D 12 documentation
-        // (learn.microsoft.com, user-mode heap synchronization) describes a wait as blocking until the fence reaches
-        // the value. It does not describe a null event, so the reads after this wait rely on it blocking.
+        // The wait is for `self.next` with a null event. Microsoft's `SetEventOnCompletion` page says: "If hEvent is a
+        // null handle, then this API will not return until the specified fence value(s) have been reached."
+        // (learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12fence-seteventoncompletion)
         // SAFETY: the fence is live.
         unsafe {
             self.fence
@@ -420,8 +422,10 @@ impl Gpu {
 
     /// Copies as `submit` does and looks, for up to `limit`, whether the card has done it. It never waits for longer.
     /// `false` means the list is still in use, so no further copy may be made. An error means the hand-over failed, so the
-    /// caller treats the copy as unfinished. A removed device may read as finished, so a caller asks the device before it
-    /// believes the fence.
+    /// caller treats the copy as unfinished. A removed device reads its fence as reached, so a caller asks the device
+    /// before it believes the fence. The page for `GetCompletedValue` says: "If the device has been removed, the return
+    /// value will be `UINT64_MAX`."
+    /// (learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12fence-getcompletedvalue)
     fn copy_polled(
         &mut self,
         from: &ID3D12Resource,
@@ -902,45 +906,122 @@ enum Ended {
     Removed,
 }
 
-/// Copies the page's buffer to `readback` with a limit, and prints what the copy came to, the device, and what arrived
-/// when the card finished. `when` names the copy in the lines.
-fn copy_and_report(
-    case: &str,
+/// How a polled copy ended. A removed device ends it as removed, whatever the copy gave, because its fence reads as
+/// reached (see `copy_polled`). Otherwise a copy is finished when its fence was reached, and unfinished when the wait
+/// ran out of time or the hand-over failed.
+fn copy_ended(removed: Option<HRESULT>, attempt: &windows::core::Result<bool>) -> Ended {
+    match (removed, attempt) {
+        (Some(_), _) => Ended::Removed,
+        (None, Ok(true)) => Ended::Finished,
+        (None, Ok(false) | Err(_)) => Ended::Unfinished,
+    }
+}
+
+/// Whether the card may still use a case's objects, given its copies: a copy that did not finish keeps them. A removed
+/// device, a finished copy and a copy that was not made do not.
+fn still_in_use(copies: &[Option<Ended>]) -> bool {
+    copies.contains(&Some(Ended::Unfinished))
+}
+
+/// What a polled copy of the page's buffer came to. `poll_copy` prints nothing, so a case can give up its objects
+/// before it prints the lines of a copy that did not finish.
+struct Polled {
+    ended: Ended,
+    /// The text of the copy's line.
+    copy: String,
+    /// The text of the device's line.
+    device: String,
+    /// What the readback buffer holds, when the copy finished.
+    bytes: Option<String>,
+    /// Why a copy that did not finish is kept: it did not finish, or its hand-over failed.
+    state: &'static str,
+}
+
+/// Makes a copy of the page's buffer to `readback`, and waits for it with a limit. `read` is the address that
+/// `readback` is mapped at, and the bytes are read from it when the copy finished.
+///
+/// # Safety
+///
+/// `read` must be the mapping of `readback`, which holds `PAGE` bytes and stays mapped while `readback` lives. The card
+/// must not use `readback` while this runs.
+unsafe fn poll_copy(
     gpu: &mut Gpu,
     placed: &ID3D12Resource,
     readback: &ID3D12Resource,
-    when: &str,
-) -> Ended {
-    let read = map(readback);
-    // SAFETY: the mapped buffer holds `PAGE` bytes, and the card does not use it now.
+    read: *mut u8,
+) -> Polled {
+    // SAFETY: as above, the mapped buffer holds `PAGE` bytes, and the card does not use it now.
     fill(unsafe { slice::from_raw_parts_mut(read, PAGE) }, C);
     let size = u64::try_from(PAGE).expect("the size fits");
     let attempt = gpu.copy_polled(placed, readback, size, COPY_LIMIT);
-    // The device is asked first, because a removed device may read as a finished fence.
-    let (outcome, ended) = if let Some(code) = removal(&gpu.device) {
-        (format!("device removed {:#010x}", code.0), Ended::Removed)
-    } else {
-        match attempt {
-            Ok(true) => ("done".to_owned(), Ended::Finished),
-            Ok(false) => (timed_out(COPY_LIMIT), Ended::Unfinished),
-            Err(error) => (format!("failed: {error}"), Ended::Unfinished),
-        }
+    // The device is asked before the copy's result is believed: a removed device may read its fence as reached.
+    let removed = removal(&gpu.device);
+    let ended = copy_ended(removed, &attempt);
+    let copy = match (removed, &attempt) {
+        (Some(code), _) => format!("device removed {:#010x}", code.0),
+        (None, Ok(true)) => "done".to_owned(),
+        (None, Ok(false)) => timed_out(COPY_LIMIT),
+        (None, Err(error)) => format!("failed: {error}"),
     };
-    report(case, &format!("copy {when}"), outcome);
-    device_line(case, &gpu.device);
-    if ended == Ended::Finished {
-        // SAFETY: the mapped buffer holds `PAGE` bytes, and the card has finished with it.
-        let arrived = readback_verdict(unsafe { slice::from_raw_parts(read, PAGE) });
-        report(case, &format!("bytes {when}"), arrived);
+    let device = match removed {
+        None => "ok".to_owned(),
+        Some(code) => format!("removed {:#010x}", code.0),
+    };
+    let state = match &attempt {
+        Ok(false) => "did not finish",
+        Err(_) => "was not handed over",
+        Ok(true) => "",
+    };
+    let bytes = (ended == Ended::Finished).then(|| {
+        // SAFETY: as above, the copy finished, so the card has finished with the mapped buffer.
+        readback_verdict(unsafe { slice::from_raw_parts(read, PAGE) })
+    });
+    Polled {
+        ended,
+        copy,
+        device,
+        bytes,
+        state,
     }
-    ended
+}
+
+/// Prints the lines of a polled copy: the copy, the device, and what the readback buffer holds when the copy finished.
+fn report_polled(case: &str, when: &str, polled: &Polled) {
+    report(case, &format!("copy {when}"), &polled.copy);
+    report(case, "device", &polled.device);
+    if let Some(bytes) = &polled.bytes {
+        report(case, &format!("bytes {when}"), bytes);
+    }
+}
+
+/// The text of a case's last line when its objects are kept.
+const KEPT: &str = "kept the heap, buffers, page and device: the card may still use them";
+
+/// The objects of `page_unmap_open`, which are released when the card cannot use them, and kept when it may.
+struct Held {
+    // The fields drop in this order: the buffers and the heap before the page, and the device last.
+    placed: ID3D12Resource,
+    readback: ID3D12Resource,
+    _heap: ID3D12Heap,
+    row: Row,
+    gpu: Gpu,
+}
+
+impl Held {
+    /// Keeps the objects when `in_use`, and releases them otherwise.
+    /// Kept objects are leaked on purpose: the card may still use them, and the case ends with the process.
+    fn settle(self, in_use: bool) {
+        if in_use {
+            std::mem::forget(self);
+        }
+    }
 }
 
 /// Measures what happens when a page is unmapped while a heap is open over it. This may remove the device or reset the
 /// display driver, so it runs last, and every line is printed as soon as it is known. A heap, buffer or page that the card
 /// may still use when the case ends is kept, not released.
-fn page_unmap_open(case: &str, mut gpu: Gpu) {
-    let mut row = Row::new(1);
+fn page_unmap_open(case: &str, gpu: Gpu) {
+    let row = Row::new(1);
     let bytes = row.len();
     let size = u64::try_from(bytes).expect("the size fits");
     // SAFETY: the page is mapped read-write, and only this function knows it.
@@ -952,23 +1033,58 @@ fn page_unmap_open(case: &str, mut gpu: Gpu) {
     };
     let placed = gpu.placed(&heap, size);
     let readback = gpu.buffer(D3D12_HEAP_TYPE_READBACK, size);
-    gpu.copy(&placed, &readback, size);
-    // SAFETY: the mapped buffer holds `bytes` bytes, and the card has finished writing them.
-    let out = verdict(unsafe { slice::from_raw_parts(map(&readback), bytes) }, A);
-    report(case, "bytes out", out);
+    // The readback buffer is mapped once, before the unmap, and that pointer serves every copy. A map after the unmap
+    // could fail, and the case would end before its lines are printed.
+    let read = map(&readback);
+    let mut held = Held {
+        placed,
+        readback,
+        _heap: heap,
+        row,
+        gpu,
+    };
+
+    // SAFETY: no copy of this case has been made yet, so the card does not use the readback buffer.
+    let before = unsafe { poll_copy(&mut held.gpu, &held.placed, &held.readback, read) };
+    if before.ended != Ended::Finished {
+        let in_use = still_in_use(&[Some(before.ended)]);
+        held.settle(in_use);
+        report_polled(case, "before unmap", &before);
+        if in_use {
+            print_line(format_args!(
+                "{case}: stopped, the copy before the unmap {}",
+                before.state
+            ));
+            print_line(format_args!("{case}: {KEPT}"));
+        } else {
+            print_line(format_args!(
+                "{case}: stopped, the device was removed before the unmap"
+            ));
+            print_line(format_args!("{case}: released"));
+        }
+        return;
+    }
+    report_polled(case, "before unmap", &before);
 
     // From here on the CPU does not touch the page while it is unmapped.
-    let unmapped = row.try_unmap();
+    let unmapped = held.row.try_unmap();
     let unmap_ok = unmapped.is_ok();
     report(case, "unmap while open", map_verdict(unmapped));
     let after_unmap = if unmap_ok {
-        Some(copy_and_report(
-            case,
-            &mut gpu,
-            &placed,
-            &readback,
-            "after unmap",
-        ))
+        // SAFETY: the copy before it finished, so the card does not use the readback buffer now.
+        let polled = unsafe { poll_copy(&mut held.gpu, &held.placed, &held.readback, read) };
+        if still_in_use(&[Some(before.ended), Some(polled.ended)]) {
+            held.settle(true);
+            report_polled(case, "after unmap", &polled);
+            print_line(format_args!(
+                "{case}: map again skipped, the copy after the unmap {}",
+                polled.state
+            ));
+            print_line(format_args!("{case}: {KEPT}"));
+            return;
+        }
+        report_polled(case, "after unmap", &polled);
+        Some(polled.ended)
     } else {
         print_line(format_args!(
             "{case}: copy after unmap skipped, the unmap failed"
@@ -976,45 +1092,42 @@ fn page_unmap_open(case: &str, mut gpu: Gpu) {
         None
     };
 
-    let again = row.map_again();
+    let again = held.row.map_again();
     let mapped = again.is_ok();
     report(case, "map again", map_verdict(again));
-    // A copy is made only when the copy before it finished and the page is mapped again.
-    let after_map_again = if mapped && after_unmap == Some(Ended::Finished) {
-        Some(copy_and_report(
-            case,
-            &mut gpu,
-            &placed,
-            &readback,
-            "after map again",
-        ))
-    } else {
-        let reason = if mapped {
-            "no copy before it finished"
-        } else {
-            "mapping again failed"
-        };
+    let after_map_again = if !mapped {
         print_line(format_args!(
-            "{case}: copy after map again skipped, {reason}"
+            "{case}: copy after map again skipped, mapping again failed"
         ));
         None
+    } else if after_unmap.is_none() {
+        print_line(format_args!(
+            "{case}: copy after map again skipped, the unmap failed, so no copy followed it"
+        ));
+        None
+    } else if after_unmap == Some(Ended::Removed) {
+        print_line(format_args!(
+            "{case}: copy after map again skipped, the device was removed"
+        ));
+        None
+    } else {
+        // SAFETY: the copy before it finished, so the card does not use the readback buffer now.
+        let polled = unsafe { poll_copy(&mut held.gpu, &held.placed, &held.readback, read) };
+        if still_in_use(&[Some(before.ended), after_unmap, Some(polled.ended)]) {
+            held.settle(true);
+            report_polled(case, "after map again", &polled);
+            print_line(format_args!("{case}: {KEPT}"));
+            return;
+        }
+        report_polled(case, "after map again", &polled);
+        Some(polled.ended)
     };
 
-    // The card may still read from or write to these while a copy has not finished, so nothing is released then.
-    let in_use =
-        after_unmap == Some(Ended::Unfinished) || after_map_again == Some(Ended::Unfinished);
+    let in_use = still_in_use(&[Some(before.ended), after_unmap, after_map_again]);
+    held.settle(in_use);
     if in_use {
-        print_line(format_args!(
-            "{case}: kept, the card has not finished its copy"
-        ));
-        // Leaked on purpose: the case ends with the process, and what the card may use is not released under it.
-        std::mem::forget((gpu, heap, placed, readback, row));
+        print_line(format_args!("{case}: {KEPT}"));
     } else {
-        drop(placed);
-        drop(readback);
-        drop(heap);
-        drop(row);
-        drop(gpu);
         print_line(format_args!("{case}: released"));
     }
 }
@@ -1477,6 +1590,48 @@ fn what_a_copy_left_in_the_readback_buffer_is_named() {
     assert_eq!(readback_verdict(&bytes), "unwritten");
 }
 
+#[test]
+fn a_removed_device_ends_a_copy_as_removed_even_when_its_fence_reads_as_reached() {
+    let failed = windows::core::Error::from_hresult(E_FAIL);
+    assert_eq!(copy_ended(Some(E_FAIL), &Ok(true)), Ended::Removed);
+    assert_eq!(copy_ended(Some(E_FAIL), &Ok(false)), Ended::Removed);
+    assert_eq!(copy_ended(Some(E_FAIL), &Err(failed)), Ended::Removed);
+}
+
+#[test]
+fn a_copy_on_a_present_device_ends_by_its_result() {
+    let failed = windows::core::Error::from_hresult(E_FAIL);
+    assert_eq!(copy_ended(None, &Ok(true)), Ended::Finished);
+    assert_eq!(copy_ended(None, &Ok(false)), Ended::Unfinished);
+    assert_eq!(copy_ended(None, &Err(failed)), Ended::Unfinished);
+}
+
+#[test]
+fn objects_stay_in_use_while_a_copy_has_not_finished() {
+    assert!(still_in_use(&[Some(Ended::Unfinished)]));
+    assert!(still_in_use(&[
+        Some(Ended::Finished),
+        Some(Ended::Unfinished)
+    ]));
+    assert!(still_in_use(&[
+        Some(Ended::Finished),
+        None,
+        Some(Ended::Unfinished)
+    ]));
+}
+
+#[test]
+fn objects_are_released_after_a_removal_or_finished_copies() {
+    assert!(!still_in_use(&[]));
+    assert!(!still_in_use(&[Some(Ended::Finished), None, None]));
+    assert!(!still_in_use(&[
+        Some(Ended::Finished),
+        Some(Ended::Removed),
+        None
+    ]));
+    assert!(!still_in_use(&[Some(Ended::Removed)]));
+}
+
 /// The number of bytes that the gated copy moves.
 const GATED_BYTES: usize = 256;
 
@@ -1553,11 +1708,9 @@ fn a_copy_is_refused_while_an_earlier_copy_is_unfinished() {
             .ok(),
         Some(false)
     );
-    assert!(
-        gpu.copy_polled(&upload, &readback, size, Duration::from_millis(50))
-            .is_err(),
-        "a list was recorded over a copy that has not finished"
-    );
+    let refused = gpu.copy_polled(&upload, &readback, size, Duration::from_millis(50));
+    let error = refused.expect_err("a list was recorded over a copy that has not finished");
+    assert_eq!(error.message(), "an earlier copy has not finished");
 
     // SAFETY: the gate is live.
     unsafe { gate.Signal(1) }.expect("the gate opens");
