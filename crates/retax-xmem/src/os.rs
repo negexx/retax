@@ -1,6 +1,6 @@
-//! The Windows calls of the console memory functions: the default blocks, the plain requests that go to `VirtualAlloc`
-//! and `VirtualFree` as they are, and `WindowsOs`, which makes the calls of the page records on the one section and its
-//! placeholders.
+//! The Windows calls of the console memory functions: the default blocks, the large-page blocks, the plain requests that
+//! go to `VirtualAlloc` and `VirtualFree` as they are, and `WindowsOs`, which makes the calls of the page records on the
+//! one section and its placeholders.
 
 use std::ffi::c_void;
 use std::ptr::{
@@ -12,14 +12,15 @@ use windows_sys::Win32::Foundation::{
     SetLastError,
 };
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, FILE_MAP_WRITE, MEM_COMMIT, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE,
-    MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS,
-    MapViewOfFile, MapViewOfFile3, PAGE_NOACCESS, PAGE_READWRITE, SEC_RESERVE, UnmapViewOfFile2,
-    VirtualAlloc, VirtualAlloc2, VirtualFree,
+    CreateFileMappingW, FILE_MAP_WRITE, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT,
+    MEM_EXTENDED_PARAMETER, MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
+    MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+    MapViewOfFile3, MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE,
+    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-use crate::checks::MEM_TOP_DOWN;
+use crate::checks::{LARGE_BOUNDARY, MEM_TOP_DOWN};
 use crate::pages::Os;
 use crate::{PAGE, SECTION_PAGES};
 
@@ -73,6 +74,41 @@ pub(crate) unsafe fn virtual_alloc(
     // SAFETY: the caller says that the program may change the memory at `address`. An address of 0 is null, which lets
     // Windows choose memory that nothing uses. Windows judges the other arguments and returns null if it refuses.
     let block = unsafe { VirtualAlloc(at, size, allocation_type, protect) };
+    if block.is_null() {
+        return Err(last_error());
+    }
+    Ok(block)
+}
+
+/// A new block of `size` bytes of committed memory with the protection `protect`, which starts on a boundary of
+/// `LARGE_BOUNDARY` bytes. It is one ordinary Windows allocation, which `VirtualFree` with `MEM_RELEASE` gives back. The
+/// error is the Windows error code.
+pub(crate) fn allocate_aligned(size: usize, protect: u32) -> Result<*mut c_void, u32> {
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: null_mut(),
+        HighestEndingAddress: null_mut(),
+        Alignment: LARGE_BOUNDARY,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    // The type of the parameter is in the low 8 bits of this field.
+    parameter.Anonymous1._bitfield =
+        u64::from(MemExtendedParameterAddressRequirements.cast_unsigned());
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // SAFETY: a null address lets Windows choose the place, so the call takes memory that nothing uses and changes no
+    // other memory. A null process is this one. `parameter` is the one extended parameter that the count says, and it
+    // and the `requirements` that it points to live until the call returns. Windows judges the size and the protection
+    // and returns null if it refuses.
+    let block = unsafe {
+        VirtualAlloc2(
+            null_mut(),
+            null(),
+            size,
+            MEM_RESERVE | MEM_COMMIT,
+            protect,
+            &raw mut parameter,
+            1,
+        )
+    };
     if block.is_null() {
         return Err(last_error());
     }

@@ -19,7 +19,7 @@ use std::ffi::c_void;
 use std::ptr::{null_mut, with_exposed_provenance_mut};
 
 use windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER;
-use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE};
+use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE};
 
 pub use alloc::{
     install, x_mem_alloc, x_mem_alloc_default, x_mem_free, x_mem_free_default,
@@ -29,7 +29,7 @@ pub use checks::{AllocationHooks, Stop};
 pub use pages::Failed;
 
 use alloc::{stop, with_memory};
-use checks::{Request, physical_pages_flags, virtual_alloc_request};
+use checks::{LARGE_BOUNDARY, Request, physical_pages_flags, virtual_alloc_request};
 use os::WindowsOs;
 use pages::Pages;
 
@@ -140,10 +140,11 @@ impl PageTester {
 /// The size of a page of Windows on x64. `VirtualFree` rounds an address down to it.
 const WINDOWS_PAGE: usize = 0x1000;
 
-/// `XMemVirtualAlloc`. A reservation of 64 KB pages without commit is one that physical pages can be mapped into. Every
-/// other request goes to `VirtualAlloc`, with the program's protection less its graphics access bits. A value that is
-/// not understood, or a commit inside a mappable reservation, stops the program. Gives null when the request fails, with
-/// the last error set.
+/// `XMemVirtualAlloc`. A reservation of 64 KB pages without commit is one that physical pages can be mapped into. A
+/// large-page request gets normal pages on a 2 MB boundary: at address 0 Windows chooses one, and an address off that
+/// boundary is refused. Every other request goes to `VirtualAlloc`. Windows gets the program's protection less its
+/// graphics access bits. A value that is not understood, or a commit inside a mappable reservation, stops the program.
+/// Gives null when the request fails, with the last error set.
 ///
 /// # Safety
 ///
@@ -159,6 +160,20 @@ pub unsafe extern "system" fn x_mem_virtual_alloc(
 ) -> *mut c_void {
     let result = virtual_alloc_request(allocation_type, console_flags, protect)
         .map_err(Failed::Stop)
+        // A large-page request at an address is a plain one there, if the address is on the boundary.
+        .and_then(|request| match request {
+            Request::Large { windows_protect } if address != 0 => {
+                if address.is_multiple_of(LARGE_BOUNDARY) {
+                    Ok(Request::Plain {
+                        windows_type: MEM_COMMIT | MEM_RESERVE,
+                        windows_protect,
+                    })
+                } else {
+                    Err(Failed::Refused)
+                }
+            }
+            request => Ok(request),
+        })
         .and_then(|request| match request {
             Request::Mappable { top_down, protect } => {
                 with_memory(|memory| memory.pages.reserve(address, size, top_down, protect))
@@ -182,8 +197,10 @@ pub unsafe extern "system" fn x_mem_virtual_alloc(
                 // reservation was stopped above, and Windows refuses to reserve over one.
                 Ok(unsafe { os::virtual_alloc(address, size, windows_type, windows_protect) })
             }),
-            // Large-page memory comes in step 2 of the plan. Until then such a request is refused.
-            Request::Large { .. } => Err(Failed::Refused), // step 2
+            // Only a request at address 0 is still a large one here.
+            Request::Large { windows_protect } => {
+                with_memory(|_| Ok(os::allocate_aligned(size, windows_protect)))
+            }
         });
     match finish(result, Err(ERROR_INVALID_PARAMETER)) {
         Ok(block) => block,

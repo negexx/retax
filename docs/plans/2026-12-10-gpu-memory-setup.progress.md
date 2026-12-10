@@ -11,3 +11,7 @@ Step 1: minor (kept): extra test the_graphics_access_bits_are_0x7f800 pins rulin
 Step 1: minor: the 64 KB page size of the new page flags is the spec's statement, from observation; no public source.
 Step 1: minor, to step 2: large-page requests with each graphics bit get a test, and the temporary arm is replaced.
 Step 2: implementer sonnet — unsafe code
+Step 2 ctx7 (Win32 API, learn.microsoft.com, `VirtualAlloc2` and `MEM_ADDRESS_REQUIREMENTS`): `Alignment` is a power of two, 0 or at least the allocation granularity. With a non-null base address the requirements must be all zeroes and the address a multiple of the allocation granularity, so retax passes an alignment only with a null base; a request at an address on the 2 MB boundary goes to `VirtualAlloc`. The size "must always be a multiple of the page size"; on this PC sizes 1, 0x1001 and 0x200001 were accepted all the same, and 0 was refused with error 87.
+Step 2 ctx7 (`windows-rs`): it did not return the extended parameter structures. They were read in the `windows-sys` 0.101 source instead: `MEM_EXTENDED_PARAMETER` needs `Win32_Foundation`, its type is in `_bitfield: u64`, and `MemExtendedParameterAddressRequirements` is 1. No new feature.
+Step 2: the temporary `Request::Large` arm of step 1 is replaced.
+Step 2: minor (kept): an extra `child` case, `large-inside`, covers the stop for a large-page request inside a mappable reservation (review focus 1).

@@ -29,6 +29,8 @@ pub(crate) const PAGE_GRAPHICS_BITS: u32 = PAGE_GRAPHICS_NOACCESS
     | PAGE_GRAPHICS_EXECUTE_READWRITE
     | PAGE_GRAPHICS_COHERENT
     | PAGE_GRAPHICS_NOCACHE;
+/// The boundary that large-page memory starts on: 2 MB.
+pub(crate) const LARGE_BOUNDARY: usize = 0x20_0000;
 /// The `XMemVirtualAlloc` console options that are accepted and ignored. `0` is the value of an ordinary call.
 pub(crate) const CONSOLE_FLAGS: [u32; 7] = [0, 0x3, 0x21, 0x23, 0x181, 0x183, 0x283];
 /// The first arguments of `XMemAllocatePhysicalPages` that are accepted. Each gives 64 KB pages.
