@@ -322,6 +322,15 @@ fn reaches(fence: &ID3D12Fence, value: u64, limit: Duration) -> bool {
     }
 }
 
+/// Prints why the card may still use a copy's buffers, and ends the process without running destructors. A panic would
+/// unwind and release those buffers while the card may still read or write them, so no panic is made on this path.
+fn abort_card_busy(why: &str, error: &windows::core::Error) -> ! {
+    print_line(format_args!(
+        "{why}: {error}; the card may still use the buffers, so the process ends without releasing them"
+    ));
+    std::process::abort()
+}
+
 /// What the card's copies need: a direct queue, one list that is recorded again for each copy, and a fence.
 struct Gpu {
     device: ID3D12Device3,
@@ -462,20 +471,21 @@ impl Gpu {
     }
 
     /// Copies as `submit` does and waits for the card. The time is from handing the list to the queue until the card has
-    /// done it.
+    /// done it. A failure ends the process, since the card may still use the buffers (see `abort_card_busy`).
     fn copy(&mut self, from: &ID3D12Resource, to: &ID3D12Resource, bytes: u64) -> Duration {
         let start = self
             .submit(from, to, bytes)
-            .expect("the copy is handed to the queue");
+            .unwrap_or_else(|error| abort_card_busy("a copy failed", &error));
         // The wait is for `self.next` with a null event. Microsoft's `SetEventOnCompletion` page says: "If hEvent is a
         // null handle, then this API will not return until the specified fence value(s) have been reached."
         // (learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12fence-seteventoncompletion)
         // SAFETY: the fence is live.
-        unsafe {
+        if let Err(error) = unsafe {
             self.fence
                 .SetEventOnCompletion(self.next, HANDLE::default())
+        } {
+            abort_card_busy("the wait for a copy failed", &error);
         }
-        .expect("the copy is waited for");
         start.elapsed()
     }
 
@@ -1893,9 +1903,46 @@ fn warp_gpu() -> Gpu {
     Gpu::new(device(&warp))
 }
 
+/// A gpu with a copy queued behind a gate that is still closed, and the buffers that the copy uses. Dropping it opens the
+/// gate and waits until the queue has finished the copy, and only then are the buffers released. So a test that fails
+/// while the copy is queued releases nothing that the card may still use.
+struct Gated {
+    gpu: Gpu,
+    upload: ID3D12Resource,
+    readback: ID3D12Resource,
+    gate: ID3D12Fence,
+}
+
+impl Gated {
+    /// Opens the gate, unless it is open already.
+    fn open(&self) {
+        // SAFETY: the gate is live.
+        if unsafe { self.gate.GetCompletedValue() } == 0 {
+            // SAFETY: the gate is live.
+            if let Err(error) = unsafe { self.gate.Signal(1) } {
+                abort_card_busy("the gate did not open", &error);
+            }
+        }
+    }
+}
+
+impl Drop for Gated {
+    fn drop(&mut self) {
+        self.open();
+        // SAFETY: the fence is live, and a null event waits until its value is reached (see `Gpu::copy`).
+        if let Err(error) = unsafe {
+            self.gpu
+                .fence
+                .SetEventOnCompletion(self.gpu.next, HANDLE::default())
+        } {
+            abort_card_busy("the wait for the queue failed", &error);
+        }
+    }
+}
+
 /// On the software device: a copy from an upload buffer to a readback buffer, whose queue waits on a gate that is still
-/// closed, so the copy cannot finish. Gives the gpu, the two buffers and the gate, which the test opens with `Signal(1)`.
-fn gated_copy() -> (Gpu, ID3D12Resource, ID3D12Resource, ID3D12Fence) {
+/// closed, so the copy cannot finish until the gate opens.
+fn gated_copy() -> Gated {
     let gpu = warp_gpu();
     let size = u64::try_from(GATED_BYTES).expect("the size fits");
     let upload = gpu.buffer(D3D12_HEAP_TYPE_UPLOAD, size);
@@ -1909,62 +1956,119 @@ fn gated_copy() -> (Gpu, ID3D12Resource, ID3D12Resource, ID3D12Fence) {
     // SAFETY: the call has no pointer arguments.
     let gate: ID3D12Fence =
         unsafe { gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("a gate");
-    // SAFETY: the gate is live, and the test keeps it until the queue has passed it.
+    // SAFETY: the gate is live, and `Gated` keeps it until the queue has passed it.
     unsafe { gpu.queue.Wait(&gate, 1) }.expect("the queue waits");
-    (gpu, upload, readback, gate)
+    Gated {
+        gpu,
+        upload,
+        readback,
+        gate,
+    }
 }
 
 /// A copy that the queue cannot start gives up at its limit, and the wait for it does not go on for ever.
 #[test]
 fn a_polled_copy_gives_up_at_its_limit() {
-    let (mut gpu, upload, readback, gate) = gated_copy();
+    let mut gated = gated_copy();
     let size = u64::try_from(GATED_BYTES).expect("the size fits");
     assert_eq!(
-        gpu.copy_polled(&upload, &readback, size, Duration::from_millis(50))
+        gated
+            .gpu
+            .copy_polled(
+                &gated.upload,
+                &gated.readback,
+                size,
+                Duration::from_millis(50)
+            )
             .ok(),
         Some(false)
     );
 
-    // SAFETY: the gate is live.
-    unsafe { gate.Signal(1) }.expect("the gate opens");
+    gated.open();
     assert!(
-        reaches(&gpu.fence, gpu.next, Duration::from_secs(10)),
+        reaches(&gated.gpu.fence, gated.gpu.next, Duration::from_secs(10)),
         "the first copy did not finish"
     );
     // SAFETY: the mapped buffer holds `GATED_BYTES` bytes, and the card is idle.
     fill(
-        unsafe { slice::from_raw_parts_mut(map(&readback), GATED_BYTES) },
+        unsafe { slice::from_raw_parts_mut(map(&gated.readback), GATED_BYTES) },
         C,
     );
     assert_eq!(
-        gpu.copy_polled(&upload, &readback, size, Duration::from_secs(10))
+        gated
+            .gpu
+            .copy_polled(
+                &gated.upload,
+                &gated.readback,
+                size,
+                Duration::from_secs(10)
+            )
             .ok(),
         Some(true)
     );
     // SAFETY: the mapped buffer holds `GATED_BYTES` bytes, and the card has finished writing them.
-    let bytes = unsafe { slice::from_raw_parts(map(&readback), GATED_BYTES) };
+    let bytes = unsafe { slice::from_raw_parts(map(&gated.readback), GATED_BYTES) };
     assert_eq!(first_wrong(bytes, B), None);
 }
 
 /// No list is recorded over a copy that has not finished: the next copy is refused, and the one before still runs.
 #[test]
 fn a_copy_is_refused_while_an_earlier_copy_is_unfinished() {
-    let (mut gpu, upload, readback, gate) = gated_copy();
+    let mut gated = gated_copy();
     let size = u64::try_from(GATED_BYTES).expect("the size fits");
     assert_eq!(
-        gpu.copy_polled(&upload, &readback, size, Duration::from_millis(50))
+        gated
+            .gpu
+            .copy_polled(
+                &gated.upload,
+                &gated.readback,
+                size,
+                Duration::from_millis(50)
+            )
             .ok(),
         Some(false)
     );
-    let refused = gpu.copy_polled(&upload, &readback, size, Duration::from_millis(50));
+    let refused = gated.gpu.copy_polled(
+        &gated.upload,
+        &gated.readback,
+        size,
+        Duration::from_millis(50),
+    );
     let error = refused.expect_err("a list was recorded over a copy that has not finished");
     assert_eq!(error.message(), "an earlier copy has not finished");
 
-    // SAFETY: the gate is live.
-    unsafe { gate.Signal(1) }.expect("the gate opens");
+    gated.open();
     assert!(
-        reaches(&gpu.fence, gpu.next, Duration::from_secs(10)),
+        reaches(&gated.gpu.fence, gated.gpu.next, Duration::from_secs(10)),
         "the first copy did not finish"
+    );
+}
+
+/// Dropping a gated copy finishes the copy before its buffers are released, so a test that fails while the copy is queued
+/// releases nothing that the card may still use.
+#[test]
+fn a_gated_copy_is_finished_when_it_is_dropped() {
+    let mut gated = gated_copy();
+    let size = u64::try_from(GATED_BYTES).expect("the size fits");
+    assert_eq!(
+        gated
+            .gpu
+            .copy_polled(
+                &gated.upload,
+                &gated.readback,
+                size,
+                Duration::from_millis(50)
+            )
+            .ok(),
+        Some(false)
+    );
+    let fence = gated.gpu.fence.clone();
+    drop(gated);
+    // SAFETY: the fence is live, since this test holds a reference to it.
+    let completed = unsafe { fence.GetCompletedValue() };
+    assert_eq!(
+        completed, 1,
+        "the copy did not finish before it was dropped"
     );
 }
 
