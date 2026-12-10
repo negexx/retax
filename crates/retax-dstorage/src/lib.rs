@@ -1,6 +1,7 @@
 //! The console `DirectStorage` library `XCRDAPI.dll`, for Windows x64. `DStorageGetFactory` gives the program one factory
 //! that retax makes: a pointer to a method table of the console's shape. The factory counts references, takes the
-//! staging buffer size, and stops the run at every other method, naming its position.
+//! staging buffer size, and stops the run at every other method, naming its position. A file object has a method table
+//! of its own: it counts references, closes its file with the last one, and stops the run at every other method.
 
 #![warn(
     clippy::undocumented_unsafe_blocks,
@@ -33,7 +34,7 @@ unsafe impl Sync for Table {}
 
 /// An object retax makes, as a stop names it.
 trait Interface {
-    /// The name of the object's interface.
+    /// The name a stop gives the object's interface.
     const NAME: &'static str;
 }
 
@@ -51,6 +52,8 @@ macro_rules! stops {
         stops!($object; [$($position,)* $($position + $step),*] $($rest)*)
     };
 }
+
+mod file;
 
 /// For every position, the method that stops the run and names the factory and that position.
 const STOPS: [*const (); METHODS] = stops!(Factory; [0] 1 2 4 8 16 32);
