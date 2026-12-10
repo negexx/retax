@@ -36,6 +36,12 @@ unsafe fn pc_of_list<'a>(this: *mut c_void, method: &str) -> &'a ID3D12GraphicsC
     unsafe { object::this_of(this, Kind::CommandList, method) }
 }
 
+// `swap_resource` reads and writes the whole field as one pointer, so the field must be exactly one pointer wide.
+const _: () = assert!(
+    std::mem::size_of::<ManuallyDrop<Option<ID3D12Resource>>>()
+        == std::mem::size_of::<*mut c_void>()
+);
+
 /// Replaces the retax resource that `field` of a copied structure holds with the PC resource it stands for. A null stays
 /// null.
 ///
@@ -127,7 +133,7 @@ unsafe extern "system" fn copy_texture_region(
 ///
 /// # Safety
 ///
-/// `this` is an object retax made, and `barriers` holds `count` barriers with retax's resources in them.
+/// `this` is an object retax made, and `barriers` is null or holds `count` barriers with retax's resources in them.
 unsafe extern "system" fn resource_barrier(
     this: *mut c_void,
     count: u32,
@@ -137,7 +143,7 @@ unsafe extern "system" fn resource_barrier(
     // SAFETY: the program passes the object it calls the method on.
     let list = unsafe { pc_of_list(this, METHOD) };
     // SAFETY: the program passes `count` barriers, and a barrier owns nothing.
-    let mut barriers = unsafe { object::copied(barriers, count) };
+    let mut barriers = unsafe { object::copied(barriers, count, METHOD) };
     for barrier in &mut barriers {
         match barrier.Type {
             D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {

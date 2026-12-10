@@ -539,6 +539,42 @@ fn the_heap_start_is_the_return_value() {
     free(device);
 }
 
+/// Every kind of object counts its references in the same way: position 1 takes one and gives the new count, and
+/// position 2 gives one back. The device is counted by its own test.
+#[test]
+fn every_kind_counts_its_references() {
+    let device = device();
+    let queue = created(|out| queue(device, out));
+    let allocator = created(|out| allocator(device, out));
+    let list = created(|out| list(device, allocator, out));
+    let heap = created(|out| descriptor_heap(device, out));
+    let target = created(|out| {
+        resource(
+            device,
+            D3D12_HEAP_TYPE_DEFAULT,
+            &picture(),
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            out,
+        )
+    });
+    let fence = created(|out| fence(device, out));
+
+    for object in [queue, allocator, list, heap, target, fence] {
+        // SAFETY: position 1 of every object is `AddRef`, which takes one reference and gives the new count.
+        let add_ref: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(object, 1) };
+        // SAFETY: position 2 of every object is `Release`, which gives one reference back and gives the new count.
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { method(object, 2) };
+        // SAFETY: the test holds one reference, so the object is alive; this takes a second.
+        assert_eq!(unsafe { add_ref(object) }, 2);
+        // SAFETY: gives back the reference taken above, which leaves the test's own.
+        assert_eq!(unsafe { release(object) }, 1);
+    }
+
+    for object in [fence, target, heap, list, allocator, queue, device] {
+        free(object);
+    }
+}
+
 /// The aliasing and the unordered access barriers that the PC accepts on committed resources.
 #[test]
 fn aliasing_and_uav_barriers_reach_the_pc() {

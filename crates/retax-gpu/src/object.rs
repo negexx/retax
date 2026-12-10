@@ -146,15 +146,29 @@ pub(crate) unsafe fn pc_pointer<T: Interface>(
     pc.map_or(null_mut(), Interface::as_raw)
 }
 
-/// A copy of the `count` elements at `first`, so that the program's array stays as it is. A null `first` gives none.
+/// The most elements that `copied` copies. A program that passes more is stopped before anything is allocated.
+const COPY_LIMIT: u32 = 65536;
+
+/// A copy of the `count` elements at `first`, so that the program's array stays as it is. A `count` of zero gives an
+/// empty copy. A null `first` with elements, or a `count` above `COPY_LIMIT`, stops the run and names `method`.
 ///
 /// # Safety
 ///
 /// `first` must be null or valid for reading `count` elements, and a `T` must own nothing, as the copy shares it with
 /// the program.
-pub(crate) unsafe fn copied<T>(first: *const T, count: u32) -> Vec<T> {
-    if first.is_null() {
+pub(crate) unsafe fn copied<T>(first: *const T, count: u32, method: &str) -> Vec<T> {
+    if count == 0 {
         return Vec::new();
+    }
+    if first.is_null() {
+        stop(&format!(
+            "{method} was passed a null array with a count of {count}"
+        ));
+    }
+    if count > COPY_LIMIT {
+        stop(&format!(
+            "{method} was passed a count of {count}, above the limit of {COPY_LIMIT}"
+        ));
     }
     (0..count as usize)
         // SAFETY: `index` is under `count`, so the element is readable. The read does not assume alignment.
@@ -186,6 +200,8 @@ pub(crate) unsafe fn check_interface(riid: *const GUID, accepted: &[GUID], metho
 
 /// Position 1 of every kind: takes a reference and gives the new count.
 ///
+/// Source: assumed from PC `IUnknown::AddRef`, position 1.
+///
 /// # Safety
 ///
 /// `this` must be a live object that `wrap` made.
@@ -197,6 +213,8 @@ pub(crate) unsafe extern "system" fn add_ref(this: *mut Header) -> u32 {
 }
 
 /// Position 2 of every kind: gives a reference back, frees the object with the last one and gives the new count.
+///
+/// Source: observed: the PC position.
 ///
 /// # Safety
 ///

@@ -31,7 +31,7 @@ unsafe fn pc_of_queue<'a>(this: *mut c_void, method: &str) -> &'a ID3D12CommandQ
 ///
 /// # Safety
 ///
-/// `this` is an object retax made, and `lists` holds `count` command lists.
+/// `this` is an object retax made, and `lists` is null or holds `count` command lists.
 unsafe extern "system" fn execute_command_lists(
     this: *mut c_void,
     count: u32,
@@ -41,7 +41,7 @@ unsafe extern "system" fn execute_command_lists(
     // SAFETY: the program passes the object it calls the method on.
     let queue = unsafe { pc_of_queue(this, METHOD) };
     // SAFETY: the program passes `count` pointers at `lists`, and a pointer owns nothing.
-    let lists = unsafe { object::copied(lists, count) };
+    let lists = unsafe { object::copied(lists, count, METHOD) };
     let lists: Vec<*mut c_void> = lists
         .into_iter()
         .map(|list| {

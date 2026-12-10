@@ -21,11 +21,13 @@ use std::sync::atomic::AtomicU32;
 use retax_gpu::{DeviceChoice, amd_adapter_present, create_device, functions, set_stop_hook};
 use windows::Win32::Foundation::LUID;
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE,
-    D3D12_FENCE_FLAGS, D3D12_RESOURCE_ALIASING_BARRIER, D3D12_RESOURCE_BARRIER,
-    D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_TYPE, D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC,
+    D3D12_COMMAND_QUEUE_FLAG_NONE, D3D12_FENCE_FLAG_NONE, D3D12_FENCE_FLAGS,
+    D3D12_RESOURCE_ALIASING_BARRIER, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0,
+    D3D12_RESOURCE_BARRIER_TYPE, D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
     D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_UAV_BARRIER, ID3D12CommandAllocator,
-    ID3D12Device, ID3D12Device11, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource,
+    ID3D12CommandQueue, ID3D12Device, ID3D12Device11, ID3D12Fence, ID3D12GraphicsCommandList,
+    ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS,
@@ -138,6 +140,35 @@ fn create_list(device: *mut c_void, pipeline: *mut c_void) -> *mut c_void {
     list
 }
 
+/// Asks `device` for a direct command queue.
+fn create_queue(device: *mut c_void) -> *mut c_void {
+    let desc = D3D12_COMMAND_QUEUE_DESC {
+        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+        Priority: 0,
+        Flags: D3D12_COMMAND_QUEUE_FLAG_NONE,
+        NodeMask: 0,
+    };
+    let mut queue = null_mut();
+    // SAFETY: position 8 of a device is `CreateCommandQueue`.
+    let create: unsafe extern "system" fn(
+        *mut c_void,
+        *const D3D12_COMMAND_QUEUE_DESC,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT = unsafe { method_as(device, 8) };
+    // SAFETY: the device is live, and the description and the place for the queue live across the call.
+    let result = unsafe {
+        create(
+            device,
+            &raw const desc,
+            &ID3D12CommandQueue::IID,
+            &raw mut queue,
+        )
+    };
+    assert_eq!(result.0, 0);
+    queue
+}
+
 /// A retax object in the place where a PC structure holds a resource, as a program fills it in.
 fn as_resource(object: *mut c_void) -> ManuallyDrop<Option<ID3D12Resource>> {
     // SAFETY: both are one pointer wide, and the value is never used as an interface nor dropped.
@@ -236,6 +267,10 @@ fn print_and_exit_with_5(message: &str) -> ! {
 }
 
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "each case is one arm of this match, so the match is long by design"
+)]
 fn child() {
     let Ok(case) = std::env::var(CASE) else {
         return;
@@ -293,6 +328,51 @@ fn child() {
                 ..Default::default()
             };
             record(list, &barrier);
+        }
+        "fence as an aliasing barrier's first resource" => {
+            let device = create(&ID3D12Device::IID);
+            let fence = create_fence(device, &ID3D12Fence::IID);
+            let list = create_list(device, null_mut());
+            let barrier = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Aliasing: ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                        pResourceBefore: as_resource(fence),
+                        pResourceAfter: as_resource(null_mut()),
+                    }),
+                },
+                ..Default::default()
+            };
+            record(list, &barrier);
+        }
+        "null barrier array" => {
+            let device = create(&ID3D12Device::IID);
+            let list = create_list(device, null_mut());
+            // SAFETY: position 26 of a command list is `ResourceBarrier`.
+            let record: unsafe extern "system" fn(*mut c_void, u32, *const D3D12_RESOURCE_BARRIER) =
+                unsafe { method_as(list, 26) };
+            // SAFETY: the array is null, which the method accepts; with a count of one it stops before reading it.
+            unsafe { record(list, 1, null()) };
+        }
+        "huge barrier count" => {
+            let device = create(&ID3D12Device::IID);
+            let list = create_list(device, null_mut());
+            let barrier = D3D12_RESOURCE_BARRIER::default();
+            // SAFETY: position 26 of a command list is `ResourceBarrier`.
+            let record: unsafe extern "system" fn(*mut c_void, u32, *const D3D12_RESOURCE_BARRIER) =
+                unsafe { method_as(list, 26) };
+            // SAFETY: outside the documented contract on purpose: the count is above the limit, so the method stops
+            // before it reads the array, and the one barrier is all that exists.
+            unsafe { record(list, u32::MAX, &raw const barrier) };
+        }
+        "null command list array" => {
+            let device = create(&ID3D12Device::IID);
+            let queue = create_queue(device);
+            // SAFETY: position 10 of a queue is `ExecuteCommandLists`.
+            let execute: unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void) =
+                unsafe { method_as(queue, 10) };
+            // SAFETY: the array is null, which the method accepts; with a count of one it stops before reading it.
+            unsafe { execute(queue, 1, null()) };
         }
         "unknown barrier type" => {
             let device = create(&ID3D12Device::IID);
@@ -435,10 +515,42 @@ fn both_resources_of_an_aliasing_barrier_are_checked() {
 }
 
 #[test]
+fn the_first_resource_of_an_aliasing_barrier_is_checked() {
+    assert_stops(
+        "fence as an aliasing barrier's first resource",
+        "error: command list method 26 was passed an object that retax did not make as a resource\n",
+    );
+}
+
+#[test]
 fn a_barrier_of_an_unknown_type_stops() {
     assert_stops(
         "unknown barrier type",
         "error: command list method 26 was passed a barrier of type 3, which is not implemented\n",
+    );
+}
+
+#[test]
+fn a_null_barrier_array_with_a_count_stops() {
+    assert_stops(
+        "null barrier array",
+        "error: command list method 26 was passed a null array with a count of 1\n",
+    );
+}
+
+#[test]
+fn a_huge_barrier_count_stops_before_allocating() {
+    assert_stops(
+        "huge barrier count",
+        "error: command list method 26 was passed a count of 4294967295, above the limit of 65536\n",
+    );
+}
+
+#[test]
+fn a_null_command_list_array_with_a_count_stops() {
+    assert_stops(
+        "null command list array",
+        "error: command queue method 10 was passed a null array with a count of 1\n",
     );
 }
 
