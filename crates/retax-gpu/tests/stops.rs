@@ -501,6 +501,16 @@ fn assert_stops(case: &str, message: &str) {
     assert!(stderr.contains(message), "{stderr}");
 }
 
+/// The exit code of an abort on Windows, which `process::abort` gives: `STATUS_STACK_BUFFER_OVERRUN`.
+const ABORT_CODE: i32 = -1_073_740_791;
+
+/// Checks that the child of `case` was stopped as a crash: it aborted, after saying `message`.
+fn assert_aborts(case: &str, message: &str) {
+    let (code, stderr) = run_child(case);
+    assert_eq!(code, Some(ABORT_CODE), "{stderr}");
+    assert!(stderr.contains(message), "{stderr}");
+}
+
 /// Checks that the child of `case` ran to its end, so that nothing stopped it.
 fn assert_passes(case: &str) {
     let (code, stderr) = run_child(case);
@@ -555,8 +565,8 @@ fn a_stop_calls_the_hook_when_one_is_set() {
 }
 
 #[test]
-fn a_stop_whose_hook_panics_still_prints_and_exits_with_4() {
-    assert_stops(
+fn a_stop_whose_hook_panics_prints_and_aborts() {
+    assert_aborts(
         "position 17 with a panicking hook",
         "error: device method 17 is not implemented\n",
     );
