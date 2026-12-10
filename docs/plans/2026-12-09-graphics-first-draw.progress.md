@@ -45,3 +45,6 @@ Minor (open): an unreadable status file is reported as "program was not started"
 Minor (open): a stop raised while a thread exits is tested with a thread-local value, not a loaded DLL.
 Minor (open): a real title's command list asks for a non-PC interface ID, which retax stops on. Left out on purpose: it needs the console call read from the game, and is a feature of its own.
 Verify: on d185dbf, cargo test --workspace (591 passed, 0 failed), release tests of retax-gpu and of run and graphics, clippy, fmt, the four test titles -> pass; retax run prints "program returned 15634" with and without --software-device on the RX 6650 XT.
+Merge: main with PR 10 (slice 4) merged in dd11812. Implementer Haiku.
+Ruling: graphics stops go through main's stop_program (TerminateProcess, no DLL end calls), and --software-device may come before or after the program. — Slice 4 merged first, so its layout wins. — If wrong: a stopped program's DLLs get no chance to clean up.
+Verify: on dd11812, cargo test --workspace (765 passed, 0 failed), release tests of retax-gpu and the four end-to-end files, clippy, fmt, the six test titles -> pass; retax run prints "program returned 15634" on the RX 6650 XT and on the software device.
