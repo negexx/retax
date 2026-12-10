@@ -82,7 +82,7 @@ Rejected:
 
 ### 3. `OpenFile` at position 4, test first
 
-- Files: Modify `crates/retax-dstorage/Cargo.toml` (add `retax-files = { path = "../retax-files" }` and `windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }`), `Cargo.lock`, `crates/retax-dstorage/src/lib.rs` (`methods[4] = file::open_file`) and `crates/retax-dstorage/src/file.rs`. Create `crates/retax-dstorage/tests/open_file.rs`.
+- Files: Modify `crates/retax-dstorage/Cargo.toml` (add `retax-files = { path = "../retax-files" }` and `windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }`), `Cargo.lock`, `crates/retax-dstorage/src/lib.rs` (`methods[4] = file::open_file`) and `crates/retax-dstorage/src/file.rs` (its `cfg_attr` on `new_file_object` goes). Create `crates/retax-dstorage/tests/open_file.rs`.
 - Interface:
   - `unsafe extern "system" fn open_file(_this: *const Factory, path: *const u16, _riid: *const c_void, file: *mut *mut c_void) -> i32`.
   - The order inside `open_file`:
@@ -105,7 +105,8 @@ Rejected:
     - `title()` builds `CARGO_TARGET_TMPDIR/retax-dstorage/open-file/title` once, inside a `OnceLock`: it writes `retax-dstorage-test-share.bin` and `retax-dstorage-test-folder.bin` into it, keeps a copy of their bytes, and calls `retax_files::install(&title)`. It writes `retax-dstorage-test-outside.bin` beside the folder.
     - Sharing, one test on `retax-dstorage-test-share.bin`: through the factory's table, its `G:` path gives `S_OK` and a non-null object. While that object is held, a second `OpenFile` of it succeeds, and `OpenOptions::new().write(true)` on the real path fails with OS error 32. After both objects are released (each `Release` gives 0), the write open succeeds, with no write made.
     - The folder, one test on `retax-dstorage-test-folder.bin`: its `G:` path opens and is released, and then its bytes and the folder's entries are those that `title()` kept.
-    - `G:etax-dstorage-test-absent.bin`, and an absent file outside `G:`, both give `0x8007_0002` and a null result.
+    - `G:
+etax-dstorage-test-absent.bin`, and an absent file outside `G:`, both give `0x8007_0002` and a null result.
     - `retax-dstorage-test-outside.bin`, by its path outside `G:`, opens.
 - Reuse: `dstorage_get_factory`, the table-reading pattern of the existing tests, `retax_files::{install, create_file_w}`.
 - New API: before coding, look up `HandleOrInvalid` and `OwnedHandle::try_from` in the Rust std documentation through ctx7.
@@ -134,7 +135,7 @@ Rejected:
 ### 5. ADR, roadmap, spec status and the full gate
 
 - Files: Create `docs/decisions/0011-storage-files-through-the-title-drive.md`. Modify `docs/roadmap.md`, `docs/specs/2026-12-10-storage-open-file.md` (status approved).
-- ADR 0011, in the shape of ADR 0009: the dependency `retax-dstorage` -> `retax-files` and why it fits ADR 0002; the file is opened at `OpenFile`, read-only and shared for reading only; the heap object (`Box`, a saturating `AtomicU32`, Release and Acquire ordering, freed at the last `Release`); the `HRESULT` mapping of Windows errors; stops named per interface through the `Interface` trait; the rejected alternatives above.
+- ADR 0011, in the shape of ADR 0009: the dependency `retax-dstorage` -> `retax-files` and why it fits ADR 0002; the file is opened at `OpenFile`, read-only and shared for reading only; the file object trusts its pointer, as it keeps no live set; the heap object (`Box`, a saturating `AtomicU32`, Release and Acquire ordering, freed at the last `Release`); the `HRESULT` mapping of Windows errors; stops named per interface through the `Interface` trait; the rejected alternatives above.
 - Roadmap: slice 10 under "Slices done"; stage 3 names the opening of files; "Next" also names a stop at an `IDStorageFile` method.
 - Blocked by: 4, and slice 9 step 7 merged here, so that ADR 0010 and its roadmap lines are in place.
 - Check: `$C cargo check --workspace --all-targets && $C cargo test --workspace && $C cargo clippy --workspace --all-targets -- -D warnings && cargo fmt --all -- --check` all pass. Then, by hand, `retax run --stop-on-missing` on a program that opens a file through the factory runs past that call.
@@ -143,7 +144,7 @@ Rejected:
 
 | Risk | How it shows | Back out |
 |---|---|---|
-| A wrong ordering or a double free in `Release` | The thread test of step 2 crashes, or the exclusive open fails | Set position 4 back to a stop. The file object then cannot be reached |
+| An early or double free in `Release` (a wrong ordering cannot show in a test on x86, so the orderings are argued by reading) | The thread test of step 2 crashes, or the exclusive open fails | Set position 4 back to a stop. The file object then cannot be reached |
 | Slice 9 changes `create_file_w`'s signature, or its rule before `install` | Step 3 fails to compile, or the refusal test fails | Adjust the call or the test. The rule stays in `retax-files` |
 | The share mode of a `G:` path is widened by the stand-in | The OS-error-32 test of step 3 | Fix in `retax-files` |
 | The dependency on `retax-files` is wrong under ADR 0002 | ADR review | Swap it for a function pointer set in `child_steps`. Only `open_file`'s call changes |

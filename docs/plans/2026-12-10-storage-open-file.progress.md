@@ -5,3 +5,7 @@ Branch: `claude/slice10-open-file`, in a linked worktree. It starts from slice 9
 Step 1: implementer sonnet — unsafe code
 Minor, step 1: the interface argument of a stop is tested only with the factory until step 2's file tests.
 Step 1: complete (commits 8a6769a..ac6cfdd, check: cargo test -p retax-dstorage and -p retax --test dstorage -> pass)
+Merge: slice 9's branch up to 71f0203 (install and the reading stand-ins), 154ce7c.
+Step 2: implementer sonnet — unsafe code
+Minor, step 2: no test can see a wrong ordering or a missing fence in `release`; the plan's risk row now says so. Test cleanup runs after the assertions. The file object trusts its pointer (ADR 0011 says so).
+Step 2: complete (commits 154ce7c..8dcab55, check: cargo test -p retax-dstorage file:: and clippy -> pass)
