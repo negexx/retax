@@ -55,7 +55,7 @@ Rejected: only the call that a run makes today, because a function left out fail
 
 ## The path rule
 
-A path is on the title drive when it starts with `G:`, in either case, after an optional `\\?\`. Windows normalizes it first (`GetFullPathNameW`), so `.` and `..` cannot go above the root of the drive. What follows `G:\` is then appended to the program's folder. Every other path reaches Windows unchanged. On a PC that has its own `G:` drive, the program still gets its folder.
+A path is on the title drive when it starts with `G:`, in either case, after an optional `\\?\`, `\\.\` (either separator in both) or `\??\`. Windows normalizes it first (`GetFullPathNameW`), so `.` and `..` cannot go above the root of the drive. What follows `G:\` is then appended to the program's folder. Every other path reaches Windows unchanged. On a PC that has its own `G:` drive, the program still gets its folder.
 
 ## Reading and writing
 
@@ -78,6 +78,7 @@ A call that only reads is answered from the program's folder. A call that could 
 - Every covered file call of a program now passes through retax, so a wrong pass-through breaks paths that are not on `G:`. Mitigation: a test of each function with such a path.
 - A program that opens a folder on `G:` as a handle gets an error.
 - A DLL beside the program with the name of a library in the table answers its imports before retax does, so those calls are not covered. A `G:` path then fails at Windows.
+- Other names of the same drive, such as a volume GUID path, `\\?\GLOBALROOT\...` or a network share like `\\localhost\G$\`, are not the title drive and reach Windows. A title does not use them.
 - This slice does not protect the folder against a write through another path. Nothing changes there.
 
 ## Test seams
