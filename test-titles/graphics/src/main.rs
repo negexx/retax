@@ -91,7 +91,10 @@ const GET_BUFFER_SIZE: usize = 4;
 #[repr(C)]
 struct Guid(u32, u16, u16, [u8; 8]);
 
-// The game asks for the device as `ID3D12Device11`. The others are the PC's IDs of each object's first interface.
+// The game asks for the device as `ID3D12Device11`, and for the queue, the allocator and the heap by their PC IDs
+// (observed). The other IDs are assumed to be the PC's IDs of each object's first interface. The game makes its command
+// list with a console-only method and a non-PC ID, so the PC ID of the command list and its position 12 are assumed.
+// The device call's second argument is a console-only structure, passed as null on purpose: retax does not read it.
 const IID_DEVICE: Guid = Guid(
     0x5405_c344,
     0xd457,
@@ -156,6 +159,9 @@ const BLEND_ONE: u32 = 2;
 const BLEND_OP_ADD: u32 = 1;
 const LOGIC_OP_NOOP: u32 = 4;
 const COLOR_WRITE_ENABLE_ALL: u8 = 0xF;
+const COMPARISON_FUNC_LESS: u32 = 2;
+const COMPARISON_FUNC_ALWAYS: u32 = 8;
+const STENCIL_OP_KEEP: u32 = 1;
 const FILL_MODE_SOLID: u32 = 3;
 const CULL_MODE_NONE: u32 = 1;
 const TOPOLOGY_TYPE_TRIANGLE: u32 = 3;
@@ -631,6 +637,28 @@ fn shader(code: &'static [u8]) -> ShaderBytecode {
     }
 }
 
+/// The blending that `CD3DX12_DEFAULT` gives: none, and every colour channel written.
+const DEFAULT_TARGET: RenderTargetBlendDesc = RenderTargetBlendDesc {
+    blend_enable: 0,
+    logic_op_enable: 0,
+    src_blend: BLEND_ONE,
+    dest_blend: BLEND_ZERO,
+    blend_op: BLEND_OP_ADD,
+    src_blend_alpha: BLEND_ONE,
+    dest_blend_alpha: BLEND_ZERO,
+    blend_op_alpha: BLEND_OP_ADD,
+    logic_op: LOGIC_OP_NOOP,
+    write_mask: COLOR_WRITE_ENABLE_ALL,
+};
+
+/// The stencil operations that `CD3DX12_DEFAULT` gives a face: keep the stencil value, and always pass the test.
+const DEFAULT_STENCIL_FACE: StencilOpDesc = StencilOpDesc {
+    fail: STENCIL_OP_KEEP,
+    depth_fail: STENCIL_OP_KEEP,
+    pass: STENCIL_OP_KEEP,
+    function: COMPARISON_FUNC_ALWAYS,
+};
+
 fn pipeline_state(device: *mut c_void, root_signature: *mut c_void) -> Result<*mut c_void, u32> {
     // SAFETY: every field of the description is a number or a raw pointer, for which all zeros is a value. Zero means
     // none or off for the fields not set below.
@@ -639,19 +667,13 @@ fn pipeline_state(device: *mut c_void, root_signature: *mut c_void) -> Result<*m
     let [vertex_shader, pixel_shader] = *black_box(&SHADERS);
     desc.vs = shader(vertex_shader);
     desc.ps = shader(pixel_shader);
-    // No blending: the values are the documented defaults.
-    desc.blend.render_targets[0] = RenderTargetBlendDesc {
-        blend_enable: 0,
-        logic_op_enable: 0,
-        src_blend: BLEND_ONE,
-        dest_blend: BLEND_ZERO,
-        blend_op: BLEND_OP_ADD,
-        src_blend_alpha: BLEND_ONE,
-        dest_blend_alpha: BLEND_ZERO,
-        blend_op_alpha: BLEND_OP_ADD,
-        logic_op: LOGIC_OP_NOOP,
-        write_mask: COLOR_WRITE_ENABLE_ALL,
-    };
+    // Zero is not a valid comparison, stencil, blend or blend operation value, so these take the defaults that
+    // `CD3DX12_DEFAULT` gives. Render targets 1 to 7 are unused, and get the same blending, so none of them holds an
+    // invalid zero.
+    desc.blend.render_targets = [DEFAULT_TARGET; 8];
+    desc.depth_stencil.depth_function = COMPARISON_FUNC_LESS;
+    desc.depth_stencil.front_face = DEFAULT_STENCIL_FACE;
+    desc.depth_stencil.back_face = DEFAULT_STENCIL_FACE;
     desc.sample_mask = u32::MAX;
     desc.rasterizer.fill_mode = FILL_MODE_SOLID;
     desc.rasterizer.cull_mode = CULL_MODE_NONE;
@@ -956,8 +978,9 @@ fn run(queue: *mut c_void, list: *mut c_void, fence: *mut c_void) -> Result<(), 
         signal(queue, fence, 1)
     };
     succeeded(13, signalled)?;
-    // SAFETY: the signature is `ID3D12Fence::SetEventOnCompletion`. With no event the call returns only when the fence
-    // has reached the value.
+    // Assumed, not verified against Microsoft's documentation: with a null event, the call returns only once the fence
+    // has reached the value. The check of the completed value below stops the run at step 15 if the fence has not.
+    // SAFETY: the signature is `ID3D12Fence::SetEventOnCompletion`, and `fence` is a live object.
     let waited = unsafe {
         let call: unsafe extern "system" fn(*mut c_void, u64, *mut c_void) -> i32 =
             method(fence, SET_EVENT_ON_COMPLETION);
@@ -976,7 +999,8 @@ fn run(queue: *mut c_void, list: *mut c_void, fence: *mut c_void) -> Result<(), 
     Ok(())
 }
 
-/// Reads the picture in `readback`: red in the middle, inside the triangle, and blue near each corner.
+/// Reads the picture in `readback`: red in the middle, inside the triangle, and blue near each corner and at (20, 20),
+/// which a vertically mirrored triangle covers.
 fn check(readback: *mut c_void) -> Result<(), u32> {
     let whole = Range {
         begin: 0,
@@ -1006,7 +1030,7 @@ fn check(readback: *mut c_void) -> Result<(), u32> {
     if pixel(32, 32) != [0xFF, 0, 0, 0xFF] {
         return Err(17);
     }
-    for (column, row) in [(2, 2), (61, 2), (2, 61), (61, 61)] {
+    for (column, row) in [(2, 2), (61, 2), (2, 61), (61, 61), (20, 20)] {
         if pixel(column, row) != [0, 0, 0xFF, 0xFF] {
             return Err(18);
         }
