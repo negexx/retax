@@ -1,6 +1,9 @@
 //! The console `DirectStorage` library `XCRDAPI.dll`, for Windows x64. `DStorageGetFactory` gives the program one factory
-//! that retax makes: a pointer to a method table of the console's shape. The factory counts references, takes the
-//! staging buffer size, and stops the run at every other method, naming its position.
+//! that retax makes: a pointer to a method table of the console's shape. The factory counts references, opens files,
+//! takes the staging buffer size, and stops the run at every other method, naming its position. `OpenFile` gives a file
+//! object, which holds its file open for reading. A path means what it means in the program's own file calls
+//! (`retax-files`). A file object has a method table of its own: it counts references, closes its file with the last
+//! one, and stops the run at every other method.
 
 #![warn(
     clippy::undocumented_unsafe_blocks,
@@ -24,32 +27,46 @@ const E_POINTER: i32 = 0x8000_4003_u32.cast_signed();
 /// method still stops by name.
 const METHODS: usize = 64;
 
-/// The method table of the factory. Each entry is called with its own signature.
+/// The method table of an object. Each entry is called with its own signature.
 #[repr(transparent)]
 struct Table([*const (); METHODS]);
 
 // SAFETY: a table is never written, and its entries are addresses of functions, which any thread may call.
 unsafe impl Sync for Table {}
 
-/// Builds the list `stop_at::<0>` to `stop_at::<63>`. A loop cannot vary a const generic, so each recursion repeats
-/// the positions it has, moved up by the next step, which doubles the list.
+/// An object retax makes, as a stop names it.
+trait Interface {
+    /// The name a stop gives the object's interface.
+    const NAME: &'static str;
+}
+
+impl Interface for Factory {
+    const NAME: &'static str = "IDStorageFactory";
+}
+
+/// Builds the list `stop_at::<T, 0>` to `stop_at::<T, 63>`, where `T` is the type given first. A loop cannot vary a
+/// const generic, so each recursion repeats the positions it has, moved up by the next step, which doubles the list.
 macro_rules! stops {
-    ([$($position:expr),*]) => {
-        [$(stop_at::<{ $position }> as *const ()),*]
+    ($object:ty; [$($position:expr),*]) => {
+        [$(stop_at::<$object, { $position }> as *const ()),*]
     };
-    ([$($position:expr),*] $step:literal $($rest:literal)*) => {
-        stops!([$($position,)* $($position + $step),*] $($rest)*)
+    ($object:ty; [$($position:expr),*] $step:literal $($rest:literal)*) => {
+        stops!($object; [$($position,)* $($position + $step),*] $($rest)*)
     };
 }
 
-/// For every position, the method that stops the run and names that position.
-const STOPS: [*const (); METHODS] = stops!([0] 1 2 4 8 16 32);
+mod file;
+
+/// For every position, the method that stops the run and names the factory and that position.
+const STOPS: [*const (); METHODS] = stops!(Factory; [0] 1 2 4 8 16 32);
 
 static TABLE: Table = {
     let mut methods = STOPS;
     // Source: assumed from PC `IUnknown`, positions 1 and 2.
     methods[1] = add_ref as *const ();
     methods[2] = release as *const ();
+    // Source: assumed from the PC `IDStorageFactory`, which has `OpenFile` here.
+    methods[4] = file::open_file as *const ();
     // Source: assumed from the PC `IDStorageFactory`, moved up by one for the console's `SetCPUAffinity`.
     methods[8] = set_staging_buffer_size as *const ();
     Table(methods)
@@ -121,13 +138,14 @@ unsafe extern "system" fn set_staging_buffer_size(_this: *const Factory, _size: 
 /// # Safety
 ///
 /// Any `this` may be given: it is not read.
-unsafe extern "system" fn stop_at<const N: usize>(_this: *const Factory) -> ! {
-    stop(&stop_message(N))
+unsafe extern "system" fn stop_at<T: Interface, const N: usize>(_this: *const T) -> ! {
+    stop(&stop_message(T::NAME, N))
 }
 
 /// Adds a reference to `refs` and gives the new count. The count stops at `u32::MAX` instead of wrapping.
 fn counted_up(refs: &AtomicU32) -> u32 {
-    // Relaxed is enough here and in `counted_down`: the count guards no other memory, as nothing is freed.
+    // Relaxed is enough for an increment: the caller already holds a reference, so nothing can free the object
+    // meanwhile. `counted_down` is only for the factory, which is never freed.
     match refs.try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
         count.checked_add(1)
     }) {
@@ -146,9 +164,9 @@ fn counted_down(refs: &AtomicU32) -> u32 {
     }
 }
 
-/// What a stop says for the method at `position`.
-fn stop_message(position: usize) -> String {
-    format!("{LIBRARY} IDStorageFactory method {position} is not answered")
+/// What a stop says for the method of `interface` at `position`.
+fn stop_message(interface: &str, position: usize) -> String {
+    format!("{LIBRARY} {interface} method {position} is not answered")
 }
 
 static HOOK: OnceLock<fn(&str) -> !> = OnceLock::new();
@@ -262,30 +280,35 @@ mod tests {
     #[test]
     fn a_stop_names_the_library_and_the_position() {
         assert_eq!(
-            stop_message(3),
+            stop_message(Factory::NAME, 3),
             "XCRDAPI.dll IDStorageFactory method 3 is not answered"
         );
     }
 
-    #[test]
-    fn the_table_answers_positions_1_2_and_8_and_stops_at_every_other() {
-        // Written out position by position, so that a mistake in `stops!` cannot hide in the expected list too.
+    /// The stops of `T`, written out position by position, so that a mistake in `stops!` cannot hide in the expected
+    /// list too.
+    pub(super) fn by_number<T: Interface>() -> [*const (); METHODS] {
         macro_rules! stops_by_number {
             ($($position:literal)*) => {
-                [$(stop_at::<$position> as *const ()),*]
+                [$(stop_at::<T, $position> as *const ()),*]
             };
         }
-        let by_number: [*const (); METHODS] = stops_by_number!(
+        stops_by_number!(
             0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
             16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31
             32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47
             48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63
-        );
-        assert_eq!(STOPS, by_number);
+        )
+    }
+
+    #[test]
+    fn the_table_answers_positions_1_2_4_and_8_and_stops_at_every_other() {
+        assert_eq!(STOPS, by_number::<Factory>());
         for (position, (&method, &stop)) in TABLE.0.iter().zip(&STOPS).enumerate() {
             let expected = match position {
                 1 => add_ref as *const (),
                 2 => release as *const (),
+                4 => file::open_file as *const (),
                 8 => set_staging_buffer_size as *const (),
                 _ => stop,
             };

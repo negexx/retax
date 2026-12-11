@@ -12,7 +12,7 @@ In rough order. Each line says what done means for the stage.
 
 1. **Program file parser: done (slice 1).** Done when a console program file can be read and its contents listed, and a damaged file gives an error instead of a crash.
 2. **Loader: done (slices 2 and 3).** Done when `retax run` starts a program and loads the DLLs beside it.
-3. **Console libraries: started, with `xmem.dll` (slice 4) and the storage factory of `XCRDAPI.dll` (slice 8).** The title drive `G:` reads the program's folder (slice 9). Done when each console library a program imports answers its calls.
+3. **Console libraries: started, with `xmem.dll` (slice 4) and the storage factory of `XCRDAPI.dll` (slice 8).** The title drive `G:` reads the program's folder (slice 9), and the storage factory opens files (slice 10). Done when each console library a program imports answers its calls.
 4. **Graphics: first triangle done (slice 5).** Done when a title's frames are on screen.
 5. **Console shader compiler: not started.** Done when console shaders are translated and run on the card.
 6. **Data formats: not started.** Done when the data formats a title loads while it runs can be read.
@@ -28,7 +28,8 @@ In rough order. Each line says what done means for the stage.
 - **7. Host program: the program's per-thread data in slot 0.** Issue [14](https://github.com/negexx/retax/issues/14). Pull request [15](https://github.com/negexx/retax/pull/15). See [ADR 0008](decisions/0008-host-program-and-slot-zero.md).
 - **8. Console DirectStorage: the factory.** Issue [16](https://github.com/negexx/retax/issues/16). Pull request [17](https://github.com/negexx/retax/pull/17). See [ADR 0009](decisions/0009-console-storage-objects.md).
 - **9. The title drive `G:`.** Paths on `G:` read the files of the program's folder, and nothing writes there. Issue [18](https://github.com/negexx/retax/issues/18). Pull request [20](https://github.com/negexx/retax/pull/20). See [ADR 0010](decisions/0010-title-drive-through-stand-ins.md).
+- **10. Console DirectStorage: open a file.** `OpenFile` holds the file open for reading. Nothing reads through it yet. Issue [19](https://github.com/negexx/retax/issues/19). Pull request [21](https://github.com/negexx/retax/pull/21). See [ADR 0011](decisions/0011-storage-files-through-the-title-drive.md).
 
 ## Next
 
-Run a program with `retax run --stop-on-missing <program>`. It stops at the first missing function that the program calls. Take that function as the next slice. A stop that names an `IDStorageFactory` method makes that method the next slice. Files opened through the storage factory use the same path rule as the title drive.
+Run a program with `retax run --stop-on-missing <program>`. It stops at the first missing function that the program calls. Take that function as the next slice. A stop that names an `IDStorageFactory` or `IDStorageFile` method makes that method the next slice.

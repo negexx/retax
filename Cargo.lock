@@ -50,6 +50,10 @@ dependencies = [
 [[package]]
 name = "retax-dstorage"
 version = "0.1.0"
+dependencies = [
+ "retax-files",
+ "windows-sys",
+]
 
 [[package]]
 name = "retax-files"
