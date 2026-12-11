@@ -39,7 +39,7 @@ Implemented positions:
 
 | Kind | Positions |
 |---|---|
-| Device | 1, 2, 8, 9, 10, 12, 14, 16, 20, 27, 36 |
+| Device | 1, 2, 8, 9, 10, 12, 14, 16, 20, 26, 27, 36 |
 | Command queue | 1, 2, 10, 14 |
 | Command allocator | 1, 2 |
 | Command list | 1, 2, 9, 12, 16, 20, 21, 22, 26, 30, 46, 48 |
@@ -66,12 +66,13 @@ Returned values (the console's rule, not the PC's):
 
 - A result of 8 bytes or less is returned as the value, for example `fn(this) -> u64`.
 - Of the implemented methods, the descriptor heap's start (position 9) is the one where the PC writes the handle through a pointer and the console returns it.
-- A larger result would be passed as `fn(out, this) -> out`. No such method is implemented yet.
+- A larger result is passed as `fn(out, this, ...) -> out`: the place for the result comes first and the object second. Device position 26 (`GetCustomHeapProperties`, slice 11) is the first such method. retax hands the place to the PC method, which takes the device first, and returns the place. The answer is the PC card's own (`docs/specs/2026-12-11-heap-properties.md`).
 - retax still calls the PC method the PC way.
 
 Null result pointers:
 
-- A null result pointer goes to the PC unchanged, and nothing is wrapped. The PC answers `S_FALSE` or `E_UNEXPECTED`, depending on the method. The device function gives `S_FALSE` for a null pointer when a device could be made, as `D3D12CreateDevice` does.
+- For the methods that create an object, a null result pointer goes to the PC unchanged, and nothing is wrapped. The PC answers `S_FALSE` or `E_UNEXPECTED`, depending on the method. The device function gives `S_FALSE` for a null pointer when a device could be made, as `D3D12CreateDevice` does.
+- The place for a structure result (device 26) goes to the PC unchanged too, and a null one fails inside Direct3D.
 
 Blob:
 
@@ -143,7 +144,7 @@ Observed on 2026-12-09, by reading the owner's own copy of the game's device set
 - These are at their PC positions: `Release`; device 8, 9, 14, 15, 26 and 41; command list 9 (`Close`); descriptor heap 9 and 10.
 - Returned values follow the plain C rule.
 - The command list is made by a console-only method, assumed to be device position 12, which asks for an ID that is not a PC ID.
-- Observed positions that retax does not implement yet, so they stop: device 15, 26 and 41, and heap 10.
+- Observed positions that retax does not implement yet, so they stop: device 15 and 41, and heap 10.
 - The console adds methods after the PC's: device 48, 49, 73 and 79; command list 131 and 132.
 
 Assumed. The test program shares these assumptions, so it cannot catch a wrong one.
@@ -158,7 +159,7 @@ Assumed. The test program shares these assumptions, so it cannot catch a wrong o
 
 ### Sources
 
-- Every implemented method and both exported functions have a one-line `Source:` note in `crates/retax-gpu/src`. Each method's note says `observed` or `assumed from PC`. The blob function's note says its shape is assumed as on the PC. The 28 methods (`AddRef` and `Release` count once each) and the two functions all have one. None was missing.
+- Every implemented method and both exported functions have a one-line `Source:` note in `crates/retax-gpu/src`. Each method's note says `observed` or `assumed from PC`. The blob function's note says its shape is assumed as on the PC. The 29 methods (`AddRef` and `Release` count once each) and the two functions all have one. None was missing.
 
 ### Open limits
 
@@ -187,6 +188,6 @@ From the ledger. Each is checked against the code as built.
 ### What we will revisit
 
 - The command list's interface ID, once the game's value is known, and whether retax should accept more than the PC's ID.
-- A method with a larger result, `fn(out, this) -> out`, when one is needed.
+- The heap properties' values, when a slice takes them back, such as `CreateHeap`.
 - A draw with an aliasing barrier, once retax can make placed resources.
 - Vulkan, if one of the conditions above applies.
