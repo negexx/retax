@@ -3,27 +3,31 @@
 //! last error are the ones it left. A call with a path on the drive is made on the title folder, or refused.
 
 use std::ffi::c_void;
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE, SetLastError,
+    CloseHandle, ERROR_ACCESS_DENIED, GENERIC_READ, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    MAX_PATH, SetLastError, TRUE,
 };
 use windows_sys::Win32::Globalization::{
-    CP_ACP, CP_OEMCP, MB_ERR_INVALID_CHARS, MultiByteToWideChar,
+    CP_ACP, CP_OEMCP, CSTR_EQUAL, CompareStringOrdinal, MB_ERR_INVALID_CHARS, MultiByteToWideChar,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
     AreFileApisANSI, CreateDirectoryW, CreateFileW, DeleteFileW, FILE_CREATION_DISPOSITION,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAGS_AND_ATTRIBUTES,
-    FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_READ_EA, FILE_SHARE_MODE, FILE_SHARE_READ,
-    FindFirstFileW, GET_FILEEX_INFO_LEVELS, GetDiskFreeSpaceExW, GetFileAttributesA,
-    GetFileAttributesExW, GetFileAttributesW, INVALID_FILE_ATTRIBUTES, MOVE_FILE_FLAGS,
-    MoveFileExW, OPEN_EXISTING, READ_CONTROL, RemoveDirectoryW, SYNCHRONIZE, SetFileAttributesW,
-    WIN32_FIND_DATAW,
+    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_READ_EA, FILE_SHARE_DELETE,
+    FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FindFirstFileW,
+    GET_FILEEX_INFO_LEVELS, GetDiskFreeSpaceExW, GetFileAttributesA, GetFileAttributesExW,
+    GetFileAttributesW, GetFileType, GetFinalPathNameByHandleW, INVALID_FILE_ATTRIBUTES,
+    MOVE_FILE_FLAGS, MoveFileExW, OPEN_EXISTING, READ_CONTROL, ReOpenFile, RemoveDirectoryW,
+    SYNCHRONIZE, SetFileAttributesW, VOLUME_NAME_NT, WIN32_FIND_DATAW,
 };
 
 use crate::path::{Route, on_title_drive, on_title_drive_narrow, route};
 use crate::{call_mapped, title_folder};
+
+const BACKSLASH: u16 = b'\\' as u16;
 
 /// The access rights with which a file on the drive can be opened.
 const READ_RIGHTS: u32 = GENERIC_READ
@@ -282,6 +286,121 @@ pub unsafe extern "system" fn move_file_ex_w(
     refuse(0)
 }
 
+/// `ReOpenFile`. A reopen that asks for no more than the rights that `CreateFileW` gives on the drive, with no delete
+/// on close, is Windows' own. Any other reopen of a disk file in the title folder is refused, and so is one whose path
+/// cannot be read. Otherwise the call reaches Windows unchanged, and the last error is Windows' own.
+///
+/// # Safety
+///
+/// The arguments must be what `ReOpenFile` accepts.
+pub unsafe extern "system" fn re_open_file(
+    original: HANDLE,
+    access: u32,
+    share: FILE_SHARE_MODE,
+    flags: FILE_FLAGS_AND_ATTRIBUTES,
+) -> HANDLE {
+    let may_write = access & !READ_RIGHTS != 0 || flags & FILE_FLAG_DELETE_ON_CLOSE != 0;
+    if let Some(folder) = crate::real_title_folder().filter(|_| may_write) {
+        // SAFETY: GetLastError reads the calling thread's error.
+        let error = unsafe { GetLastError() };
+        let inside = in_folder(original, folder);
+        // SAFETY: SetLastError writes the calling thread's error.
+        unsafe { SetLastError(error) };
+        if inside {
+            return refuse(INVALID_HANDLE_VALUE);
+        }
+    }
+    // SAFETY: the caller's arguments are what the function accepts. This call is the last action, so the last error it
+    // leaves is the one that Windows gives.
+    unsafe { ReOpenFile(original, access, share, flags) }
+}
+
+/// Whether `handle` is a disk file in the folder `folder`, or a disk file whose path cannot be read. A handle of
+/// another kind, such as a pipe, or one that is not open, is not.
+fn in_folder(handle: HANDLE, folder: &[u16]) -> bool {
+    // SAFETY: GetFileType reads the handle, and gives `FILE_TYPE_UNKNOWN` for one that is not open.
+    if unsafe { GetFileType(handle) } != FILE_TYPE_DISK {
+        return false;
+    }
+    match final_path(handle) {
+        Some(path) => is_inside(&path, folder),
+        None => true,
+    }
+}
+
+/// The path of `handle` in the NT namespace, normalized, with its volume. When the buffer is too short, Windows gives
+/// the length the path needs, and the call is made again with that size, so a long path is not cut short.
+fn final_path(handle: HANDLE) -> Option<Vec<u16>> {
+    let flags = FILE_NAME_NORMALIZED | VOLUME_NAME_NT;
+    let mut path = vec![0; usize::try_from(MAX_PATH).ok()?];
+    loop {
+        let size = u32::try_from(path.len()).ok()?;
+        // SAFETY: `path` has `size` units, which the call writes, including its NUL.
+        let length = unsafe { GetFinalPathNameByHandleW(handle, path.as_mut_ptr(), size, flags) };
+        if length == 0 {
+            return None;
+        }
+        let length = usize::try_from(length).ok()?;
+        if length < path.len() {
+            path.truncate(length);
+            return Some(path);
+        }
+        // Too short: `length` is the size of the whole path, with its NUL.
+        path.resize(length, 0);
+    }
+}
+
+/// Whether the NT path `path` is inside the NT path `folder`, which has no `\` at its end: `path` goes on past `folder`
+/// with a `\`. The folder's own path is not inside it.
+fn is_inside(path: &[u16], folder: &[u16]) -> bool {
+    let prefix = [folder, &[BACKSLASH]].concat();
+    path.get(..prefix.len())
+        .is_some_and(|head| equal_ignoring_case(head, &prefix))
+}
+
+/// Whether `a` and `b` are the same text, ignoring case as `CompareStringOrdinal` does. NTFS folds case with its own
+/// table, which may differ from this for some characters outside ASCII.
+fn equal_ignoring_case(a: &[u16], b: &[u16]) -> bool {
+    let (Ok(a_length), Ok(b_length)) = (i32::try_from(a.len()), i32::try_from(b.len())) else {
+        // Too long to compare: taken as the same, which refuses.
+        return true;
+    };
+    // SAFETY: each text has as many units as its length says, and the call only reads them.
+    unsafe { CompareStringOrdinal(a.as_ptr(), a_length, b.as_ptr(), b_length, TRUE) == CSTR_EQUAL }
+}
+
+/// The path of the folder `folder` in the NT namespace, without a `\` at its end. The folder is opened with no access
+/// right, and with backup semantics, which `CreateFileW` needs to open a folder. The handle is closed again.
+///
+/// # Errors
+///
+/// If the folder cannot be opened, or its path cannot be read.
+pub(crate) fn real_folder(folder: &[u16]) -> Result<Vec<u16>, String> {
+    let name = [folder, &[0]].concat();
+    // SAFETY: `name` ends with a NUL, and the security pointer and the template are null, which the call accepts.
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err("cannot open the folder to find its path".to_string());
+    }
+    let path = final_path(handle);
+    // SAFETY: `handle` is open, and this closes it once.
+    _ = unsafe { CloseHandle(handle) };
+    let mut path = path.ok_or_else(|| "cannot find the path of the folder".to_string())?;
+    // The root of a drive has a `\` at its end, which `is_inside` adds to the folder.
+    path.pop_if(|unit| *unit == BACKSLASH);
+    Ok(path)
+}
+
 /// Fails a call as a read-only drive does: `failure`, with `ERROR_ACCESS_DENIED` as the last error.
 fn refuse<T>(failure: T) -> T {
     // SAFETY: SetLastError writes the calling thread's error.
@@ -362,4 +481,77 @@ pub(crate) unsafe fn widen_in(name: *const u8, code_page: u32) -> Option<Vec<u16
     };
     // A failure gives 0.
     (written > 0).then_some(wide)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::{env, fs};
+
+    use super::*;
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    /// A path is inside the folder when it goes on past the folder with a `\`, in any case. A sibling whose name starts
+    /// with the folder's name is not inside it, and neither is the folder itself.
+    #[test]
+    fn a_path_is_inside_the_folder_only_below_it() {
+        let folder = wide(r"\Device\HarddiskVolume3\data\title");
+        for (path, inside) in [
+            (r"\Device\HarddiskVolume3\data\title\file.bin", true),
+            (r"\Device\HarddiskVolume3\data\TITLE\sub\file.bin", true),
+            (
+                r"\Device\HarddiskVolume3\data\title-sibling\file.bin",
+                false,
+            ),
+            (r"\Device\HarddiskVolume3\data\title", false),
+            (r"\Device\HarddiskVolume3\data\titl", false),
+            (r"\Device\HarddiskVolume3\data\other\title\file.bin", false),
+            (r"\Device\HarddiskVolume3\data", false),
+        ] {
+            assert_eq!(is_inside(&wide(path), &folder), inside, "{path}");
+        }
+    }
+
+    /// The path of a file that is deeper than `MAX_PATH` is given whole, not cut short.
+    #[test]
+    fn a_long_path_is_given_whole() {
+        fn verbatim(path: &Path) -> String {
+            format!(r"\\?\{}", path.display())
+        }
+        let root = env::temp_dir().join(format!("retax-files-kernel-{}", std::process::id()));
+        let mut deep = root.clone();
+        for _ in 0..16 {
+            deep.push("abcdefghijklmnopqrst");
+        }
+        let file = deep.join("long-name.bin");
+        _ = fs::remove_dir_all(verbatim(&root));
+        fs::create_dir_all(verbatim(&deep)).expect("create the deep folder");
+        fs::write(verbatim(&file), b"long").expect("write the deep file");
+        let name: Vec<u16> = verbatim(&file).encode_utf16().chain([0]).collect();
+        // SAFETY: `name` ends with a NUL, and the security pointer and the template are null, which the call accepts.
+        let handle = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ,
+                null(),
+                OPEN_EXISTING,
+                0,
+                null_mut(),
+            )
+        };
+        assert_ne!(handle, INVALID_HANDLE_VALUE);
+        let path = final_path(handle);
+        // SAFETY: `handle` is open, and this closes it once.
+        _ = unsafe { CloseHandle(handle) };
+        _ = fs::remove_dir_all(verbatim(&root));
+        let text = String::from_utf16(&path.expect("the path is given")).expect("the path is text");
+        assert!(
+            text.len() > 260 && text.ends_with(r"\long-name.bin"),
+            "{text}"
+        );
+    }
 }

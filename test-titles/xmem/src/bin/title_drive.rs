@@ -59,6 +59,7 @@ unsafe extern "system" {
 #[link(name = "api-ms-win-core-file-l2-1-0", kind = "raw-dylib")]
 unsafe extern "system" {
     fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+    fn ReOpenFile(file: *mut c_void, access: u32, share: u32, flags: u32) -> *mut c_void;
 }
 
 #[link(name = "kernel32", kind = "raw-dylib")]
@@ -101,6 +102,9 @@ struct FindData {
 const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 const FILE_SHARE_READ: u32 = 1;
+/// Read, write and delete shared, which `ReOpenFile` is given for a reopen.
+const SHARE_ALL: u32 = 7;
+const FILE_READ_ATTRIBUTES: u32 = 0x80;
 const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
 const CREATE_NEW: u32 = 1;
 const OPEN_EXISTING: u32 = 3;
@@ -476,9 +480,52 @@ fn create_file_delete_on_close_is_refused() -> bool {
     })
 }
 
+/// Three calls that would give a writing handle: a read reopen of a handle from the drive, the first handle closed, and
+/// a write reopen of the read one. The write reopen is refused.
+fn reopen_in_steps_is_refused() -> bool {
+    let path = wide!(r"G:\", data!());
+    // SAFETY: the name ends in a zero, and the null pointers are ones that the call accepts.
+    let first = unsafe {
+        CreateFileW(
+            path,
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            null(),
+            OPEN_EXISTING,
+            0,
+            null_mut(),
+        )
+    };
+    // `INVALID_HANDLE_VALUE`.
+    if first.addr() == usize::MAX {
+        return false;
+    }
+    // SAFETY: `first` is open.
+    let second = unsafe { ReOpenFile(first, FILE_READ_ATTRIBUTES, SHARE_ALL, 0) };
+    // SAFETY: `first` is open, and this closes it once.
+    unsafe { CloseHandle(first) };
+    if second.addr() == usize::MAX {
+        return false;
+    }
+    let ok = refused(|| {
+        // SAFETY: `second` is open.
+        let third = unsafe { ReOpenFile(second, GENERIC_WRITE, SHARE_ALL, 0) };
+        // `INVALID_HANDLE_VALUE`.
+        let none = third.addr() == usize::MAX;
+        if !none {
+            // SAFETY: `third` is open, and this closes it once.
+            unsafe { CloseHandle(third) };
+        }
+        none
+    });
+    // SAFETY: `second` is open, and this closes it once.
+    unsafe { CloseHandle(second) };
+    ok
+}
+
 /// The checks, in order: check 1 is the first. `start` reads the static with a volatile load, so that the function
 /// pointers stay in the image and the linker emits base relocations. The loader refuses an image with none.
-static CHECKS: [fn() -> bool; 22] = [
+static CHECKS: [fn() -> bool; 23] = [
     create_file_reads,
     find_reads,
     disk_space_reads,
@@ -500,6 +547,7 @@ static CHECKS: [fn() -> bool; 22] = [
     remove_is_refused,
     fopen_delete_on_close_is_refused,
     create_file_delete_on_close_is_refused,
+    reopen_in_steps_is_refused,
     // A path that is not on the title drive reaches Windows.
     missing_name_is_not_found,
 ];
