@@ -142,8 +142,9 @@ fn disk_space(function: DiskSpace, name: *const u16) -> (i32, u64, u32) {
         unsafe { function(name, &raw mut available, &raw mut total, &raw mut free) }
     });
     if result != 0 {
-        // Each size was written, and the free space is no more than the total.
-        assert!(available <= total && free <= total);
+        // Each size was written. The free space is not compared with the total: under a disk quota the total is the
+        // caller's, and the free space is the volume's, so the free space can be the larger of the two.
+        assert!(available <= total && free != u64::MAX);
     }
     (result, total, error)
 }

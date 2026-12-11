@@ -101,6 +101,7 @@ struct FindData {
 const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 const FILE_SHARE_READ: u32 = 1;
+const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
 const CREATE_NEW: u32 = 1;
 const OPEN_EXISTING: u32 = 3;
 const FILE_ATTRIBUTE_READONLY: u32 = 1;
@@ -445,9 +446,39 @@ fn remove_is_refused() -> bool {
     runtime_refused(|| unsafe { remove(narrow!(r"G:\", data!()).cast()) } == -1)
 }
 
+/// `fopen` with `rD`, which would delete the file when it is closed, is refused on the drive.
+fn fopen_delete_on_close_is_refused() -> bool {
+    runtime_refused(|| {
+        // SAFETY: the path and the mode end in a zero.
+        unsafe { fopen(narrow!(r"G:\", data!()).cast(), c"rD".as_ptr()) }.is_null()
+    })
+}
+
+/// `CreateFileW` with a read right and `FILE_FLAG_DELETE_ON_CLOSE`, which would delete the file when its handle closes,
+/// is refused on the drive.
+fn create_file_delete_on_close_is_refused() -> bool {
+    let path = wide!(r"G:\", data!());
+    refused(|| {
+        // SAFETY: the name ends in a zero, and the null pointers are ones that the call accepts.
+        let file = unsafe {
+            CreateFileW(
+                path,
+                GENERIC_READ,
+                FILE_SHARE_READ,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_DELETE_ON_CLOSE,
+                null_mut(),
+            )
+        };
+        // `INVALID_HANDLE_VALUE`.
+        file.addr() == usize::MAX
+    })
+}
+
 /// The checks, in order: check 1 is the first. `start` reads the static with a volatile load, so that the function
 /// pointers stay in the image and the linker emits base relocations. The loader refuses an image with none.
-static CHECKS: [fn() -> bool; 20] = [
+static CHECKS: [fn() -> bool; 22] = [
     create_file_reads,
     find_reads,
     disk_space_reads,
@@ -467,6 +498,8 @@ static CHECKS: [fn() -> bool; 20] = [
     fopen_for_writing_is_refused,
     wide_fopen_for_writing_is_refused,
     remove_is_refused,
+    fopen_delete_on_close_is_refused,
+    create_file_delete_on_close_is_refused,
     // A path that is not on the title drive reaches Windows.
     missing_name_is_not_found,
 ];

@@ -94,7 +94,7 @@ fn ucrt() -> &'static Ucrt {
     ucrt
 }
 
-/// `fopen`. A path on the title drive is widened with the ANSI code page and answered as `wfopen` answers it.
+/// `fopen`. A path on the title drive is widened with the ANSI code page and answered as `open_on_drive` answers it.
 ///
 /// # Safety
 ///
@@ -107,22 +107,27 @@ pub unsafe extern "C" fn fopen(name: *const c_char, mode: *const c_char) -> *mut
         // SAFETY: the caller's arguments are what the function accepts.
         return unsafe { (ucrt.fopen)(name, mode) };
     }
-    // SAFETY: `name` ends with a NUL, as a name on the drive does.
-    let Some(name) = (unsafe { widen_in(name.cast(), CP_ACP) }) else {
-        return ucrt.refuse(null_mut());
-    };
-    // A byte that is not ASCII stays outside ASCII, where no mode that is answered has a unit. A null mode becomes an
-    // empty one, which is refused as well.
+    // The mode is checked before the name is converted, so a write is refused before any work on the name. A byte that is
+    // not ASCII stays outside ASCII, where no mode that is answered has a unit. A null mode becomes an empty one, which is
+    // refused as well.
     let mut wide_mode = Vec::new();
     if !mode.is_null() {
         // SAFETY: the caller gives a null mode or one that ends with a NUL.
         let mode = unsafe { CStr::from_ptr(mode) };
         wide_mode.extend(mode.to_bytes().iter().copied().map(u16::from));
     }
+    if !read_only_mode(&wide_mode) {
+        return ucrt.refuse(null_mut());
+    }
     wide_mode.push(0);
+    // SAFETY: `name` ends with a NUL, as a name on the drive does.
+    let Some(name) = (unsafe { widen_in(name.cast(), CP_ACP) }) else {
+        return ucrt.refuse(null_mut());
+    };
     call_mapped(wide_mode, |mode| {
+        // The copy of the name goes to `open_on_drive`, which refuses a copy that is not on the drive.
         // SAFETY: `name` and `mode` end with a NUL.
-        call_mapped(name, |name| unsafe { wfopen(name, mode) })
+        call_mapped(name, |name| unsafe { open_on_drive(name, mode) })
     })
 }
 
@@ -139,6 +144,23 @@ pub unsafe extern "C" fn wfopen(name: *const u16, mode: *const u16) -> *mut c_vo
         // SAFETY: the caller's arguments are what the function accepts.
         return unsafe { (ucrt.wfopen)(name, mode) };
     }
+    // SAFETY: the caller's arguments are those of `_wfopen`, and `name` is on the drive.
+    unsafe { open_on_drive(name, mode) }
+}
+
+/// The title drive part of `_wfopen`, which `fopen` also calls with its own copy of the name. A name that is not on the
+/// drive is refused, and never passed to the C runtime, because the caller may have changed the name since it was
+/// checked. A mode that could write is refused too.
+///
+/// # Safety
+///
+/// `name` and `mode` must each be null or end with a NUL.
+unsafe fn open_on_drive(name: *const u16, mode: *const u16) -> *mut c_void {
+    let ucrt = ucrt();
+    // SAFETY: the caller gives a null name or one that ends with a NUL.
+    if !unsafe { on_title_drive(name) } {
+        return ucrt.refuse(null_mut());
+    }
     // A copy, so that the mode that is opened is the one that was checked.
     // SAFETY: the caller gives a null mode or one that ends with a NUL.
     let mut mode = unsafe { units(mode) };
@@ -146,7 +168,7 @@ pub unsafe extern "C" fn wfopen(name: *const u16, mode: *const u16) -> *mut c_vo
         return ucrt.refuse(null_mut());
     }
     mode.push(0);
-    // SAFETY: `name` ends with a NUL, as a name on the drive does.
+    // SAFETY: `name` is not null, so the caller gives one that ends with a NUL.
     let Some(mapped) = (unsafe { map(name) }) else {
         return ucrt.refuse(null_mut());
     };
@@ -231,7 +253,37 @@ fn read_only_mode(mode: &[u16]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::{env, fs};
+
     use super::*;
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain([0]).collect()
+    }
+
+    /// `open_on_drive` refuses a path that is not on the drive, even with a write mode, and creates no file.
+    #[test]
+    fn open_on_drive_refuses_a_path_off_the_drive_and_creates_no_file() {
+        load().expect("the C runtime functions");
+        let folder = env::temp_dir().join(format!("retax-files-crt-{}", std::process::id()));
+        _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).expect("create the temporary folder");
+        let file = folder.join("written.bin");
+        let name = wide(
+            file.to_str()
+                .expect("the temporary folder has a UTF-8 path"),
+        );
+        let mode = wide("w");
+        // SAFETY: `name` and `mode` end with a NUL.
+        let stream = unsafe { open_on_drive(name.as_ptr(), mode.as_ptr()) };
+        // SAFETY: `_errno` gives the calling thread's `errno`.
+        let errno = unsafe { (ucrt().errno)() };
+        // SAFETY: `errno` points to the calling thread's `errno`.
+        let errno = unsafe { errno.read() };
+        let created = file.exists();
+        _ = fs::remove_dir_all(&folder);
+        assert_eq!((stream.is_null(), errno, created), (true, EACCES, false));
+    }
 
     fn read_only(mode: &str) -> bool {
         read_only_mode(&mode.encode_utf16().collect::<Vec<_>>())

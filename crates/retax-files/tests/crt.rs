@@ -28,6 +28,7 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_SHARING_VIOLATION, GENERIC_WRITE, GetLastError, HANDLE,
     INVALID_HANDLE_VALUE, SetLastError,
 };
+use windows_sys::Win32::Globalization::{CP_ACP, WC_NO_BEST_FIT_CHARS, WideCharToMultiByte};
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_APPEND_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, ReOpenFile,
 };
@@ -35,7 +36,7 @@ use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 
-use crate::common::{DATA, DATA_BYTES, EMPTY, INNER, snapshot, title};
+use crate::common::{ACCENTED, ACCENTED_BYTES, DATA, DATA_BYTES, EMPTY, INNER, snapshot, title};
 
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 const ENOENT: i32 = 2;
@@ -110,9 +111,45 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
+/// `text` with its NUL in the ANSI code page, which is how a narrow function reads a name. The text must be in that page.
 fn narrow(text: &str) -> Vec<c_char> {
-    text.bytes()
-        .chain([0])
+    let units = wide(text);
+    let length = i32::try_from(units.len()).expect("a short name");
+    let mut used_default = 0;
+    // SAFETY: `units` has `length` units and ends with a NUL, and a null buffer of length 0 asks for the size.
+    let size = unsafe {
+        WideCharToMultiByte(
+            CP_ACP,
+            WC_NO_BEST_FIT_CHARS,
+            units.as_ptr(),
+            length,
+            null_mut(),
+            0,
+            null(),
+            null_mut(),
+        )
+    };
+    let mut bytes = vec![0u8; usize::try_from(size).expect("a size")];
+    // SAFETY: `units` is as above, and `bytes` has the `size` bytes that the call writes.
+    let written = unsafe {
+        WideCharToMultiByte(
+            CP_ACP,
+            WC_NO_BEST_FIT_CHARS,
+            units.as_ptr(),
+            length,
+            bytes.as_mut_ptr(),
+            size,
+            null(),
+            &raw mut used_default,
+        )
+    };
+    assert_ne!(written, 0, "{text:?}");
+    assert_eq!(
+        used_default, 0,
+        "{text:?} has a character that the ANSI code page does not have"
+    );
+    bytes
+        .into_iter()
         .map(|byte| c_char::from_ne_bytes([byte]))
         .collect()
 }
@@ -270,6 +307,28 @@ fn fopen_and_wfopen_read_the_title_through_the_drive() {
         close(file);
     }
     assert_eq!(snapshot(title()), before);
+}
+
+/// The bytes that `function` reads from the file that it opens for `path`, a narrow name.
+fn read_narrow(function: Fopen, path: &str) -> Vec<u8> {
+    let (file, _, _) = open_narrow(function, Some(path), Some("rb"));
+    assert!(!file.is_null(), "{path}");
+    read_all(file)
+}
+
+/// A narrow name with a letter that is not ASCII is read in the ANSI code page: on the drive, `fopen` reads the file that
+/// ucrt reads, and outside the drive the stand-in is ucrt's function.
+#[test]
+fn fopen_reads_a_non_ascii_name_as_ucrt_does() {
+    let on_drive = format!(r"G:\{ACCENTED}");
+    let real = at(title(), ACCENTED);
+    assert_eq!(read_narrow(fopen, &on_drive), ACCENTED_BYTES);
+    assert_eq!(read_narrow(ucrt().fopen, &real), ACCENTED_BYTES);
+    let folder = scratch("accented");
+    fs::write(folder.join(ACCENTED), ACCENTED_BYTES).expect("write the accented file");
+    let outside = at(&folder, ACCENTED);
+    assert_eq!(read_narrow(fopen, &outside), ACCENTED_BYTES);
+    assert_eq!(read_narrow(ucrt().fopen, &outside), ACCENTED_BYTES);
 }
 
 #[test]
