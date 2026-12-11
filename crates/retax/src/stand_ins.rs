@@ -294,8 +294,8 @@ mod tests {
         );
     }
 
-    /// Each covered file function is answered once, at the address of its own function in `retax_files`. The 26 rows
-    /// are the ten functions of `api-ms-win-core-file-l1-1-0.dll` and `MoveFileExW` from
+    /// Each covered file function is answered once, at the address of its own function in `retax_files`. The 28 rows
+    /// are the ten functions of `api-ms-win-core-file-l1-1-0.dll`, and `MoveFileExW` and `ReOpenFile` from
     /// `api-ms-win-core-file-l2-1-0.dll`, each also under `kernel32.dll`, and the four C runtime functions. The
     /// addresses are named here, not read from `retax_files::functions()`, which the table reads too, so a swapped
     /// address there fails this test.
@@ -305,7 +305,7 @@ mod tests {
         reason = "one row per covered function, each address named"
     )]
     fn every_covered_file_function_is_answered_by_retax_files() {
-        let expected: [(&'static str, &'static str, usize); 26] = [
+        let expected: [(&'static str, &'static str, usize); 28] = [
             (
                 "api-ms-win-core-file-l1-1-0.dll",
                 "CreateFileW",
@@ -360,6 +360,11 @@ mod tests {
                 "api-ms-win-core-file-l2-1-0.dll",
                 "MoveFileExW",
                 retax_files::move_file_ex_w as *const () as usize,
+            ),
+            (
+                "api-ms-win-core-file-l2-1-0.dll",
+                "ReOpenFile",
+                retax_files::re_open_file as *const () as usize,
             ),
             (
                 "api-ms-win-crt-stdio-l1-1-0.dll",
@@ -435,6 +440,11 @@ mod tests {
                 "kernel32.dll",
                 "MoveFileExW",
                 retax_files::move_file_ex_w as *const () as usize,
+            ),
+            (
+                "kernel32.dll",
+                "ReOpenFile",
+                retax_files::re_open_file as *const () as usize,
             ),
         ];
         let all = table();

@@ -31,3 +31,12 @@ Step 6: implementer sonnet at effort high — unsafe code
 ctx7, step 6: `ReadFile` and `FindNextFileW` not fetched; signatures checked in the `windows-sys` 0.101.0 source.
 Minor, left from the review of step 6: the `kernel32.dll` rows are not run end to end; `disk_space_reads` cannot fail on a PC with its own `G:`; `rD` and delete on close are not in the program (added in the fix pass).
 Step 6: complete (commits 34428d3, check: cargo test -p retax --test title_drive -> pass)
+Step 7: complete (commits 410265b, check: the four commands of the project table -> pass)
+Branch review (gpt-6.2-sol): 1 blocker, 1 major, 2 minors. The blocker was confirmed on a scratch file.
+Ruling, by the owner: `ReOpenFile` gets a stand-in after all, which replaces the ruling of step 2 — two reopens turned a `G:` read handle into a writing one — a write reopen of a title file opened by its real path is now refused too.
+Fixes: 05e6f67 (major and minors) and d2ec5a3 (blocker), check: cargo test --workspace -> pass. Not testable on code page 1252: a failed narrow conversion.
+ctx7, fixes: `GetFinalPathNameByHandleW` looked up; `CompareStringOrdinal` not found, read in the `windows-sys` 0.101.0 source.
+Review of the fixes: 1 blocker, 2 majors, 6 minors.
+Ruling: the blocker (the `ReOpenFile` check goes by name, so it is passed by first moving, linking or renaming files by their real paths) is documented, not fixed — such a program can already write those files directly — a program that did this by accident could write one title file.
+Ruling: a disk file whose name cannot be read stays refused for a writing reopen — failing open could write the folder — such a reopen of a file outside the folder would be refused too; the spec now says so. The major about missing tests belongs to the blocker.
+Minor, left: no test of a write reopen of a pipe; a failed `CompareStringOrdinal` would count as outside; a folder that is a drive root and a failed folder open are not tested; the non-ASCII narrow tests need an ANSI code page with that letter; a `G:` read follows a junction in the folder.

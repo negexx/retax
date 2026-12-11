@@ -20,18 +20,24 @@ pub const DATA: &str = "retax-files-test-data.bin";
 pub const INNER: &str = "retax-files-test-inner.bin";
 /// The empty folder in the title folder.
 pub const EMPTY: &str = "retax-files-test-empty";
+/// A file of the title folder whose name has a letter that is not ASCII, an e with an acute accent, which the ANSI code
+/// page of the test machine writes as one byte.
+pub const ACCENTED: &str = "retax-files-test-caf\u{e9}.bin";
 
 pub const DATA_BYTES: &[u8] = b"the data of the title";
 pub const INNER_BYTES: &[u8] = b"the inner data of the title";
+pub const ACCENTED_BYTES: &[u8] = b"the data of the accented file";
 /// Of another length than `DATA_BYTES`, so that the size alone tells the two files apart.
 pub const BESIDE_BYTES: &[u8] = b"the data beside the title folder, not in it";
 
-/// Writes the title folder `root/title`, and the other data file beside it. Returns the title folder.
+/// Writes the title folder `root/title`, with its data files, and the other data file beside it. Returns the title
+/// folder.
 pub fn write_title(root: &Path) -> PathBuf {
     let title = root.join("title");
     fs::create_dir_all(title.join("sub")).expect("create the title folder");
     fs::create_dir_all(title.join(EMPTY)).expect("create the empty folder");
     fs::write(title.join(DATA), DATA_BYTES).expect("write the data file");
+    fs::write(title.join(ACCENTED), ACCENTED_BYTES).expect("write the accented data file");
     fs::write(title.join("sub").join(INNER), INNER_BYTES).expect("write the inner data file");
     fs::write(root.join(DATA), BESIDE_BYTES).expect("write the file beside the title folder");
     title
