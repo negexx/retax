@@ -18,10 +18,13 @@ use std::ffi::{CStr, c_char, c_void};
 use std::fs;
 use std::io::ErrorKind;
 use std::mem::transmute;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
+use std::thread;
+use std::time::Duration;
 
 use retax_files::{fopen, remove, wfopen, wstat64};
 use windows_sys::Win32::Foundation::{
@@ -470,6 +473,23 @@ fn opened((file, errno, error): (*mut c_void, i32, u32)) -> (bool, i32, u32) {
     (!file.is_null(), errno, error)
 }
 
+/// Calls `attempt` again while another handle blocks the open, for about five seconds in all. Any other result is
+/// returned at once. After the last try, its result is returned as it is, so a lasting block still fails the comparison.
+fn unblocked(mut attempt: impl FnMut() -> (bool, i32, u32)) -> (bool, i32, u32) {
+    const TRIES: u32 = 50;
+    const PAUSE: Duration = Duration::from_millis(100);
+    let mut result = attempt();
+    for _ in 1..TRIES {
+        let (is_open, _, error) = result;
+        if is_open || error != ERROR_SHARING_VIOLATION {
+            break;
+        }
+        thread::sleep(PAUSE);
+        result = attempt();
+    }
+    result
+}
+
 /// A new folder that holds the file `file`, outside the title folder.
 fn scratch(name: &str) -> PathBuf {
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("crt-scratch-{name}"));
@@ -517,25 +537,51 @@ fn fopen_and_wfopen_outside_the_drive_are_the_ucrt_functions() {
     ]
     .map(scratch);
     let [narrow_real, narrow_ours, wide_real, wide_ours] = &folders;
+    // Each open is tried again on its own, because a successful `rD` open deletes its file when it is closed.
     for (name, mode) in cases {
         let path = |folder: &Path| name.map(|name| at(folder, name));
         assert_eq!(
-            opened(open_narrow(fopen, path(narrow_ours).as_deref(), mode)),
-            opened(open_narrow(
+            unblocked(|| opened(open_narrow(fopen, path(narrow_ours).as_deref(), mode))),
+            unblocked(|| opened(open_narrow(
                 ucrt().fopen,
                 path(narrow_real).as_deref(),
                 mode
-            )),
+            ))),
             "fopen {name:?} {mode:?}"
         );
         assert_eq!(
-            opened(open_wide(wfopen, path(wide_ours).as_deref(), mode)),
-            opened(open_wide(ucrt().wfopen, path(wide_real).as_deref(), mode)),
+            unblocked(|| opened(open_wide(wfopen, path(wide_ours).as_deref(), mode))),
+            unblocked(|| opened(open_wide(ucrt().wfopen, path(wide_real).as_deref(), mode))),
             "_wfopen {name:?} {mode:?}"
         );
     }
     assert_eq!(snapshot(narrow_ours), snapshot(narrow_real));
     assert_eq!(snapshot(wide_ours), snapshot(wide_real));
+}
+
+/// Another handle that does not share delete blocks an `rD` open. The open succeeds once that handle is closed.
+#[test]
+fn an_open_that_another_handle_blocks_is_tried_again() {
+    let folder = scratch("blocked");
+    let path = at(&folder, "file");
+    let mut blocker = Some(
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&path)
+            .expect("open the file that blocks"),
+    );
+    // One entry for each try.
+    let mut tries = Vec::new();
+    let (succeeded, errno, error) = unblocked(|| {
+        tries.push(());
+        let result = opened(open_wide(ucrt().wfopen, Some(&path), Some("rD")));
+        // The blocking handle is closed after the first try.
+        drop(blocker.take());
+        result
+    });
+    assert!(succeeded, "errno {errno}, last error {error}");
+    assert!(tries.len() > 1, "the open was not tried again");
 }
 
 /// Outside the drive, the file is shared for writing as `_wfopen` shares it.
