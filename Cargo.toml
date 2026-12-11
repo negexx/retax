@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/retax-pe", "crates/retax", "crates/retax-loader", "crates/retax-gpu", "crates/retax-xmem", "crates/retax-dstorage"]
+members = ["crates/retax-pe", "crates/retax", "crates/retax-loader", "crates/retax-gpu", "crates/retax-xmem", "crates/retax-dstorage", "crates/retax-files"]
 
 [workspace.package]
 edition = "2024"

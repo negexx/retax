@@ -391,12 +391,13 @@ fn report(outcome: &Outcome) -> ExitCode {
 
 /// The child half of `retax run`. It runs in its own process, so a crash or an exit of the program does not take the
 /// report with it. It writes `loaded` to the status file once the program is loaded, and `returned N` once the program
-/// has returned. It exits with 3 when the program cannot be read or loaded, and when running it fails before its entry
-/// point, such as a DLL's start routine that reports failure; in the second case it first writes `not started`. It exits
-/// with 1 for any other failure, with `STOP_EXIT` when `stop_program` stops the program and writes its line, and with
-/// `UNRECORDED_STOP` when it stops the program and cannot write that line. With the software device option, the
-/// graphics device is Windows' software device. With `in_slot_zero`, the program's per-thread data is in slot 0, which
-/// needs this process's executable to be the host program that holds that data.
+/// has returned. It exits with 3 when the program cannot be read or loaded, when the title drive cannot be set up, or
+/// when running it fails before its entry point, such as a DLL's start routine that reports failure; in that last case
+/// it first writes `not started`. It exits with 1 for any other failure, with `STOP_EXIT` when `stop_program` stops
+/// the program and writes its line, and with `UNRECORDED_STOP` when it stops the program and cannot write that line.
+/// With the software device option, the graphics device is Windows' software device. With `in_slot_zero`, the
+/// program's per-thread data is in slot 0, which needs this process's executable to be the host program that holds
+/// that data.
 pub fn run_child(folder: &Path, program: &Path, options: RunOptions, in_slot_zero: bool) -> u8 {
     quiet_crash_dialogs();
     if options.software_device {
@@ -444,6 +445,11 @@ fn child_steps(
     // before the program loads.
     retax_gpu::set_stop_hook(stop_program);
     retax_dstorage::set_stop_hook(stop_program);
+    // The title drive is the program's folder. It is set before the program loads, so the first file call finds it.
+    retax_files::install(program_folder(program)).map_err(|err| Stop {
+        code: 3,
+        text: format!("cannot set up the title drive: {err}"),
+    })?;
     let loaded = load_program(program, folder, options, in_slot_zero)
         .map_err(|text| Stop { code: 3, text })?;
     record(&mut status, "loaded")?;
