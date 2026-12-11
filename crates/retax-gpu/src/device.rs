@@ -458,11 +458,12 @@ unsafe extern "system" fn create_render_target_view(
 }
 
 /// Source: observed: the PC position; the place for the result comes first and the device second, the console's plain C
-/// rule for a result larger than 8 bytes.
+/// rule for a result larger than 8 bytes. The structure is assumed to be laid out as on the PC.
 ///
 /// # Safety
 ///
-/// `this` is an object retax made, and `out` is null or valid for writing a `D3D12_HEAP_PROPERTIES`.
+/// `this` is an object retax made, and `out` is valid for writing a `D3D12_HEAP_PROPERTIES`; a null `out` goes to
+/// the PC unchanged and fails there.
 unsafe extern "system" fn get_custom_heap_properties(
     out: *mut D3D12_HEAP_PROPERTIES,
     this: *mut c_void,

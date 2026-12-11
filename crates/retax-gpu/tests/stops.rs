@@ -496,6 +496,20 @@ fn child() {
             // SAFETY: the object passed as the device is checked before anything else is done with it.
             let _ = unsafe { get(&raw mut properties, fence, 1, D3D12_HEAP_TYPE_DEFAULT) };
         }
+        "a device first, then a result place" => {
+            let device = create(&ID3D12Device::IID);
+            let mut properties = D3D12_HEAP_PROPERTIES::default();
+            // SAFETY: position 26 of a device is `GetCustomHeapProperties`, in the PC's argument order.
+            let get: unsafe extern "system" fn(
+                *mut c_void,
+                *mut D3D12_HEAP_PROPERTIES,
+                u32,
+                D3D12_HEAP_TYPE,
+            ) -> *mut D3D12_HEAP_PROPERTIES = unsafe { method_as(device, 26) };
+            // SAFETY: the object check stops before the PC call, so nothing is written to the device. It reads only
+            // the first word of the second argument, which is a live local.
+            let _ = unsafe { get(device, &raw mut properties, 1, D3D12_HEAP_TYPE_DEFAULT) };
+        }
         "position 17 with a panicking hook" => {
             set_stop_hook(panic_in_hook);
             let device = create(&ID3D12Device::IID);
@@ -734,6 +748,14 @@ fn a_method_called_on_another_kind_of_object_stops() {
 fn a_method_with_a_result_place_checks_the_device_after_it() {
     assert_stops(
         "fence as the device of a method with a result place",
+        "error: device method 26 was passed an object that retax did not make as a device\n",
+    );
+}
+
+#[test]
+fn a_method_called_in_the_pc_order_checks_the_device_second() {
+    assert_stops(
+        "a device first, then a result place",
         "error: device method 26 was passed an object that retax did not make as a device\n",
     );
 }
