@@ -17,3 +17,10 @@ Merge: slice 9's branch up to 77cb932 (wiring) and then 410265b (ADR 0010 and ro
 Step 4: implementer sonnet — unsafe code (the test program)
 Minor, step 4: the test program's panic handler loops, so the length assert in `wide` would hang rather than fail; its inputs are constants.
 Step 4: complete (commits c713ba3..8197ba8, check: cargo test -p retax --test dstorage, debug and release -> pass)
+Step 5: ADR 0011 and the roadmap written by the orchestrator; review skipped — documents only.
+Step 5: complete (check: cargo check, test (985 passed, 1 ignored), clippy and fmt on the whole workspace -> pass; dstorage and title_drive tests in release -> pass)
+Hand check, 2026-12-11: with `--stop-on-missing`, a program that opens a file through the factory runs past that call, shown against a control build that leaves position 4 as a stop. The program's folder was unchanged.
+Branch review (gpt-6.2-sol): no blockers. Two majors.
+Ruling: the first major, the gate and the hand check missing from this ledger, is met by the two lines above — both had run — nothing.
+Ruling: the second major, a stop declared `-> !` called through a type that returns `u32`, is not changed — a program reaches every stop with the real method's own signature, which is how the stop table works since slice 8, and on x64 a call that never returns has no result to disagree about — if Rust ever treats this as unsound in practice, the stops of both interfaces need another shape.
+Minor, branch review: check 5 of the test program calls `Release` again before it checks the first count, so a broken `AddRef` would read a freed object; `# Safety` of `add_ref` does not say that the caller holds its reference through the call; `# Safety` of `open_file` does not say that the result slot and the path do not overlap.
