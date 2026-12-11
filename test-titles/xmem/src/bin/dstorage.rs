@@ -2,8 +2,8 @@
 //! through its method table, and those of the file objects that it opens. It returns `PASS` when its six checks pass, and
 //! the number of its first failed check otherwise. The variable `RETAX_TEST_XMEM_CASE` names a case, which runs in place
 //! of checks 3 to 6. Each of its two cases calls a method that retax does not answer, which must stop the program:
-//! `unanswered` a method of the factory, and `file-unanswered` one of a file object. Any other name returns
-//! `UNKNOWN_CASE`.
+//! `unanswered` a method of the factory, and `file-unanswered` one of a file object. If that file does not open, the
+//! program returns `FILE_NOT_OPENED`. Any other name returns `UNKNOWN_CASE`.
 
 #![no_std]
 #![no_main]
@@ -37,6 +37,8 @@ const CASE_VARIABLE: &[u8] = b"RETAX_TEST_XMEM_CASE";
 const UNKNOWN_CASE: u32 = 0x0BAD;
 /// The code that `start` returns when a case that must stop the program did not.
 const NOT_STOPPED: u32 = 0x0BAE;
+/// The code that `start` returns when the `file-unanswered` case could not open its file, so it made no call.
+const FILE_NOT_OPENED: u32 = 0x0BAF;
 /// The name of the case that calls a method of the factory that retax does not answer.
 const UNANSWERED: &[u8] = b"unanswered";
 /// The name of the case that calls a method of a file object that retax does not answer.
@@ -77,6 +79,7 @@ static CHECKS: [fn(*mut c_void) -> bool; 4] = [
 
 /// `text`, which is ASCII of less than 64 bytes, as Windows takes it, ending in a zero.
 fn wide(text: &[u8]) -> [u16; 64] {
+    assert!(text.len() < 64);
     let mut wide = [0u16; 64];
     for (slot, byte) in wide.iter_mut().zip(text) {
         *slot = u16::from(*byte);
@@ -208,9 +211,10 @@ pub extern "system" fn start() -> u32 {
             return NOT_STOPPED;
         }
         if case_is(FILE_UNANSWERED) {
-            if let Some(file) = data_file(factory) {
-                call_plain(file, NOT_ANSWERED);
-            }
+            let Some(file) = data_file(factory) else {
+                return FILE_NOT_OPENED;
+            };
+            call_plain(file, NOT_ANSWERED);
             return NOT_STOPPED;
         }
         return UNKNOWN_CASE;
