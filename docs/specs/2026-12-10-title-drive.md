@@ -62,7 +62,7 @@ A path is on the title drive when it starts with `G:`, in either case, after an 
 A call that only reads is answered from the program's folder. A call that could write, create, delete, rename or change attributes is refused on `G:` and never reaches a folder. A refusal gives `ERROR_ACCESS_DENIED`, or `EACCES` from a C runtime function.
 
 - `CreateFileW` is answered only for read rights, taken from a list of the allowed ones, for an existing file, and without delete on close.
-- A file opened on `G:` does not share write or delete access, so `ReOpenFile` cannot turn its handle into one that writes.
+- A file opened on `G:` does not share write or delete access, and is opened with the right to read its data, because Windows applies share modes only to such a handle. So `ReOpenFile` cannot turn its handle into one that writes the file's data or deletes it.
 - No handle to a folder is given on `G:`: it could serve as the root for new files without any write right. `CreateFileW` drops `FILE_FLAG_BACKUP_SEMANTICS`, so opening a folder fails.
 - `fopen` and `_wfopen` are answered only for a mode on a list: `r`, then `b t c n N S R`, then an optional `,ccs=` part. The C runtime's `D` flag would delete the file.
 - `MoveFileExW` is refused when either path is on `G:`.
@@ -76,6 +76,7 @@ A call that only reads is answered from the program's folder. A call that could 
 - A program that expects to write on `G:` gets an error, as on a read-only drive.
 - A search of `G:\*` gives the `.` and `..` entries, which a drive's root does not have. Accepted.
 - Every covered file call of a program now passes through retax, so a wrong pass-through breaks paths that are not on `G:`. Mitigation: a test of each function with such a path.
+- `ReOpenFile` is not covered. On a handle from `G:` it still grants changes to the file's attributes, times and permissions. A title does not use it. Accepted.
 - A program that opens a folder on `G:` as a handle gets an error.
 - A DLL beside the program with the name of a library in the table answers its imports before retax does, so those calls are not covered. A `G:` path then fails at Windows.
 - Other names of the same drive, such as a volume GUID path, `\\?\GLOBALROOT\...` or a network share like `\\localhost\G$\`, are not the title drive and reach Windows. A title does not use them.

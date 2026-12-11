@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::ErrorKind;
 use std::os::windows::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -42,7 +43,13 @@ pub fn title() -> &'static Path {
     TITLE.get_or_init(|| {
         // One folder per test file, whose leftovers from an earlier run are removed first.
         let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join(env!("CARGO_CRATE_NAME"));
-        let _ = fs::remove_dir_all(&root);
+        if let Err(err) = fs::remove_dir_all(&root) {
+            assert_eq!(
+                err.kind(),
+                ErrorKind::NotFound,
+                "remove the leftovers of an earlier run: {err}"
+            );
+        }
         let title = write_title(&root);
         retax_files::install(&title).expect("install the title drive");
         title

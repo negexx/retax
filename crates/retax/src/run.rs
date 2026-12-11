@@ -444,6 +444,11 @@ fn child_steps(
     // before the program loads.
     retax_gpu::set_stop_hook(stop_program);
     retax_dstorage::set_stop_hook(stop_program);
+    // The title drive is the program's folder. It is set before the program loads, so the first file call finds it.
+    retax_files::install(program_folder(program)).map_err(|err| Stop {
+        code: 3,
+        text: format!("cannot set up the title drive: {err}"),
+    })?;
     let loaded = load_program(program, folder, options, in_slot_zero)
         .map_err(|text| Stop { code: 3, text })?;
     record(&mut status, "loaded")?;

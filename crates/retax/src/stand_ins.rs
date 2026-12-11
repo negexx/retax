@@ -1,7 +1,8 @@
 //! The stand-ins that answer a test program's imports. The ones here return a fixed value, so a program that calls one
 //! shows that the call reached retax. They stand in for the real console libraries, which are not written yet. The rows
 //! of `xmem.dll`, of `VirtualFree` and of `DStorageGetFactory` are the exception: they are the functions of `retax-xmem`
-//! and `retax-dstorage`, which do the real work. The graphics stand-ins come from `retax_gpu`, and `table` includes them.
+//! and `retax-dstorage`, which do the real work. The graphics stand-ins come from `retax_gpu`, and the file stand-ins
+//! from `retax_files`; `table` includes both.
 
 use retax_loader::{StandIn, Symbol};
 use retax_xmem::{
@@ -31,8 +32,8 @@ extern "system" fn ordinal_seven() -> u32 {
     0x1007
 }
 
-/// The stand-ins, one per import that the test programs use, and then the graphics ones. The loader matches each
-/// library name without regard to case.
+/// The stand-ins, one per import that the test programs use, and then the graphics and file ones. The loader matches
+/// each library name without regard to case.
 pub fn table() -> Vec<StandIn> {
     let mut table = vec![
         StandIn {
@@ -127,6 +128,7 @@ pub fn table() -> Vec<StandIn> {
         },
     ];
     table.extend(graphics());
+    table.extend(files());
     table
 }
 
@@ -136,6 +138,17 @@ fn graphics() -> impl Iterator<Item = StandIn> {
         .into_iter()
         .map(|(name, address)| StandIn {
             library: retax_gpu::LIBRARY,
+            symbol: Symbol::Name(name),
+            address,
+        })
+}
+
+/// The file stand-ins, from `retax_files`, each under the library that a program imports it from.
+fn files() -> impl Iterator<Item = StandIn> {
+    retax_files::functions()
+        .into_iter()
+        .map(|(library, name, address)| StandIn {
+            library,
             symbol: Symbol::Name(name),
             address,
         })
@@ -279,5 +292,66 @@ mod tests {
             stand_in.address,
             retax_dstorage::dstorage_get_factory as *const () as usize
         );
+    }
+
+    /// Each covered file function is answered once, at the address that `retax_files` gives it. The 26 pairs are the ten
+    /// functions of `api-ms-win-core-file-l1-1-0.dll` and `MoveFileExW` from `api-ms-win-core-file-l2-1-0.dll`, each also
+    /// under `kernel32.dll`, and the four C runtime functions.
+    #[test]
+    fn every_covered_file_function_is_answered_by_retax_files() {
+        let covered: [(&'static str, &'static str); 26] = [
+            ("api-ms-win-core-file-l1-1-0.dll", "CreateFileW"),
+            ("api-ms-win-core-file-l1-1-0.dll", "CreateDirectoryW"),
+            ("api-ms-win-core-file-l1-1-0.dll", "DeleteFileW"),
+            ("api-ms-win-core-file-l1-1-0.dll", "FindFirstFileW"),
+            ("api-ms-win-core-file-l1-1-0.dll", "GetDiskFreeSpaceExW"),
+            ("api-ms-win-core-file-l1-1-0.dll", "GetFileAttributesA"),
+            ("api-ms-win-core-file-l1-1-0.dll", "GetFileAttributesW"),
+            ("api-ms-win-core-file-l1-1-0.dll", "GetFileAttributesExW"),
+            ("api-ms-win-core-file-l1-1-0.dll", "RemoveDirectoryW"),
+            ("api-ms-win-core-file-l1-1-0.dll", "SetFileAttributesW"),
+            ("api-ms-win-core-file-l2-1-0.dll", "MoveFileExW"),
+            ("api-ms-win-crt-stdio-l1-1-0.dll", "fopen"),
+            ("api-ms-win-crt-stdio-l1-1-0.dll", "_wfopen"),
+            ("api-ms-win-crt-filesystem-l1-1-0.dll", "_wstat64"),
+            ("api-ms-win-crt-filesystem-l1-1-0.dll", "remove"),
+            ("kernel32.dll", "CreateFileW"),
+            ("kernel32.dll", "CreateDirectoryW"),
+            ("kernel32.dll", "DeleteFileW"),
+            ("kernel32.dll", "FindFirstFileW"),
+            ("kernel32.dll", "GetDiskFreeSpaceExW"),
+            ("kernel32.dll", "GetFileAttributesA"),
+            ("kernel32.dll", "GetFileAttributesW"),
+            ("kernel32.dll", "GetFileAttributesExW"),
+            ("kernel32.dll", "RemoveDirectoryW"),
+            ("kernel32.dll", "SetFileAttributesW"),
+            ("kernel32.dll", "MoveFileExW"),
+        ];
+        let all = table();
+        let expected = retax_files::functions();
+        assert_eq!(expected.len(), covered.len());
+        for (library, name) in covered {
+            let answers: Vec<usize> = all
+                .iter()
+                .filter(|stand_in| {
+                    stand_in.library == library && stand_in.symbol == Symbol::Name(name)
+                })
+                .map(|stand_in| stand_in.address)
+                .collect();
+            let from_files: Vec<usize> = expected
+                .iter()
+                .filter(|(function_library, function_name, _)| {
+                    *function_library == library && *function_name == name
+                })
+                .map(|(_, _, address)| *address)
+                .collect();
+            assert_eq!(
+                answers.len(),
+                1,
+                "{library} {name} is answered {} times",
+                answers.len()
+            );
+            assert_eq!(answers, from_files, "{library} {name}");
+        }
     }
 }

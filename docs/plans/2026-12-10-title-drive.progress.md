@@ -8,4 +8,10 @@ Ruling: device names other than `NUL` are not refused (review of step 1 asked fo
 Minor, left: the test of the six-unit bound cannot see an over-read; `G:a` follows the current folder of a real `G:` drive.
 ctx7, step 1: `GetFullPathNameW` looked up; no signature found, so it was read in the `windows-sys` 0.101.0 source.
 Step 1: complete (commits 92c8186..b090331, check: cargo test -p retax-files -> pass)
-Step 2: implementer sonnet — unsafe code
+Step 2: implementer sonnet at effort high — unsafe code
+Ruling: an answered `CreateFileW` on `G:` also asks for `FILE_READ_DATA` — without it `ReOpenFile` turned a handle with no data right into a writing one — an open for metadata only now fails if the file cannot be opened for reading.
+Ruling: `ReOpenFile` gets no stand-in — no module imports it, and a stand-in would need the handles tracked — a program that used it could change a title file's attributes, times or permissions (spec, Risks).
+Minor, left from the review of step 2: the narrow tests use ASCII only; the restore of the last error is not observable; a failed refusal test leaks its handle.
+ctx7, step 2: `ReOpenFile` looked up; no signatures for `MultiByteToWideChar` or `AreFileApisANSI`, read in the `windows-sys` 0.101.0 source.
+Step 2: complete (commits 71f0203..8839d46, check: cargo test -p retax-files -> pass)
+Step 3: implementer sonnet at effort high — unsafe code

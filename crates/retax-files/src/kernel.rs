@@ -13,11 +13,13 @@ use windows_sys::Win32::Globalization::{
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
-    AreFileApisANSI, CreateFileW, FILE_CREATION_DISPOSITION, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAGS_AND_ATTRIBUTES, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
-    FILE_READ_EA, FILE_SHARE_MODE, FILE_SHARE_READ, FindFirstFileW, GET_FILEEX_INFO_LEVELS,
-    GetDiskFreeSpaceExW, GetFileAttributesA, GetFileAttributesExW, GetFileAttributesW,
-    INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE, WIN32_FIND_DATAW,
+    AreFileApisANSI, CreateDirectoryW, CreateFileW, DeleteFileW, FILE_CREATION_DISPOSITION,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAGS_AND_ATTRIBUTES,
+    FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_READ_EA, FILE_SHARE_MODE, FILE_SHARE_READ,
+    FindFirstFileW, GET_FILEEX_INFO_LEVELS, GetDiskFreeSpaceExW, GetFileAttributesA,
+    GetFileAttributesExW, GetFileAttributesW, INVALID_FILE_ATTRIBUTES, MOVE_FILE_FLAGS,
+    MoveFileExW, OPEN_EXISTING, READ_CONTROL, RemoveDirectoryW, SYNCHRONIZE, SetFileAttributesW,
+    WIN32_FIND_DATAW,
 };
 
 use crate::path::{Route, on_title_drive, on_title_drive_narrow, route};
@@ -192,6 +194,94 @@ pub unsafe extern "system" fn get_file_attributes_ex_w(
     })
 }
 
+/// `CreateDirectoryW`. No folder is made on the title drive.
+///
+/// # Safety
+///
+/// The arguments must be what `CreateDirectoryW` accepts.
+#[must_use]
+pub unsafe extern "system" fn create_directory_w(
+    name: *const u16,
+    security: *const SECURITY_ATTRIBUTES,
+) -> i32 {
+    // SAFETY: the caller gives a null name or one that ends with a NUL.
+    if !unsafe { on_title_drive(name) } {
+        // SAFETY: the caller's arguments are what the function accepts.
+        return unsafe { CreateDirectoryW(name, security) };
+    }
+    refuse(0)
+}
+
+/// `DeleteFileW`. No file on the title drive is deleted.
+///
+/// # Safety
+///
+/// `name` must be what `DeleteFileW` accepts.
+#[must_use]
+pub unsafe extern "system" fn delete_file_w(name: *const u16) -> i32 {
+    // SAFETY: the caller gives a null name or one that ends with a NUL.
+    if !unsafe { on_title_drive(name) } {
+        // SAFETY: the caller's argument is what the function accepts.
+        return unsafe { DeleteFileW(name) };
+    }
+    refuse(0)
+}
+
+/// `RemoveDirectoryW`. No folder on the title drive is removed.
+///
+/// # Safety
+///
+/// `name` must be what `RemoveDirectoryW` accepts.
+#[must_use]
+pub unsafe extern "system" fn remove_directory_w(name: *const u16) -> i32 {
+    // SAFETY: the caller gives a null name or one that ends with a NUL.
+    if !unsafe { on_title_drive(name) } {
+        // SAFETY: the caller's argument is what the function accepts.
+        return unsafe { RemoveDirectoryW(name) };
+    }
+    refuse(0)
+}
+
+/// `SetFileAttributesW`. No attribute on the title drive is changed.
+///
+/// # Safety
+///
+/// `name` must be what `SetFileAttributesW` accepts.
+#[must_use]
+pub unsafe extern "system" fn set_file_attributes_w(
+    name: *const u16,
+    attributes: FILE_FLAGS_AND_ATTRIBUTES,
+) -> i32 {
+    // SAFETY: the caller gives a null name or one that ends with a NUL.
+    if !unsafe { on_title_drive(name) } {
+        // SAFETY: the caller's arguments are what the function accepts.
+        return unsafe { SetFileAttributesW(name, attributes) };
+    }
+    refuse(0)
+}
+
+/// `MoveFileExW`. Nothing is moved from or to the title drive.
+///
+/// # Safety
+///
+/// The arguments must be what `MoveFileExW` accepts.
+#[must_use]
+pub unsafe extern "system" fn move_file_ex_w(
+    existing: *const u16,
+    new: *const u16,
+    flags: MOVE_FILE_FLAGS,
+) -> i32 {
+    // SAFETY: the caller gives a null name or one that ends with a NUL.
+    let from_drive = unsafe { on_title_drive(existing) };
+    // SAFETY: the caller gives a null name or one that ends with a NUL.
+    let to_drive = unsafe { on_title_drive(new) };
+    if !from_drive && !to_drive {
+        // SAFETY: the caller's arguments are what the function accepts.
+        return unsafe { MoveFileExW(existing, new, flags) };
+    }
+    refuse(0)
+}
+
 /// Fails a call as a read-only drive does: `failure`, with `ERROR_ACCESS_DENIED` as the last error.
 fn refuse<T>(failure: T) -> T {
     // SAFETY: SetLastError writes the calling thread's error.
@@ -204,22 +294,33 @@ fn refuse<T>(failure: T) -> T {
 /// # Safety
 ///
 /// `name` must end with a NUL.
-unsafe fn map(name: *const u16) -> Option<Vec<u16>> {
+pub(crate) unsafe fn map(name: *const u16) -> Option<Vec<u16>> {
     let folder = title_folder()?;
-    let mut path = Vec::new();
-    loop {
-        // SAFETY: no NUL came before this unit, so the caller says that it is there. The read does not assume
-        // alignment.
-        let unit = unsafe { name.wrapping_add(path.len()).read_unaligned() };
-        if unit == 0 {
-            break;
-        }
-        path.push(unit);
-    }
+    // SAFETY: `name` ends with a NUL.
+    let path = unsafe { units(name) };
     match route(&path, folder) {
         Route::Title(mapped) => Some(mapped),
         Route::Windows | Route::Refused => None,
     }
+}
+
+/// The units of `text` before its NUL. A null `text` has none.
+///
+/// # Safety
+///
+/// `text` must be null, or end with a NUL.
+pub(crate) unsafe fn units(text: *const u16) -> Vec<u16> {
+    let mut units = Vec::new();
+    while !text.is_null() {
+        // SAFETY: no NUL came before this unit, so the caller says that it is there. The read does not assume
+        // alignment.
+        let unit = unsafe { text.wrapping_add(units.len()).read_unaligned() };
+        if unit == 0 {
+            break;
+        }
+        units.push(unit);
+    }
+    units
 }
 
 /// `name` in UTF-16 with its NUL, read in the code page of the file functions. None if it is not text in that page.
@@ -234,6 +335,16 @@ unsafe fn widen(name: *const u8) -> Option<Vec<u16>> {
     } else {
         CP_OEMCP
     };
+    // SAFETY: `name` ends with a NUL.
+    unsafe { widen_in(name, code_page) }
+}
+
+/// `name` in UTF-16 with its NUL, read in `code_page`. None if it is not text in that page.
+///
+/// # Safety
+///
+/// `name` must end with a NUL.
+pub(crate) unsafe fn widen_in(name: *const u8, code_page: u32) -> Option<Vec<u16>> {
     // SAFETY: `name` ends with a NUL, which the length -1 says, and a null buffer of length 0 asks for the size.
     let size =
         unsafe { MultiByteToWideChar(code_page, MB_ERR_INVALID_CHARS, name, -1, null_mut(), 0) };
