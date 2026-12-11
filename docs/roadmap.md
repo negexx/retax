@@ -27,7 +27,7 @@ In rough order. Each line says what done means for the stage.
 - **6. Console GPU memory setup and what the card can read.** Issue [12](https://github.com/negexx/retax/issues/12). Pull request [13](https://github.com/negexx/retax/pull/13). See [ADR 0007](decisions/0007-gpu-reads-program-memory.md).
 - **7. Host program: the program's per-thread data in slot 0.** Issue [14](https://github.com/negexx/retax/issues/14). Pull request [15](https://github.com/negexx/retax/pull/15). See [ADR 0008](decisions/0008-host-program-and-slot-zero.md).
 - **8. Console DirectStorage: the factory.** Issue [16](https://github.com/negexx/retax/issues/16). Pull request [17](https://github.com/negexx/retax/pull/17). See [ADR 0009](decisions/0009-console-storage-objects.md).
-- **9. The title drive `G:`.** Paths on `G:` read the files of the program's folder, and nothing writes there. Issue [18](https://github.com/negexx/retax/issues/18). See [ADR 0010](decisions/0010-title-drive-through-stand-ins.md).
+- **9. The title drive `G:`.** Paths on `G:` read the files of the program's folder, and nothing writes there. Issue [18](https://github.com/negexx/retax/issues/18). Pull request [20](https://github.com/negexx/retax/pull/20). See [ADR 0010](decisions/0010-title-drive-through-stand-ins.md).
 - **10. Console DirectStorage: open a file.** `OpenFile` holds the file open for reading. Nothing reads through it yet. Issue [19](https://github.com/negexx/retax/issues/19). See [ADR 0011](decisions/0011-storage-files-through-the-title-drive.md).
 
 ## Next
