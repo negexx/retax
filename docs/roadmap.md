@@ -33,4 +33,6 @@ In rough order. Each line says what done means for the stage.
 
 ## Next
 
-Run a program with `retax run --stop-on-missing <program>`. It stops at the first missing function that the program calls. Take that function as the next slice. A stop that names an `IDStorageFactory` or `IDStorageFile` method makes that method the next slice.
+Run a program with `retax run --stop-on-missing <program>`. It stops at the first missing function that the program calls. A stop that names an `IDStorageFactory` or `IDStorageFile` method means that method is missing.
+
+From slice 12 on, slices are batched. One slice adds the missing function, runs the program again, and repeats until the batch is full or something needs the owner's decision. Each batch has one issue and one pull request. A hard console-only method may still get its own slice. No batch size is set.
