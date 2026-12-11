@@ -22,6 +22,7 @@ use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
 const SHARE: &str = "retax-dstorage-test-share.bin";
 const FOLDER: &str = "retax-dstorage-test-folder.bin";
 const OUTSIDE: &str = "retax-dstorage-test-outside.bin";
+const OUTSIDE_SHARE: &str = "retax-dstorage-test-outside-share.bin";
 const ABSENT: &str = "retax-dstorage-test-absent.bin";
 
 const BYTES: &[u8] = b"the bytes of a test file";
@@ -31,6 +32,8 @@ struct Title {
     folder: PathBuf,
     /// A file beside the folder, so not on the title drive.
     outside: PathBuf,
+    /// A file beside the folder that only the sharing test opens, so not on the title drive.
+    outside_share: PathBuf,
     folder_file: Vec<u8>,
     entries: BTreeSet<OsString>,
 }
@@ -40,17 +43,22 @@ fn title() -> &'static Title {
     static TITLE: OnceLock<Title> = OnceLock::new();
     TITLE.get_or_init(|| {
         let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("retax-dstorage/open-file");
+        // The leftovers of an earlier run are removed first, so a name that a test expects to be absent is absent.
+        let _ = fs::remove_dir_all(&root);
         let folder = root.join("title");
         fs::create_dir_all(&folder).expect("create the title folder");
         fs::write(folder.join(SHARE), BYTES).expect("write the file of the sharing test");
         fs::write(folder.join(FOLDER), BYTES).expect("write the file of the folder test");
         let outside = root.join(OUTSIDE);
         fs::write(&outside, BYTES).expect("write the file beside the title folder");
+        let outside_share = root.join(OUTSIDE_SHARE);
+        fs::write(&outside_share, BYTES).expect("write the file of the off-drive sharing test");
         let title = Title {
             folder_file: fs::read(folder.join(FOLDER)).expect("read the file of the folder test"),
             entries: entries(&folder),
             folder,
             outside,
+            outside_share,
         };
         retax_files::install(&title.folder).expect("install the title drive");
         title
@@ -170,4 +178,25 @@ fn a_file_that_is_not_on_the_title_drive_opens() {
     assert_eq!(result, 0);
     // SAFETY: the test holds one reference and gives it up.
     assert_eq!(unsafe { release(file) }, 0);
+}
+
+#[test]
+fn a_file_off_the_title_drive_is_shared_for_reading_only() {
+    let path = &title().outside_share;
+    let (result, file) = open(path);
+    assert_eq!(result, 0);
+    assert!(!file.is_null());
+    let error = OpenOptions::new().write(true).open(path).unwrap_err();
+    assert_eq!(
+        error.raw_os_error(),
+        Some(ERROR_SHARING_VIOLATION.cast_signed())
+    );
+    let error = fs::remove_file(path).unwrap_err();
+    assert_eq!(
+        error.raw_os_error(),
+        Some(ERROR_SHARING_VIOLATION.cast_signed())
+    );
+    // SAFETY: the test holds one reference and gives it up.
+    assert_eq!(unsafe { release(file) }, 0);
+    assert!(OpenOptions::new().write(true).open(path).is_ok());
 }
