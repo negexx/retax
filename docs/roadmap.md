@@ -29,7 +29,7 @@ In rough order. Each line says what done means for the stage.
 - **8. Console DirectStorage: the factory.** Issue [16](https://github.com/negexx/retax/issues/16). Pull request [17](https://github.com/negexx/retax/pull/17). See [ADR 0009](decisions/0009-console-storage-objects.md).
 - **9. The title drive `G:`.** Paths on `G:` read the files of the program's folder, and nothing writes there. Issue [18](https://github.com/negexx/retax/issues/18). Pull request [20](https://github.com/negexx/retax/pull/20). See [ADR 0010](decisions/0010-title-drive-through-stand-ins.md).
 - **10. Console DirectStorage: open a file.** `OpenFile` holds the file open for reading. Nothing reads through it yet. Issue [19](https://github.com/negexx/retax/issues/19). Pull request [21](https://github.com/negexx/retax/pull/21). See [ADR 0011](decisions/0011-storage-files-through-the-title-drive.md).
-- **11. Graphics: custom heap properties.** The device answers with the PC card's properties for the asked heap type. Issue [22](https://github.com/negexx/retax/issues/22). See [ADR 0005](decisions/0005-graphics-through-direct3d-12.md).
+- **11. Graphics: custom heap properties.** The device answers with the PC card's properties for the asked heap type. Issue [22](https://github.com/negexx/retax/issues/22). Pull request [23](https://github.com/negexx/retax/pull/23). See [ADR 0005](decisions/0005-graphics-through-direct3d-12.md).
 
 ## Next
 
