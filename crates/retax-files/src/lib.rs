@@ -47,6 +47,58 @@ pub fn install(folder: &Path) -> Result<(), String> {
         .map_err(|_| "the title drive already has a folder".to_string())
 }
 
+/// The file functions that retax answers, each with the library that a program imports it from, its name and the address
+/// of its stand-in. Each function of `api-ms-win-core-file-l1-1-0.dll` and `MoveFileExW` is also answered under
+/// `kernel32.dll`, which the DLLs beside a program import from.
+#[must_use]
+pub fn functions() -> Vec<(&'static str, &'static str, usize)> {
+    const CORE_FILE_L1: &str = "api-ms-win-core-file-l1-1-0.dll";
+    const CORE_FILE_L2: &str = "api-ms-win-core-file-l2-1-0.dll";
+    const KERNEL32: &str = "kernel32.dll";
+    const CRT_STDIO: &str = "api-ms-win-crt-stdio-l1-1-0.dll";
+    const CRT_FILESYSTEM: &str = "api-ms-win-crt-filesystem-l1-1-0.dll";
+    let file_l1 = [
+        ("CreateFileW", create_file_w as *const () as usize),
+        ("CreateDirectoryW", create_directory_w as *const () as usize),
+        ("DeleteFileW", delete_file_w as *const () as usize),
+        ("FindFirstFileW", find_first_file_w as *const () as usize),
+        (
+            "GetDiskFreeSpaceExW",
+            get_disk_free_space_ex_w as *const () as usize,
+        ),
+        (
+            "GetFileAttributesA",
+            get_file_attributes_a as *const () as usize,
+        ),
+        (
+            "GetFileAttributesW",
+            get_file_attributes_w as *const () as usize,
+        ),
+        (
+            "GetFileAttributesExW",
+            get_file_attributes_ex_w as *const () as usize,
+        ),
+        ("RemoveDirectoryW", remove_directory_w as *const () as usize),
+        (
+            "SetFileAttributesW",
+            set_file_attributes_w as *const () as usize,
+        ),
+    ];
+    let move_file = move_file_ex_w as *const () as usize;
+    let mut rows = Vec::with_capacity(26);
+    for (name, address) in file_l1 {
+        rows.push((CORE_FILE_L1, name, address));
+        rows.push((KERNEL32, name, address));
+    }
+    rows.push((CORE_FILE_L2, "MoveFileExW", move_file));
+    rows.push((KERNEL32, "MoveFileExW", move_file));
+    rows.push((CRT_STDIO, "fopen", fopen as *const () as usize));
+    rows.push((CRT_STDIO, "_wfopen", wfopen as *const () as usize));
+    rows.push((CRT_FILESYSTEM, "_wstat64", wstat64 as *const () as usize));
+    rows.push((CRT_FILESYSTEM, "remove", remove as *const () as usize));
+    rows
+}
+
 /// The folder of the title drive, once `install` has named it.
 fn title_folder() -> Option<&'static [u16]> {
     FOLDER.get().map(Vec::as_slice)

@@ -37,6 +37,7 @@ name = "retax"
 version = "0.1.0"
 dependencies = [
  "retax-dstorage",
+ "retax-files",
  "retax-gpu",
  "retax-loader",
  "retax-pe",

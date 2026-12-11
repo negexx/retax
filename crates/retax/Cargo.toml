@@ -15,6 +15,7 @@ workspace = true
 
 [dependencies]
 retax-dstorage = { path = "../retax-dstorage" }
+retax-files = { path = "../retax-files" }
 retax-gpu = { path = "../retax-gpu" }
 retax-loader = { path = "../retax-loader" }
 retax-pe = { path = "../retax-pe" }
