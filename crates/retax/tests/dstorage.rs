@@ -14,6 +14,7 @@ use std::process::{Command, Output};
 use common::titles::copy_xmem_title;
 use common::{
     assert_errors_then, entries, file_bytes, fresh_dir, retax, stderr, temp_folder, title_folder,
+    write_file,
 };
 
 /// The test program.
@@ -25,12 +26,17 @@ const PASSED: &str = "program returned 24589\n";
 /// The variable that names a case of the program.
 const CASE_VARIABLE: &str = "RETAX_TEST_XMEM_CASE";
 
-/// A new folder `name` with the program in a title folder. Gives the folder, the title folder and the temp folder.
+/// The file of the title folder that the program opens.
+const DATA_FILE: &str = "retax-dstorage-test-data.bin";
+
+/// A new folder `name` with the program and its data file in a title folder. Gives the folder, the title folder and
+/// the temp folder.
 fn dstorage_title(name: &str) -> (PathBuf, PathBuf, PathBuf) {
     let root = fresh_dir("dstorage", name);
     let tmp = temp_folder(&root);
     let title = title_folder(&root);
     copy_xmem_title(&title, PROGRAM);
+    write_file(&title, DATA_FILE, b"retax");
     (root, title, tmp)
 }
 
@@ -73,6 +79,17 @@ fn a_method_retax_does_not_answer_stops_the_program() {
     assert_errors_then(
         &output,
         &["XCRDAPI.dll IDStorageFactory method 3 is not answered"],
+        "program was stopped",
+    );
+}
+
+#[test]
+fn a_file_method_retax_does_not_answer_stops_the_program() {
+    let output = run_case("file-unanswered", Some("file-unanswered"));
+
+    assert_errors_then(
+        &output,
+        &["XCRDAPI.dll IDStorageFile method 3 is not answered"],
         "program was stopped",
     );
 }
