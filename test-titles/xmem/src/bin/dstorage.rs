@@ -32,7 +32,7 @@ unsafe extern "system" {
 }
 
 /// The variable that names a case.
-const CASE_VARIABLE: &[u8] = b"RETAX_TEST_XMEM_CASE";
+const CASE_VARIABLE: &[u8; 20] = b"RETAX_TEST_XMEM_CASE";
 /// The code that `start` returns when the variable names a case that this program does not have.
 const UNKNOWN_CASE: u32 = 0x0BAD;
 /// The code that `start` returns when a case that must stop the program did not.
@@ -51,9 +51,9 @@ const NOT_ANSWERED: usize = 3;
 const OPEN_FILE: usize = 4;
 const SET_STAGING_BUFFER_SIZE: usize = 8;
 /// A file of the program's folder, which the test puts there.
-const DATA_FILE: &[u8] = b"G:\\retax-dstorage-test-data.bin";
+const DATA_FILE: &[u8; 31] = b"G:\\retax-dstorage-test-data.bin";
 /// A file of the program's folder that is not there.
-const ABSENT_FILE: &[u8] = b"G:\\retax-dstorage-test-absent.bin";
+const ABSENT_FILE: &[u8; 33] = b"G:\\retax-dstorage-test-absent.bin";
 /// The `HRESULT` of a missing file, which is that of the Windows error 2.
 const FILE_NOT_FOUND: i32 = 0x8007_0002_u32.cast_signed();
 /// The size that check 4 sets, which is 32 MB.
@@ -77,9 +77,10 @@ static CHECKS: [fn(*mut c_void) -> bool; 4] = [
     a_missing_file_is_not_opened,
 ];
 
-/// `text`, which is ASCII of less than 64 bytes, as Windows takes it, ending in a zero.
-fn wide(text: &[u8]) -> [u16; 64] {
-    assert!(text.len() < 64);
+/// `text`, which is ASCII of less than 64 bytes, as Windows takes it, ending in a zero. A longer text does not compile:
+/// the constant in this function is evaluated for the length of each text that is passed.
+fn wide<const N: usize>(text: &[u8; N]) -> [u16; 64] {
+    const { assert!(N < 64) };
     let mut wide = [0u16; 64];
     for (slot, byte) in wide.iter_mut().zip(text) {
         *slot = u16::from(*byte);
@@ -139,7 +140,7 @@ fn call_plain(object: *mut c_void, position: usize) -> u32 {
 
 /// What `OpenFile` of `path` gives: its result and the object pointer. The pointer starts as one that is not null, so a
 /// null one afterwards was written by the call.
-fn open_file(factory: *mut c_void, path: &[u8]) -> (i32, *mut c_void) {
+fn open_file<const N: usize>(factory: *mut c_void, path: &[u8; N]) -> (i32, *mut c_void) {
     let path = wide(path);
     let mut file = dangling_mut();
     // SAFETY: position 4 is `OpenFile`, which takes the factory, a path, an interface id and where the object goes.
@@ -183,11 +184,11 @@ fn a_file_opens_and_is_released(factory: *mut c_void) -> bool {
     let Some(file) = data_file(factory) else {
         return false;
     };
-    let added = call_plain(file, ADD_REF);
-    let released = call_plain(file, RELEASE);
-    // The last `Release` frees the object, so nothing uses `file` after it.
-    let freed = call_plain(file, RELEASE);
-    added == 2 && released == 1 && freed == 0
+    // Each count is checked before the next call, so a wrong count makes no further call. The last `Release` frees the
+    // object, so nothing uses `file` after it.
+    call_plain(file, ADD_REF) == 2
+        && call_plain(file, RELEASE) == 1
+        && call_plain(file, RELEASE) == 0
 }
 
 /// Check 6: `OpenFile` of `ABSENT_FILE` gives `FILE_NOT_FOUND` and a null pointer.

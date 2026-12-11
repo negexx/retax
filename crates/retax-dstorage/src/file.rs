@@ -37,13 +37,14 @@ static FILE_TABLE: Table = {
 
 /// Position 4 of the factory's table, `OpenFile`: opens `path` for reading, shares it for reading only and writes a new
 /// file object to `file`. A `G:` path is a file of the program's folder, as in the program's own file calls. A failure
-/// writes a null pointer and gives the Windows error as an `HRESULT`. A null `path` or `file` gets `E_POINTER`. The
-/// interface id is not read.
+/// writes a null pointer and gives the Windows error as an `HRESULT`, or `E_FAIL` when the error has no code. A null
+/// `path` or `file` gets `E_POINTER`. The interface id is not read.
 ///
 /// # Safety
 ///
-/// `path` must be null or end with a NUL, and `file` must be null or valid for writing a pointer. Any `this` may be
-/// given: it is not read.
+/// `path` must be null, or readable up to and including its first NUL. `file` must be null, or valid for writing a
+/// pointer and not overlap `path` up to that NUL: the call clears `file` before it reads `path`. Any `this` and `riid`
+/// may be given, as neither is read.
 pub(crate) unsafe extern "system" fn open_file(
     _this: *const Factory,
     path: *const u16,
@@ -85,9 +86,16 @@ pub(crate) unsafe extern "system" fn open_file(
     }
 }
 
-/// The `HRESULT` of the Windows error `code`, which is not 0.
+/// The `HRESULT` of a failure that names no Windows error.
+const E_FAIL: i32 = 0x8000_4005_u32.cast_signed();
+
+/// The `HRESULT` of the Windows error `code`. A code of 0 names no error, so the result is `E_FAIL`.
 fn hresult_from_win32(code: u32) -> i32 {
-    (0x8007_0000 | (code & 0xFFFF)).cast_signed()
+    if code == 0 {
+        E_FAIL
+    } else {
+        (0x8007_0000 | (code & 0xFFFF)).cast_signed()
+    }
 }
 
 /// Makes a file object that owns `handle`, with one reference, and gives the pointer the program gets.
@@ -104,7 +112,8 @@ fn new_file_object(handle: OwnedHandle) -> *mut c_void {
 ///
 /// # Safety
 ///
-/// `this` must be a live object that `new_file_object` made.
+/// `this` must be a live object that `new_file_object` made, and the caller must hold one of its references through the
+/// whole call. So no other thread's last `Release` can free the object meanwhile.
 unsafe extern "system" fn add_ref(this: *const FileObject) -> u32 {
     // SAFETY: the caller gives a live object. Only the counter is borrowed, and it is atomic.
     let refs = unsafe { &(*this).refs };
@@ -160,6 +169,17 @@ mod tests {
         let path = env::temp_dir().join(file);
         fs::write(&path, b"retax").unwrap();
         path
+    }
+
+    /// Removes a scratch file when the test ends, even if an assertion failed. A file that a failed assertion left open
+    /// is removed too, since the scratch files are opened with the sharing that allows deleting them. Windows removes
+    /// such a file when its last handle closes.
+    struct RemoveFile(PathBuf);
+
+    impl Drop for RemoveFile {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
     }
 
     /// A file object that holds `path` open for reading.
@@ -247,8 +267,14 @@ mod tests {
     }
 
     #[test]
+    fn a_failure_without_a_windows_error_becomes_e_fail() {
+        assert_eq!(hresult_from_win32(0), 0x8000_4005_u32.cast_signed());
+    }
+
+    #[test]
     fn add_ref_and_release_give_the_new_count() {
         let path = scratch("count");
+        let _cleanup = RemoveFile(path.clone());
         let object = object_of(&path);
         // SAFETY: the test holds one reference.
         assert_eq!(unsafe { count_call(object, 1) }, 2);
@@ -256,12 +282,12 @@ mod tests {
         assert_eq!(unsafe { count_call(object, 2) }, 1);
         // SAFETY: the test gives up its last reference.
         assert_eq!(unsafe { count_call(object, 2) }, 0);
-        fs::remove_file(&path).unwrap();
     }
 
     #[test]
     fn the_file_stays_open_until_the_last_release() {
         let path = scratch("held");
+        let _cleanup = RemoveFile(path.clone());
         let object = object_of(&path);
         // SAFETY: the test holds one reference.
         assert_eq!(unsafe { count_call(object, 1) }, 2);
@@ -272,12 +298,12 @@ mod tests {
         // SAFETY: the test gives up its last reference.
         assert_eq!(unsafe { count_call(object, 2) }, 0);
         assert!(open_alone(&path).is_ok());
-        fs::remove_file(&path).unwrap();
     }
 
     #[test]
     fn references_taken_and_given_back_on_many_threads_leave_one() {
         let path = scratch("threads");
+        let _cleanup = RemoveFile(path.clone());
         let object = object_of(&path);
         let shared = Shared(object);
         thread::scope(|scope| {
@@ -295,12 +321,12 @@ mod tests {
         // SAFETY: the test gives up its last reference.
         assert_eq!(unsafe { count_call(object, 2) }, 0);
         assert!(open_alone(&path).is_ok());
-        fs::remove_file(&path).unwrap();
     }
 
     #[test]
     fn a_release_at_the_largest_count_keeps_it_and_never_frees() {
         let path = scratch("saturated");
+        let _cleanup = RemoveFile(path.clone());
         let object = Box::into_raw(Box::new(FileObject {
             table: &FILE_TABLE,
             refs: AtomicU32::new(u32::MAX),
@@ -317,7 +343,6 @@ mod tests {
         assert_eq!(count, u32::MAX);
         // SAFETY: `Box::into_raw` made this pointer above, and nothing uses it afterwards.
         drop(unsafe { Box::from_raw(object) });
-        fs::remove_file(&path).unwrap();
     }
 
     #[test]
