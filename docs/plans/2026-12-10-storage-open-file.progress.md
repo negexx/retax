@@ -9,3 +9,7 @@ Merge: slice 9's branch up to 71f0203 (install and the reading stand-ins), 154ce
 Step 2: implementer sonnet — unsafe code
 Minor, step 2: no test can see a wrong ordering or a missing fence in `release`; the plan's risk row now says so. Test cleanup runs after the assertions. The file object trusts its pointer (ADR 0011 says so).
 Step 2: complete (commits 154ce7c..8dcab55, check: cargo test -p retax-dstorage file:: and clippy -> pass)
+Step 3: implementer sonnet — unsafe code
+ctx7, step 3: std `HandleOrInvalid` and `TryFrom<HandleOrInvalid> for OwnedHandle` looked up (`/websites/doc_rust-lang_stable_std`). Both test binaries were seen failing before the code.
+Minor, step 3: a failure without a Windows error code would give 0x80070000, which `last_os_error` cannot produce here.
+Step 3: complete (commits 82d00f6..785827a, check: cargo test -p retax-dstorage and -p retax --test dstorage -> pass)
