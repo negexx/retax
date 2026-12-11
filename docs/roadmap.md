@@ -13,7 +13,7 @@ In rough order. Each line says what done means for the stage.
 1. **Program file parser: done (slice 1).** Done when a console program file can be read and its contents listed, and a damaged file gives an error instead of a crash.
 2. **Loader: done (slices 2 and 3).** Done when `retax run` starts a program and loads the DLLs beside it.
 3. **Console libraries: started, with `xmem.dll` (slice 4) and the storage factory of `XCRDAPI.dll` (slice 8).** The title drive `G:` reads the program's folder (slice 9), and the storage factory opens files (slice 10). Done when each console library a program imports answers its calls.
-4. **Graphics: first triangle done (slice 5).** Done when a title's frames are on screen.
+4. **Graphics: first triangle done (slice 5).** The device also answers custom heap properties (slice 11). Done when a title's frames are on screen.
 5. **Console shader compiler: not started.** Done when console shaders are translated and run on the card.
 6. **Data formats: not started.** Done when the data formats a title loads while it runs can be read.
 
@@ -29,6 +29,7 @@ In rough order. Each line says what done means for the stage.
 - **8. Console DirectStorage: the factory.** Issue [16](https://github.com/negexx/retax/issues/16). Pull request [17](https://github.com/negexx/retax/pull/17). See [ADR 0009](decisions/0009-console-storage-objects.md).
 - **9. The title drive `G:`.** Paths on `G:` read the files of the program's folder, and nothing writes there. Issue [18](https://github.com/negexx/retax/issues/18). Pull request [20](https://github.com/negexx/retax/pull/20). See [ADR 0010](decisions/0010-title-drive-through-stand-ins.md).
 - **10. Console DirectStorage: open a file.** `OpenFile` holds the file open for reading. Nothing reads through it yet. Issue [19](https://github.com/negexx/retax/issues/19). Pull request [21](https://github.com/negexx/retax/pull/21). See [ADR 0011](decisions/0011-storage-files-through-the-title-drive.md).
+- **11. Graphics: custom heap properties.** The device answers with the PC card's properties for the asked heap type. Issue [22](https://github.com/negexx/retax/issues/22). See [ADR 0005](decisions/0005-graphics-through-direct3d-12.md).
 
 ## Next
 
