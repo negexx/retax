@@ -1,6 +1,6 @@
 # The title drive `G:`
 
-Status: draft. The approach and the covered functions are approved.
+Status: approved. See [ADR 0010](../decisions/0010-title-drive-through-stand-ins.md).
 
 ## Goal
 
@@ -40,7 +40,7 @@ Rejected:
 
 ## Covered functions
 
-The file functions with a path that a console title imports from the program itself:
+The covered file functions with a path:
 
 | Imported from | Functions |
 |---|---|
@@ -51,7 +51,7 @@ The file functions with a path that a console title imports from the program its
 
 Each function of the first two rows is also answered when it is imported from `kernel32.dll`, as DLLs beside a program do.
 
-Rejected: only the call that a run makes today, because a function left out fails without a message. Rejected for now: the functions that only DLLs beside a program import.
+Rejected: only one function, because a function left out fails without a message. Rejected for now: the functions that only a DLL beside a program imports.
 
 ## The path rule
 
@@ -64,7 +64,7 @@ A call that only reads is answered from the program's folder. A call that could 
 - `CreateFileW` is answered only for read rights, taken from a list of the allowed ones, for an existing file, and without delete on close.
 - A file opened on `G:` does not share write or delete access, and is opened with the right to read its data, because Windows applies share modes only to such a handle. So `ReOpenFile` cannot turn its handle into one that writes the file's data or deletes it.
 - No handle to a folder is given on `G:`: it could serve as the root for new files without any write right. `CreateFileW` drops `FILE_FLAG_BACKUP_SEMANTICS`, so opening a folder fails.
-- `fopen` and `_wfopen` are answered only for a mode on a list: `r`, then `b t c n N S R`, then an optional `,ccs=` part. The C runtime's `D` flag would delete the file.
+- `fopen` and `_wfopen` are answered only for a mode on a list: `r`, then `b t c n N S R`, then an optional `,ccs=` part, with spaces allowed before `r` and before `ccs=`. The C runtime's `D` flag would delete the file.
 - `MoveFileExW` is refused when either path is on `G:`.
 - The handle calls (`ReadFile`, `FindNextFileW` and so on) need no stand-in: these handles have no write right.
 - A `G:` path that cannot be mapped, such as a device name, is refused like a write.
@@ -76,10 +76,10 @@ A call that only reads is answered from the program's folder. A call that could 
 - A program that expects to write on `G:` gets an error, as on a read-only drive.
 - A search of `G:\*` gives the `.` and `..` entries, which a drive's root does not have. Accepted.
 - Every covered file call of a program now passes through retax, so a wrong pass-through breaks paths that are not on `G:`. Mitigation: a test of each function with such a path.
-- `ReOpenFile` is not covered. On a handle from `G:` it still grants changes to the file's attributes, times and permissions. A title does not use it. Accepted.
+- `ReOpenFile` is not covered. On a handle from `G:` it still grants changes to the file's attributes, times and permissions. Accepted until a program needs it.
 - A program that opens a folder on `G:` as a handle gets an error.
 - A DLL beside the program with the name of a library in the table answers its imports before retax does, so those calls are not covered. A `G:` path then fails at Windows.
-- Other names of the same drive, such as a volume GUID path, `\\?\GLOBALROOT\...` or a network share like `\\localhost\G$\`, are not the title drive and reach Windows. A title does not use them.
+- Other names of the same drive, such as a volume GUID path, `\\?\GLOBALROOT\...` or a network share like `\\localhost\G$\`, are not the title drive and reach Windows. Accepted until a program needs them.
 - This slice does not protect the folder against a write through another path. Nothing changes there.
 
 ## Test seams
