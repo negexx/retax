@@ -294,22 +294,33 @@ fn refuse<T>(failure: T) -> T {
 /// # Safety
 ///
 /// `name` must end with a NUL.
-unsafe fn map(name: *const u16) -> Option<Vec<u16>> {
+pub(crate) unsafe fn map(name: *const u16) -> Option<Vec<u16>> {
     let folder = title_folder()?;
-    let mut path = Vec::new();
-    loop {
-        // SAFETY: no NUL came before this unit, so the caller says that it is there. The read does not assume
-        // alignment.
-        let unit = unsafe { name.wrapping_add(path.len()).read_unaligned() };
-        if unit == 0 {
-            break;
-        }
-        path.push(unit);
-    }
+    // SAFETY: `name` ends with a NUL.
+    let path = unsafe { units(name) };
     match route(&path, folder) {
         Route::Title(mapped) => Some(mapped),
         Route::Windows | Route::Refused => None,
     }
+}
+
+/// The units of `text` before its NUL. A null `text` has none.
+///
+/// # Safety
+///
+/// `text` must be null, or end with a NUL.
+pub(crate) unsafe fn units(text: *const u16) -> Vec<u16> {
+    let mut units = Vec::new();
+    while !text.is_null() {
+        // SAFETY: no NUL came before this unit, so the caller says that it is there. The read does not assume
+        // alignment.
+        let unit = unsafe { text.wrapping_add(units.len()).read_unaligned() };
+        if unit == 0 {
+            break;
+        }
+        units.push(unit);
+    }
+    units
 }
 
 /// `name` in UTF-16 with its NUL, read in the code page of the file functions. None if it is not text in that page.
@@ -324,6 +335,16 @@ unsafe fn widen(name: *const u8) -> Option<Vec<u16>> {
     } else {
         CP_OEMCP
     };
+    // SAFETY: `name` ends with a NUL.
+    unsafe { widen_in(name, code_page) }
+}
+
+/// `name` in UTF-16 with its NUL, read in `code_page`. None if it is not text in that page.
+///
+/// # Safety
+///
+/// `name` must end with a NUL.
+pub(crate) unsafe fn widen_in(name: *const u8, code_page: u32) -> Option<Vec<u16>> {
     // SAFETY: `name` ends with a NUL, which the length -1 says, and a null buffer of length 0 asks for the size.
     let size =
         unsafe { MultiByteToWideChar(code_page, MB_ERR_INVALID_CHARS, name, -1, null_mut(), 0) };

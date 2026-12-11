@@ -1,13 +1,14 @@
 //! The title drive `G:` of a console, for Windows x64. A title finds the files of its package there, and under retax they
 //! are the files of the program's folder. `route` is the rule that says which paths are on the drive, and where in the
 //! folder each one is. `install` names the folder, and the stand-ins answer the program's calls to the file functions: a
-//! path on the drive leads into the folder, and any other path reaches Windows unchanged.
+//! path on the drive leads into the folder, and any other path reaches Windows, or the C runtime of Windows, unchanged.
 
 #![warn(
     clippy::undocumented_unsafe_blocks,
     clippy::multiple_unsafe_ops_per_block
 )]
 
+mod crt;
 mod kernel;
 mod path;
 
@@ -17,6 +18,7 @@ use std::sync::OnceLock;
 
 use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
 
+pub use crt::{fopen, remove, wfopen, wstat64};
 pub use kernel::{
     create_directory_w, create_file_w, delete_file_w, find_first_file_w, get_disk_free_space_ex_w,
     get_file_attributes_a, get_file_attributes_ex_w, get_file_attributes_w, move_file_ex_w,
@@ -31,13 +33,15 @@ static FOLDER: OnceLock<Vec<u16>> = OnceLock::new();
 ///
 /// # Errors
 ///
-/// If `folder` cannot be made absolute, or the drive already has a folder.
+/// If `folder` cannot be made absolute, the C runtime functions cannot be resolved, or the drive already has a folder.
 pub fn install(folder: &Path) -> Result<(), String> {
     let absolute = std::path::absolute(folder)
         .map_err(|err| format!("cannot find the full path of the folder: {err}"))?;
     let mut folder: Vec<u16> = absolute.as_os_str().encode_wide().collect();
     // The root of a drive ends with a `\`, and `route` adds its own.
     folder.pop_if(|unit| *unit == u16::from(b'\\'));
+    // Before the folder is set, so that a drive with a folder always has its functions.
+    crt::load()?;
     FOLDER
         .set(folder)
         .map_err(|_| "the title drive already has a folder".to_string())
