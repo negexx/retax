@@ -12,7 +12,7 @@ use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_CLEAR_VALUE, D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_QUEUE_DESC,
     D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_FENCE_FLAGS,
-    D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES,
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE,
     D3D12_RENDER_TARGET_VIEW_DESC, D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, D3D12CreateDevice,
     ID3D12CommandAllocator, ID3D12CommandQueue, ID3D12DescriptorHeap, ID3D12Device, ID3D12Device11,
     ID3D12Fence, ID3D12GraphicsCommandList, ID3D12PipelineState, ID3D12Resource,
@@ -47,6 +47,7 @@ pub(crate) static DEVICE_TABLE: Table = object::table(&[
     (14, create_descriptor_heap as *const ()),
     (16, create_root_signature as *const ()),
     (20, create_render_target_view as *const ()),
+    (26, get_custom_heap_properties as *const ()),
     (27, create_committed_resource as *const ()),
     (36, create_fence as *const ()),
 ]);
@@ -456,6 +457,27 @@ unsafe extern "system" fn create_render_target_view(
     unsafe { call(device.as_raw(), resource, desc, view) };
 }
 
+/// Source: observed: the PC position; the place for the result comes first and the device second, the console's plain C
+/// rule for a result larger than 8 bytes.
+///
+/// # Safety
+///
+/// `this` is an object retax made, and `out` is null or valid for writing a `D3D12_HEAP_PROPERTIES`.
+unsafe extern "system" fn get_custom_heap_properties(
+    out: *mut D3D12_HEAP_PROPERTIES,
+    this: *mut c_void,
+    node_mask: u32,
+    heap_type: D3D12_HEAP_TYPE,
+) -> *mut D3D12_HEAP_PROPERTIES {
+    const METHOD: &str = "device method 26";
+    // SAFETY: the program passes the object it calls the method on. It is checked before `out` goes anywhere.
+    let device = unsafe { pc_of_device(this, METHOD) };
+    let call = Interface::vtable(device).GetCustomHeapProperties;
+    // SAFETY: `device` is live, and `out` is the program's, which only the PC method writes to.
+    unsafe { call(device.as_raw(), out, node_mask, heap_type) };
+    out
+}
+
 /// Source: assumed from PC `ID3D12Device::CreateCommittedResource`, position 27.
 ///
 /// # Safety
@@ -530,8 +552,10 @@ mod tests {
     use windows::Win32::Graphics::Direct3D12::{
         D3D_ROOT_SIGNATURE_VERSION_1_0, D3D12_BLEND_DESC, D3D12_BLEND_ONE, D3D12_BLEND_OP_ADD,
         D3D12_BLEND_ZERO, D3D12_COMPARISON_FUNC_ALWAYS, D3D12_COMPARISON_FUNC_LESS,
-        D3D12_CULL_MODE_NONE, D3D12_DEPTH_STENCIL_DESC, D3D12_DEPTH_STENCILOP_DESC,
-        D3D12_FILL_MODE_SOLID, D3D12_GRAPHICS_PIPELINE_STATE_DESC, D3D12_LOGIC_OP_NOOP,
+        D3D12_CPU_PAGE_PROPERTY, D3D12_CULL_MODE_NONE, D3D12_DEPTH_STENCIL_DESC,
+        D3D12_DEPTH_STENCILOP_DESC, D3D12_FILL_MODE_SOLID, D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+        D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK,
+        D3D12_HEAP_TYPE_UPLOAD, D3D12_LOGIC_OP_NOOP, D3D12_MEMORY_POOL,
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, D3D12_RASTERIZER_DESC,
         D3D12_RENDER_TARGET_BLEND_DESC, D3D12_ROOT_SIGNATURE_DESC, D3D12_SHADER_BYTECODE,
         D3D12_STENCIL_OP_KEEP, D3D12_VERSIONED_ROOT_SIGNATURE_DESC,
@@ -1023,6 +1047,54 @@ mod tests {
         // SAFETY: the test holds the only reference to the root signature.
         assert_eq!(unsafe { method(root, 2)(root) }, 0);
         // SAFETY: the last reference; `device` is not used again.
+        assert_eq!(unsafe { method(device, 2)(device) }, 0);
+    }
+
+    type GetCustomHeapProperties = unsafe extern "system" fn(
+        *mut D3D12_HEAP_PROPERTIES,
+        *mut c_void,
+        u32,
+        D3D12_HEAP_TYPE,
+    ) -> *mut D3D12_HEAP_PROPERTIES;
+
+    #[test]
+    fn custom_heap_properties_are_the_pc_devices_own() {
+        if in_child("device::tests::custom_heap_properties_are_the_pc_devices_own") {
+            return;
+        }
+        let mut device = null_mut();
+        // SAFETY: both pointers are to locals of the right types.
+        let result =
+            unsafe { create_device(DeviceChoice::Software, &ID3D12Device::IID, &raw mut device) };
+        assert_eq!(result.0, 0);
+        // SAFETY: `create_device` made this object as a `Wrapped<ID3D12Device>`, and it is still alive.
+        let pc = unsafe { &(*device.cast::<Wrapped<ID3D12Device>>()).pc };
+        // SAFETY: position 26 of a device is `GetCustomHeapProperties`.
+        let get: GetCustomHeapProperties = unsafe { method_as(device, 26) };
+
+        for heap_type in [
+            D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_HEAP_TYPE_UPLOAD,
+            D3D12_HEAP_TYPE_READBACK,
+        ] {
+            // Values that the PC does not give, so a result that is not written does not compare equal.
+            let mut properties = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE(-1),
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY(-1),
+                MemoryPoolPreference: D3D12_MEMORY_POOL(-1),
+                CreationNodeMask: u32::MAX,
+                VisibleNodeMask: u32::MAX,
+            };
+            let out = &raw mut properties;
+            // SAFETY: the device is live, and `properties` is a local that lives across the call.
+            let returned = unsafe { get(out, device, 1, heap_type) };
+            assert_eq!(returned, out);
+            // SAFETY: `pc` is a live device.
+            let expected = unsafe { pc.GetCustomHeapProperties(1, heap_type) };
+            assert_eq!(properties, expected);
+        }
+
+        // SAFETY: the last reference; `device` and `pc` are not used again.
         assert_eq!(unsafe { method(device, 2)(device) }, 0);
     }
 }
