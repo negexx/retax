@@ -15,3 +15,9 @@ Minor, left from the review of step 2: the narrow tests use ASCII only; the rest
 ctx7, step 2: `ReOpenFile` looked up; no signatures for `MultiByteToWideChar` or `AreFileApisANSI`, read in the `windows-sys` 0.101.0 source.
 Step 2: complete (commits 71f0203..8839d46, check: cargo test -p retax-files -> pass)
 Step 3: implementer sonnet at effort high — unsafe code
+ctx7, step 3: `MoveFileExW` looked up; the other four signatures read in the `windows-sys` 0.101.0 source. Red before the code: the five names were unresolved.
+Minor, left from the review of step 3: the security argument of `CreateDirectoryW` is not observed; no off-drive delayed move is compared; the writers are not tested before `install`; the crate header does not mention refusals.
+Ruling: the check of a path and the Windows call read the caller's buffer twice — no copy, as the plan says — a program that changed the path from another thread could reach a real `G:` drive, never the folder.
+Step 3: complete (commits 14241aa, check: cargo test -p retax-files -> pass)
+Step 4: implementer sonnet at effort high — unsafe code
+ctx7, step 4: the modes of `_wfopen` looked up and checked in the ucrt source of SDK 10.0.26100.0.
