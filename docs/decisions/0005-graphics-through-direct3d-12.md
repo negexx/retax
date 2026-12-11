@@ -71,7 +71,8 @@ Returned values (the console's rule, not the PC's):
 
 Null result pointers:
 
-- A null result pointer goes to the PC unchanged, and nothing is wrapped. The PC answers `S_FALSE` or `E_UNEXPECTED`, depending on the method. The device function gives `S_FALSE` for a null pointer when a device could be made, as `D3D12CreateDevice` does.
+- For the methods that create an object, a null result pointer goes to the PC unchanged, and nothing is wrapped. The PC answers `S_FALSE` or `E_UNEXPECTED`, depending on the method. The device function gives `S_FALSE` for a null pointer when a device could be made, as `D3D12CreateDevice` does.
+- The place for a structure result (device 26) goes to the PC unchanged too, and a null one fails inside Direct3D.
 
 Blob:
 
