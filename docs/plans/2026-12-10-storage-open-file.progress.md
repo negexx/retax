@@ -13,3 +13,7 @@ Step 3: implementer sonnet — unsafe code
 ctx7, step 3: std `HandleOrInvalid` and `TryFrom<HandleOrInvalid> for OwnedHandle` looked up (`/websites/doc_rust-lang_stable_std`). Both test binaries were seen failing before the code.
 Minor, step 3: a failure without a Windows error code would give 0x80070000, which `last_os_error` cannot produce here.
 Step 3: complete (commits 82d00f6..785827a, check: cargo test -p retax-dstorage and -p retax --test dstorage -> pass)
+Merge: slice 9's branch up to 77cb932 (wiring) and then 410265b (ADR 0010 and roadmap).
+Step 4: implementer sonnet — unsafe code (the test program)
+Minor, step 4: the test program's panic handler loops, so the length assert in `wide` would hang rather than fail; its inputs are constants.
+Step 4: complete (commits c713ba3..8197ba8, check: cargo test -p retax --test dstorage, debug and release -> pass)
