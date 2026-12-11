@@ -105,8 +105,7 @@ Rejected:
     - `title()` builds `CARGO_TARGET_TMPDIR/retax-dstorage/open-file/title` once, inside a `OnceLock`: it writes `retax-dstorage-test-share.bin` and `retax-dstorage-test-folder.bin` into it, keeps a copy of their bytes, and calls `retax_files::install(&title)`. It writes `retax-dstorage-test-outside.bin` beside the folder.
     - Sharing, one test on `retax-dstorage-test-share.bin`: through the factory's table, its `G:` path gives `S_OK` and a non-null object. While that object is held, a second `OpenFile` of it succeeds, and `OpenOptions::new().write(true)` on the real path fails with OS error 32. After both objects are released (each `Release` gives 0), the write open succeeds, with no write made.
     - The folder, one test on `retax-dstorage-test-folder.bin`: its `G:` path opens and is released, and then its bytes and the folder's entries are those that `title()` kept.
-    - `G:
-etax-dstorage-test-absent.bin`, and an absent file outside `G:`, both give `0x8007_0002` and a null result.
+    - `G:\retax-dstorage-test-absent.bin`, and an absent file outside `G:`, both give `0x8007_0002` and a null result.
     - `retax-dstorage-test-outside.bin`, by its path outside `G:`, opens.
 - Reuse: `dstorage_get_factory`, the table-reading pattern of the existing tests, `retax_files::{install, create_file_w}`.
 - New API: before coding, look up `HandleOrInvalid` and `OwnedHandle::try_from` in the Rust std documentation through ctx7.
