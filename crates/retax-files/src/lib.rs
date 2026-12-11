@@ -1,7 +1,8 @@
 //! The title drive `G:` of a console, for Windows x64. A title finds the files of its package there, and under retax they
 //! are the files of the program's folder. `route` is the rule that says which paths are on the drive, and where in the
 //! folder each one is. `install` names the folder, and the stand-ins answer the program's calls to the file functions: a
-//! path on the drive leads into the folder, and any other path reaches Windows, or the C runtime of Windows, unchanged.
+//! path on the drive leads into the folder, and a call that could write there is refused; any other path reaches
+//! Windows, or the C runtime of Windows, unchanged.
 
 #![warn(
     clippy::undocumented_unsafe_blocks,

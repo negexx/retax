@@ -294,43 +294,152 @@ mod tests {
         );
     }
 
-    /// Each covered file function is answered once, at the address that `retax_files` gives it. The 26 pairs are the ten
-    /// functions of `api-ms-win-core-file-l1-1-0.dll` and `MoveFileExW` from `api-ms-win-core-file-l2-1-0.dll`, each also
-    /// under `kernel32.dll`, and the four C runtime functions.
+    /// Each covered file function is answered once, at the address of its own function in `retax_files`. The 26 rows
+    /// are the ten functions of `api-ms-win-core-file-l1-1-0.dll` and `MoveFileExW` from
+    /// `api-ms-win-core-file-l2-1-0.dll`, each also under `kernel32.dll`, and the four C runtime functions. The
+    /// addresses are named here, not read from `retax_files::functions()`, which the table reads too, so a swapped
+    /// address there fails this test.
     #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one row per covered function, each address named"
+    )]
     fn every_covered_file_function_is_answered_by_retax_files() {
-        let covered: [(&'static str, &'static str); 26] = [
-            ("api-ms-win-core-file-l1-1-0.dll", "CreateFileW"),
-            ("api-ms-win-core-file-l1-1-0.dll", "CreateDirectoryW"),
-            ("api-ms-win-core-file-l1-1-0.dll", "DeleteFileW"),
-            ("api-ms-win-core-file-l1-1-0.dll", "FindFirstFileW"),
-            ("api-ms-win-core-file-l1-1-0.dll", "GetDiskFreeSpaceExW"),
-            ("api-ms-win-core-file-l1-1-0.dll", "GetFileAttributesA"),
-            ("api-ms-win-core-file-l1-1-0.dll", "GetFileAttributesW"),
-            ("api-ms-win-core-file-l1-1-0.dll", "GetFileAttributesExW"),
-            ("api-ms-win-core-file-l1-1-0.dll", "RemoveDirectoryW"),
-            ("api-ms-win-core-file-l1-1-0.dll", "SetFileAttributesW"),
-            ("api-ms-win-core-file-l2-1-0.dll", "MoveFileExW"),
-            ("api-ms-win-crt-stdio-l1-1-0.dll", "fopen"),
-            ("api-ms-win-crt-stdio-l1-1-0.dll", "_wfopen"),
-            ("api-ms-win-crt-filesystem-l1-1-0.dll", "_wstat64"),
-            ("api-ms-win-crt-filesystem-l1-1-0.dll", "remove"),
-            ("kernel32.dll", "CreateFileW"),
-            ("kernel32.dll", "CreateDirectoryW"),
-            ("kernel32.dll", "DeleteFileW"),
-            ("kernel32.dll", "FindFirstFileW"),
-            ("kernel32.dll", "GetDiskFreeSpaceExW"),
-            ("kernel32.dll", "GetFileAttributesA"),
-            ("kernel32.dll", "GetFileAttributesW"),
-            ("kernel32.dll", "GetFileAttributesExW"),
-            ("kernel32.dll", "RemoveDirectoryW"),
-            ("kernel32.dll", "SetFileAttributesW"),
-            ("kernel32.dll", "MoveFileExW"),
+        let expected: [(&'static str, &'static str, usize); 26] = [
+            (
+                "api-ms-win-core-file-l1-1-0.dll",
+                "CreateFileW",
+                retax_files::create_file_w as *const () as usize,
+            ),
+            (
+                "api-ms-win-core-file-l1-1-0.dll",
+                "CreateDirectoryW",
+                retax_files::create_directory_w as *const () as usize,
+            ),
+            (
+                "api-ms-win-core-file-l1-1-0.dll",
+                "DeleteFileW",
+                retax_files::delete_file_w as *const () as usize,
+            ),
+            (
+                "api-ms-win-core-file-l1-1-0.dll",
+                "FindFirstFileW",
+                retax_files::find_first_file_w as *const () as usize,
+            ),
+            (
+                "api-ms-win-core-file-l1-1-0.dll",
+                "GetDiskFreeSpaceExW",
+                retax_files::get_disk_free_space_ex_w as *const () as usize,
+            ),
+            (
+                "api-ms-win-core-file-l1-1-0.dll",
+                "GetFileAttributesA",
+                retax_files::get_file_attributes_a as *const () as usize,
+            ),
+            (
+                "api-ms-win-core-file-l1-1-0.dll",
+                "GetFileAttributesW",
+                retax_files::get_file_attributes_w as *const () as usize,
+            ),
+            (
+                "api-ms-win-core-file-l1-1-0.dll",
+                "GetFileAttributesExW",
+                retax_files::get_file_attributes_ex_w as *const () as usize,
+            ),
+            (
+                "api-ms-win-core-file-l1-1-0.dll",
+                "RemoveDirectoryW",
+                retax_files::remove_directory_w as *const () as usize,
+            ),
+            (
+                "api-ms-win-core-file-l1-1-0.dll",
+                "SetFileAttributesW",
+                retax_files::set_file_attributes_w as *const () as usize,
+            ),
+            (
+                "api-ms-win-core-file-l2-1-0.dll",
+                "MoveFileExW",
+                retax_files::move_file_ex_w as *const () as usize,
+            ),
+            (
+                "api-ms-win-crt-stdio-l1-1-0.dll",
+                "fopen",
+                retax_files::fopen as *const () as usize,
+            ),
+            (
+                "api-ms-win-crt-stdio-l1-1-0.dll",
+                "_wfopen",
+                retax_files::wfopen as *const () as usize,
+            ),
+            (
+                "api-ms-win-crt-filesystem-l1-1-0.dll",
+                "_wstat64",
+                retax_files::wstat64 as *const () as usize,
+            ),
+            (
+                "api-ms-win-crt-filesystem-l1-1-0.dll",
+                "remove",
+                retax_files::remove as *const () as usize,
+            ),
+            (
+                "kernel32.dll",
+                "CreateFileW",
+                retax_files::create_file_w as *const () as usize,
+            ),
+            (
+                "kernel32.dll",
+                "CreateDirectoryW",
+                retax_files::create_directory_w as *const () as usize,
+            ),
+            (
+                "kernel32.dll",
+                "DeleteFileW",
+                retax_files::delete_file_w as *const () as usize,
+            ),
+            (
+                "kernel32.dll",
+                "FindFirstFileW",
+                retax_files::find_first_file_w as *const () as usize,
+            ),
+            (
+                "kernel32.dll",
+                "GetDiskFreeSpaceExW",
+                retax_files::get_disk_free_space_ex_w as *const () as usize,
+            ),
+            (
+                "kernel32.dll",
+                "GetFileAttributesA",
+                retax_files::get_file_attributes_a as *const () as usize,
+            ),
+            (
+                "kernel32.dll",
+                "GetFileAttributesW",
+                retax_files::get_file_attributes_w as *const () as usize,
+            ),
+            (
+                "kernel32.dll",
+                "GetFileAttributesExW",
+                retax_files::get_file_attributes_ex_w as *const () as usize,
+            ),
+            (
+                "kernel32.dll",
+                "RemoveDirectoryW",
+                retax_files::remove_directory_w as *const () as usize,
+            ),
+            (
+                "kernel32.dll",
+                "SetFileAttributesW",
+                retax_files::set_file_attributes_w as *const () as usize,
+            ),
+            (
+                "kernel32.dll",
+                "MoveFileExW",
+                retax_files::move_file_ex_w as *const () as usize,
+            ),
         ];
         let all = table();
-        let expected = retax_files::functions();
-        assert_eq!(expected.len(), covered.len());
-        for (library, name) in covered {
+        assert_eq!(retax_files::functions().len(), expected.len());
+        for (library, name, address) in expected {
             let answers: Vec<usize> = all
                 .iter()
                 .filter(|stand_in| {
@@ -338,20 +447,13 @@ mod tests {
                 })
                 .map(|stand_in| stand_in.address)
                 .collect();
-            let from_files: Vec<usize> = expected
-                .iter()
-                .filter(|(function_library, function_name, _)| {
-                    *function_library == library && *function_name == name
-                })
-                .map(|(_, _, address)| *address)
-                .collect();
             assert_eq!(
                 answers.len(),
                 1,
                 "{library} {name} is answered {} times",
                 answers.len()
             );
-            assert_eq!(answers, from_files, "{library} {name}");
+            assert_eq!(answers, [address], "{library} {name}");
         }
     }
 }
