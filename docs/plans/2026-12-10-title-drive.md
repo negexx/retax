@@ -33,12 +33,12 @@ Rejected: normalizing by text in Rust (Windows' rules would be copied by hand); 
 - Files: Modify `Cargo.toml` (member `crates/retax-files`). Create `crates/retax-files/Cargo.toml` (`windows-sys` features `Win32_Foundation`, `Win32_Storage_FileSystem`, `Win32_Security`, `Win32_System_LibraryLoader`, `Win32_Globalization`), `crates/retax-files/src/lib.rs`, `crates/retax-files/src/path.rs`, `crates/retax-files/tests/path.rs`.
 - Interface:
   - `pub enum Route { Windows, Title(Vec<u16>), Refused }`
-  - `pub fn route(path: &[u16], folder: &[u16]) -> Route`. `path` has no NUL; `folder` is absolute without a trailing `\`; `Title` is NUL-terminated. Drop one leading `\\?\`. If the next two units are not `G`/`g` and `:`, give `Windows`. Else call `GetFullPathNameW` on the rest (once for the size, once for the text). If the result starts with `G:\` in either case, give `folder` + `\` + what follows. Else, or if the call fails or the second call asks for a larger buffer, give `Refused`.
+  - `pub fn route(path: &[u16], folder: &[u16]) -> Route`. `path` has no NUL; `folder` is absolute without a trailing `\`; `Title` is NUL-terminated. Drop one leading `\\?\`, `\\.\` or `\??\` (ledger ruling of step 1). If the next two units are not `G`/`g` and `:`, give `Windows`. Else call `GetFullPathNameW` on the rest (once for the size, once for the text). If the result starts with `G:\` in either case, give `folder` + `\` + what follows. Else, or if the call fails or the second call asks for a larger buffer, give `Refused`.
   - `pub(crate) unsafe fn on_title_drive(path: *const u16) -> bool`: null gives false; reads at most 6 units, stops at NUL, no allocation.
   - `pub(crate) unsafe fn on_title_drive_narrow(path: *const u8) -> bool`: the same on bytes.
 - Reuse: none found after searching `GetFullPathNameW|path::absolute|encode_wide`. New API: look up `GetFullPathNameW` with ctx7.
 - Blocked by: none.
-- Check: `$C cargo test -p retax-files --test path`. `G:\a`, `g:/a`, `\\?\G:\a`, `G:a` map under the folder; `G:\..\a` gives `folder\a`; `G:\` gives `folder\`; `C:\a`, `GG:\a`, `\\.\G:\a`, `\??\G:\a`, the empty path and `G` give `Windows`. For each of these paths `on_title_drive` and `route` agree on whether it is on the drive.
+- Check: `$C cargo test -p retax-files --test path`. `G:\a`, `g:/a`, `\\?\G:\a`, `\\.\G:\a`, `\??\G:\a`, `G:a` map under the folder; `G:\..\a` gives `folder\a`; `G:\` gives `folder\`; `C:\a`, `GG:\a`, the empty path and `G` give `Windows`. For each of these paths `on_title_drive` and `route` agree on whether it is on the drive.
 
 ### 2. `install` and the reading stand-ins of Windows, test first
 
